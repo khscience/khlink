@@ -1,6 +1,7 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { resolveClientIp } from './client-ip'
 import { DatabaseService } from './database.service'
 
 export function serviceSecret(name: string): string {
@@ -18,7 +19,7 @@ export class AdminGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest()
     const allowedIps = (process.env.KH_LINK_ADMIN_ALLOWED_IPS || '').split(',').map(value => value.trim()).filter(Boolean)
-    if (allowedIps.length && !allowedIps.includes(String(request.headers['x-real-ip'] || request.socket?.remoteAddress || ''))) throw new UnauthorizedException('Administration source is not allowed')
+    if (allowedIps.length && !allowedIps.includes(resolveClientIp(request))) throw new UnauthorizedException('Administration source is not allowed')
     const timestamp = String(request.headers['x-khlink-timestamp'] || '')
     const nonce = String(request.headers['x-khlink-nonce'] || '')
     const signature = String(request.headers['x-khlink-admin-signature'] || '')

@@ -1,0 +1,142 @@
+.chrome-term-drawer {
+  --terminal-height: 256px;
+  display: flex;
+  flex: 0 0 clamp(160px, var(--terminal-height), 62vh);
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+#chrome-term-resizer {
+  flex: 0 0 5px;
+  margin-block-end: -5px;
+  position: relative;
+  z-index: 1;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+#chrome-term-resizer:is(:hover, :focus-visible, .is-dragging) {
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
+}
+
+.terminal-head {
+  flex: 0 0 36px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 13px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.terminal-heading { flex: none; font-size: 12px; font-weight: 600; }
+.terminal-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font: 11.5px Consolas, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-actions { display: flex; gap: 3px; }
+.terminal-actions button, .terminal-session button, .terminal-start {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.terminal-actions button { display: grid; place-items: center; width: 27px; height: 27px; padding: 0; }
+.terminal-actions .terminal-quote { width: auto; padding-inline: 7px; font-size: 11.5px; white-space: nowrap; }
+.terminal-actions button[hidden] { display: none; }
+.terminal-actions svg, .terminal-session svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.terminal-actions button:disabled { opacity: .42; cursor: default; }
+.terminal-actions button:not(:disabled):hover, .terminal-session button:hover, .terminal-start:hover {
+  color: var(--ink);
+  background: var(--surface-high);
+}
+
+.terminal-body { display: flex; flex: 1; min-height: 0; }
+.terminal-panes { flex: 1; display: flex; min-width: 0; min-height: 0; overflow: hidden; }
+.terminal-panes.is-stacked { flex-direction: column; }
+.terminal-pane {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 9px 6px 3px 12px;
+  overflow: hidden;
+}
+.terminal-panes:not(.is-stacked) > .terminal-pane + .terminal-pane { border-inline-start: 1px solid var(--line); }
+.terminal-panes.is-stacked > .terminal-pane + .terminal-pane { border-block-start: 1px solid var(--line); }
+.terminal-pane.is-active:not(:only-child)::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  border-top: 1px solid var(--accent);
+  pointer-events: none;
+}
+
+.terminal-xterm, .terminal-xterm .xterm { height: 100%; }
+.terminal-parked { display: none; }
+.terminal-sessions {
+  flex: 0 0 clamp(104px, 19%, 164px);
+  min-width: 0;
+  overflow: auto;
+  padding: 5px 6px;
+  border-inline-start: 1px solid var(--line);
+  background: var(--canvas);
+}
+.terminal-sessions[hidden] { display: none; }
+.terminal-session { display: flex; min-width: 0; align-items: center; border-radius: 5px; }
+.terminal-session.is-active { background: var(--accent-soft); }
+.terminal-session.is-active button { color: var(--ink); }
+.terminal-session-picker {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 28px;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 6px 4px;
+  font-size: 11.5px;
+  text-align: start;
+}
+.terminal-session-picker svg { flex: none; width: 13px; }
+.terminal-session-picker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-session-close { flex: none; width: 23px; height: 23px; padding: 0; }
+.terminal-session-close svg { width: 12px; }
+.terminal-start {
+  align-self: center;
+  margin-inline: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.terminal-pane-status {
+  position: absolute;
+  z-index: 3;
+  inset: auto 9px 7px auto;
+  max-width: calc(100% - 18px);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--muted);
+  padding: 4px 7px;
+  font-size: 11px;
+}

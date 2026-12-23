@@ -57,6 +57,50 @@ test('safe shutdown persists state and stops Codex only after idle', async () =>
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('safe updates wait for ACP startup and streaming; forced reload preserves the unsent queue', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-acp-reload-'));
+  try {
+    const connector = lifecycleConnector(root);
+    connector.antigravityFile = path.join(root, 'threads.json');
+    const queued = [{ id: 'followup', text: 'status?' }];
+    const thread = { running: true, sentAt: Date.now(), acpWorkerPid: process.pid, queue: queued };
+    connector.antigravityThreads = new Map([['chat', thread]]);
+    connector._antigravityAcpStarts = new Map([['chat', {}]]);
+    assert.equal(connector.canShutdownSafely(), false);
+    connector.antigravityAcpRunning = new Map([['chat', {}]]);
+    connector._antigravityAcpStarts.clear();
+    assert.equal(connector.canShutdownSafely(), false);
+    await connector.prepareReload();
+    const recovered = connector.readAntigravityThreads().get('chat');
+    assert.equal(connector.antigravityThreadStatus(recovered), 'interrupted');
+    assert.equal(recovered.acpWorkerPid, 0);
+    assert.deepEqual(recovered.queue, queued);
+    assert.equal(connector.canShutdownSafely(), true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('recovery of a dead ACP worker preserves newer native activity and queued prompts', async () => {
+  const child = spawn(process.execPath, ['-e', ''], { windowsHide: true });
+  await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+  const connector = Object.create(Connector.prototype);
+  const ended = Date.now() - 60000;
+  const queued = [{ id: 'original' }];
+  const lost = { acpWorkerPid: child.pid, lastAt: ended, sentAt: ended - 100, running: true, queue: queued };
+  const live = { acpWorkerPid: process.pid, running: true };
+  const native = { running: true };
+  connector.antigravityThreads = new Map([['lost', lost], ['live', live], ['desktop', native]]);
+  let saves = 0;
+  connector.saveAntigravityThreads = () => { saves++; };
+  connector.recoverInterruptedAntigravityAcpTurns();
+  connector.recoverInterruptedAntigravityAcpTurns();
+  assert.equal(saves, 1);
+  assert.equal(lost.stoppedAt, ended);
+  assert.equal(lost.queue, queued);
+  assert.equal(connector.antigravityStopped({ ...lost, lastAt: ended + 1 }), false);
+  assert.equal(live.running, true);
+  assert.equal(native.running, true);
+});
+
 test('safe shutdown does not block on a Desktop-owned task observation', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-lifecycle-'));
   try {
@@ -64,6 +108,23 @@ test('safe shutdown does not block on a Desktop-owned task observation', () => {
     connector.desktopStatuses.set('desktop-task', 'desktop_running');
     assert.equal(connector.hasActiveTurns(), false);
     assert.equal(connector.canShutdownSafely(), true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a phone turn left over from before a restart stops blocking updates once its rollout goes quiet', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-lifecycle-'));
+  try {
+    const connector = lifecycleConnector(root);
+    const rollout = path.join(root, 'rollout.jsonl');
+    fs.writeFileSync(rollout, '{}\n');
+    connector.rolloutFilesByThread = new Map([['phone-task', rollout]]);
+    connector.desktopStatuses.set('phone-task', 'mobile_running');
+    assert.equal(connector.canShutdownSafely(), false, 'a rollout written just now is a live turn');
+    const old = (Date.now() - 31 * 60_000) / 1000;
+    fs.utimesSync(rollout, old, old);
+    assert.equal(connector.canShutdownSafely(), true, 'quiet for half an hour and not run here: left over');
+    connector.threadState.set('phone-task', { activeTurnId: 'turn-1' });
+    assert.equal(connector.canShutdownSafely(), false, 'a turn this connector runs always blocks');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

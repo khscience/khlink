@@ -17,6 +17,8 @@ const { wrapUpItem } = require('./claude-wrap-up');
 const { TOOL: TASK_LIST_TOOL, applyTaskListUpdate, finishTaskList, taskListItem, cardOrder } = require('./claude-task-list');
 const { sentFilesItem, deliveredFiles } = require('./claude-sent-files');
 const { claudeAppDir, realDesktopPath, desktopLogFiles, isDesktopClaudeBinaryPath } = require('./claude-desktop-paths');
+const { ClaudeSidebarPins, readPinLabels, UNKNOWN_PIN_ORDER } = require('./claude-desktop-pins');
+const { requestMarkerId, stripClaudeRequestMarker } = require('../request-marker');
 
 function compareVersions(a, b) {
   const pa = a.split('.').map(Number); const pb = b.split('.').map(Number);
@@ -65,37 +67,70 @@ function findDesktopClaudeBin(root = path.join(claudeAppDir(), 'claude-code')) {
 }
 
 // ---- LevelDB (read-only) -------------------------------------------------
-function varint(buf, pos) { let r = 0, s = 0, b; do { b = buf[pos++]; r += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return [r, pos]; }
+const MAX_SNAPPY_BYTES = 16 * 1024 * 1024;
+
+function varint(buf, pos) {
+  let r = 0, s = 0, b;
+  do {
+    if (pos >= buf.length || s > 49) return [NaN, buf.length];
+    b = buf[pos++];
+    r += (b & 0x7f) * 2 ** s;
+    s += 7;
+  } while (b & 0x80);
+  return [r, pos];
+}
 
 function snappyDecompress(src) {
-  let [len, p] = varint(src, 0); const out = Buffer.alloc(len); let o = 0;
+  if (!src || !src.length) return null;
+  let [len, p] = varint(src, 0);
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_SNAPPY_BYTES) return null;
+  const out = Buffer.alloc(len); let o = 0;
   while (p < src.length) {
     const tag = src[p++]; const type = tag & 3;
     if (type === 0) {
       let l = tag >> 2;
-      if (l >= 60) { const n = l - 59; l = 0; for (let i = 0; i < n; i++) l |= src[p++] << (8 * i); }
-      l += 1; src.copy(out, o, p, p + l); p += l; o += l; continue;
+      if (l >= 60) {
+        const n = l - 59;
+        if (p + n > src.length) return null;
+        l = 0; for (let i = 0; i < n; i++) l |= src[p++] << (8 * i);
+      }
+      l += 1;
+      if (l < 0 || p + l > src.length || o + l > len) return null;
+      src.copy(out, o, p, p + l); p += l; o += l; continue;
     }
     let l, off;
-    if (type === 1) { l = ((tag >> 2) & 7) + 4; off = ((tag >> 5) << 8) | src[p++]; }
-    else if (type === 2) { l = (tag >> 2) + 1; off = src[p] | (src[p + 1] << 8); p += 2; }
-    else { l = (tag >> 2) + 1; off = src.readUInt32LE(p); p += 4; }
+    if (type === 1) {
+      if (p >= src.length) return null;
+      l = ((tag >> 2) & 7) + 4; off = ((tag >> 5) << 8) | src[p++];
+    } else if (type === 2) {
+      if (p + 2 > src.length) return null;
+      l = (tag >> 2) + 1; off = src[p] | (src[p + 1] << 8); p += 2;
+    } else {
+      if (p + 4 > src.length) return null;
+      l = (tag >> 2) + 1; off = src.readUInt32LE(p); p += 4;
+    }
+    if (off <= 0 || off > o || o + l > len) return null;
     for (let i = 0; i < l; i++) { out[o] = out[o - off]; o++; }
   }
   return out;
 }
 
 function readBlock(file, offset, size) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset < 0 || size < 0 || offset + size >= file.length) return null;
   const raw = file.subarray(offset, offset + size);
   return file[offset + size] === 1 ? snappyDecompress(raw) : raw;
 }
 
 function blockEntries(block) {
+  if (!block || block.length < 4) return [];
   const restarts = block.readUInt32LE(block.length - 4); const end = block.length - 4 - restarts * 4;
+  if (end < 0 || end > block.length - 4) return [];
   const out = []; let p = 0; let key = Buffer.alloc(0);
   while (p < end) {
     let shared, nonShared, valueLength;
     [shared, p] = varint(block, p); [nonShared, p] = varint(block, p); [valueLength, p] = varint(block, p);
+    if (!Number.isSafeInteger(shared) || !Number.isSafeInteger(nonShared) || !Number.isSafeInteger(valueLength)) break;
+    if (shared < 0 || nonShared < 0 || valueLength < 0 || p + nonShared + valueLength > block.length) break;
     key = Buffer.concat([key.subarray(0, shared), block.subarray(p, p + nonShared)]); p += nonShared;
     out.push([key, block.subarray(p, p + valueLength)]); p += valueLength;
   }
@@ -149,29 +184,46 @@ function localStorageText(value) {
   return value[0] === 0 ? value.subarray(1).toString('utf16le') : value.subarray(1).toString('latin1');
 }
 
+const localStorageCache = new Map(); // dir -> { sig, latest }
+
 // Newest value of every localStorage key whose text contains `needle`.
 function readLocalStorage(dir, needle) {
-  const latest = new Map();
-  const consider = (key, value, seq) => {
-    const name = key.toString('latin1'); const prior = latest.get(name);
-    if (prior && prior.seq > seq) return;
-    latest.set(name, { seq, text: value ? localStorageText(value) : null });
-  };
   let names = [];
-  try { names = fs.readdirSync(dir); } catch { return latest; }
-  for (const name of names.filter((n) => n.endsWith('.ldb'))) {
+  try { names = fs.readdirSync(dir); } catch { localStorageCache.delete(dir); return new Map(); }
+  const relevant = names.filter((n) => n.endsWith('.ldb') || n.endsWith('.log')).sort();
+  const sigParts = [];
+  for (const name of relevant) {
     try {
-      for (const [internalKey, value] of tableEntries(fs.readFileSync(path.join(dir, name)))) {
-        const tag = internalKey.readBigUInt64LE(internalKey.length - 8);
-        consider(internalKey.subarray(0, internalKey.length - 8), (Number(tag & 0xffn) === 1) ? value : null, Number(tag >> 8n));
-      }
-    } catch { /* a table being compacted right now; the next poll reads it */ }
+      const st = fs.statSync(path.join(dir, name));
+      sigParts.push(`${name}:${st.mtimeMs}:${st.size}`);
+    } catch {}
   }
-  for (const name of names.filter((n) => n.endsWith('.log'))) {
-    try { for (const { key, value, seq } of logBatches(fs.readFileSync(path.join(dir, name)))) consider(key, value, seq); } catch { /* partial tail */ }
+  const sig = sigParts.join('|');
+  let all = localStorageCache.get(dir)?.sig === sig ? localStorageCache.get(dir).latest : null;
+  if (!all) {
+    all = new Map();
+    const consider = (key, value, seq) => {
+      const name = key.toString('latin1'); const prior = all.get(name);
+      if (prior && prior.seq > seq) return;
+      all.set(name, { seq, text: value ? localStorageText(value) : null });
+    };
+    for (const name of relevant.filter((n) => n.endsWith('.ldb'))) {
+      try {
+        for (const [internalKey, value] of tableEntries(fs.readFileSync(path.join(dir, name)))) {
+          const tag = internalKey.readBigUInt64LE(internalKey.length - 8);
+          consider(internalKey.subarray(0, internalKey.length - 8), (Number(tag & 0xffn) === 1) ? value : null, Number(tag >> 8n));
+        }
+      } catch { /* a table being compacted right now; the next poll reads it */ }
+    }
+    for (const name of relevant.filter((n) => n.endsWith('.log'))) {
+      try { for (const { key, value, seq } of logBatches(fs.readFileSync(path.join(dir, name)))) consider(key, value, seq); } catch { /* partial tail */ }
+    }
+    if (localStorageCache.size > 16) localStorageCache.clear();
+    localStorageCache.set(dir, { sig, latest: all });
   }
-  for (const [name, entry] of latest) if (!entry.text || !entry.text.includes(needle)) latest.delete(name);
-  return latest;
+  const filtered = new Map();
+  for (const [name, entry] of all) if (entry.text && entry.text.includes(needle)) filtered.set(name, entry);
+  return filtered;
 }
 
 // ---- transcripts ---------------------------------------------------------
@@ -364,12 +416,15 @@ function transcriptItems(lines, startLine = 0, state = {}) {
       if (!state.queueOps) state.queueOps = [];
       // Claude desktop puts "<system-reminder>Linked sessions now…" in front of
       // a message absorbed mid-turn; the typed words come after it.
-      const opAt = Date.parse(row.timestamp) || Date.now(); const content = typeof row.content === 'string' ? withoutLeadingReminders(row.content) : '';
-      state.queueOps.push({ op: row.operation, content, at: opAt, reason: row.reason || null });
+      const opAt = Date.parse(row.timestamp) || Date.now();
+      const rawContent = typeof row.content === 'string' ? withoutLeadingReminders(row.content) : '';
+      const requestId = requestMarkerId(rawContent);
+      const content = stripClaudeRequestMarker(rawContent);
+      state.queueOps.push({ op: row.operation, content, at: opAt, reason: row.reason || null, ...(requestId ? { requestId } : {}) });
       // A queued message absorbed mid-turn never gets its own user line; show it
       // in the conversation where Claude picked it up.
       if (row.operation === 'remove' && row.reason === 'absorbed_mid_turn' && content.trim() && !isInternalUserText(content) && !/^\s*</.test(content)) {
-        items.push({ id: `qa-${crypto.createHash('sha1').update(`${row.timestamp}|${content}`).digest('hex').slice(0, 16)}`, order: line * 16, type: 'userMessage', text: content, at: opAt });
+        items.push({ id: `qa-${crypto.createHash('sha1').update(`${row.timestamp}|${content}`).digest('hex').slice(0, 16)}`, order: line * 16, type: 'userMessage', text: content, at: opAt, ...(requestId ? { requestId } : {}) });
       }
       continue;
     }
@@ -384,10 +439,12 @@ function transcriptItems(lines, startLine = 0, state = {}) {
       continue;
     }
     if (row.type === 'user') {
-      const text = userText(row.message?.content).trim();
-      if (text && !/^\[Request interrupted/.test(text)) {
+      const rawText = userText(row.message?.content).trim();
+      const requestId = requestMarkerId(rawText);
+      const text = stripClaudeRequestMarker(rawText);
+      if ((text || requestId) && !/^\[Request interrupted/.test(text)) {
         if (!state.queueOps) state.queueOps = [];
-        state.queueOps.push({ op: 'received', content: text, at });
+        state.queueOps.push({ op: 'received', content: text, at, ...(requestId ? { requestId } : {}) });
       }
       // A local slash command (/model, /effort …) is recorded as user lines but
       // runs no turn; it must not make the session look busy.
@@ -412,7 +469,7 @@ function transcriptItems(lines, startLine = 0, state = {}) {
         delete state.sentFileCalls[block.tool_use_id];
       }
       if (text && !isInternalUserText(text)) { state.wrapUpCalls = {}; if (state.taskList) state.taskListNewTurn = true; }
-      if ((text || images.length) && !isInternalUserText(text)) items.push({ id: `${row.uuid}:0`, order: line * 16, type: 'userMessage', text, at, ...(images.length ? { images } : {}) });
+      if ((text || images.length) && !isInternalUserText(text)) items.push({ id: `${row.uuid}:0`, order: line * 16, type: 'userMessage', text, at, ...(requestId ? { requestId } : {}), ...(images.length ? { images } : {}) });
       // Connector 0.2.137 and earlier showed desktop events as user messages;
       // a rebuilt history replaces those rows with hidden ones under the same id.
       else if (DESKTOP_EVENT_TEXT.test(text)) items.push({ id: `${row.uuid}:0`, order: line * 16, type: 'hidden', text: '', at });
@@ -473,7 +530,8 @@ function countNewlines(fd, from, to) {
   for (let at = from; at < to;) {
     const read = fs.readSync(fd, scratch, 0, Math.min(scratch.length, to - at), at);
     if (!read) break;
-    for (let i = 0; i < read; i++) if (scratch[i] === 0x0a) count++;
+    const slice = read === scratch.length ? scratch : scratch.subarray(0, read);
+    for (let pos = 0; (pos = slice.indexOf(0x0a, pos)) >= 0; pos++) count++;
     at += read;
   }
   return count;
@@ -535,7 +593,12 @@ function readTranscript(file, offset = 0, lineCount = 0, previousState = {}, opt
   const state = { wrapUpCalls: continuing ? previousState.wrapUpCalls : {}, sentFileCalls: continuing ? previousState.sentFileCalls : {},
     taskList: continuing ? previousState.taskList || null : null, taskListNewTurn: continuing ? !!previousState.taskListNewTurn : false };
   const items = [];
-  const upsert = (item) => { const index = items.findIndex((previous) => previous.id === item.id); if (index < 0) items.push(item); else items[index] = item; };
+  const itemIndex = new Map();
+  const upsert = (item) => {
+    const index = itemIndex.get(item.id);
+    if (index === undefined) { itemIndex.set(item.id, items.length); items.push(item); }
+    else items[index] = item;
+  };
   const read = forEachTranscriptChunk(file, offset, lineCount, (lines, first) => {
     for (const item of transcriptItems(lines, first, state)) upsert(item);
   }, options);
@@ -593,6 +656,17 @@ function pendingToolUse(file, tool, tailBytes = 256 * 1024) {
     return describeToolUse(call);
   }
   return null;
+}
+
+/** Whether the transcript already holds a result for this tool call (answered, denied or stopped). */
+function toolUseAnswered(file, toolUseId, tailBytes = 1024 * 1024) {
+  if (!file || !toolUseId) return false;
+  let size; try { size = fs.statSync(file).size; } catch { return false; }
+  const start = Math.max(0, size - tailBytes);
+  const fd = fs.openSync(file, 'r');
+  let text;
+  try { const buffer = Buffer.alloc(size - start); fs.readSync(fd, buffer, 0, buffer.length, start); text = buffer.toString('utf8'); } finally { fs.closeSync(fd); }
+  return text.includes(`"tool_use_id":"${toolUseId}"`);
 }
 
 const clipText = (value, max) => { const s = String(value ?? ''); return s.length > max ? `${s.slice(0, max)}…` : s; };
@@ -659,6 +733,8 @@ function probeModels(bin, { spawnFn = spawn, env = process.env, timeoutMs = 30_0
     let buffer = ''; let done = false;
     const finish = (error, value) => { if (done) return; done = true; clearTimeout(timer); try { child.kill(); } catch { /* gone */ } error ? reject(error) : resolve(value); };
     const timer = setTimeout(() => finish(new Error('claude initialize timed out')), timeoutMs);
+    child.stdin?.on?.('error', () => {});
+    child.stderr?.resume?.();
     child.stdout.setEncoding?.('utf8');
     child.stdout.on('data', (chunk) => {
       buffer += chunk; let newline;
@@ -800,14 +876,16 @@ const PERMISSION_TO_MODE = { bypassPermissions: 'bypassPermissions', acceptEdits
 const MODE_TO_PERMISSION = { ...PERMISSION_TO_MODE, yolo: 'bypassPermissions', manual: 'default' };
 
 class ClaudeDesktopStore {
-  constructor({ logFiles = null, root, projectsRoot = path.join(os.homedir(), '.claude', 'projects'), execFileFn = execFile, profileRegistryRoot, findRoot = claudeAppDir, findLogFiles = desktopLogFiles } = {}) {
+  constructor({ readUsageCache = require('./claude-usage-cache').readUsage, logFiles = null, root, projectsRoot = path.join(os.homedir(), '.claude', 'projects'), execFileFn = execFile, profileRegistryRoot, findRoot = claudeAppDir, findLogFiles = desktopLogFiles } = {}) {
     // Without a given root the folder is looked up again by relocate(), so a
     // desktop app installed after the connector started is still found.
     this.findRoot = root ? null : findRoot;
     this.findLogFiles = logFiles ? null : findLogFiles;
     this.root = root || findRoot();
     this.projectsRoot = projectsRoot;
+    this.readUsageCache = readUsageCache;
     this.execFileFn = execFileFn;
+    this.sidebarPins = new ClaudeSidebarPins(() => readPinLabels(this.execFileFn));
     this.profileRegistryRoot = profileRegistryRoot;
     this.metaCache = new Map(); // file -> { mtimeMs, meta }
     // plan-usage-history.json is rewritten by the desktop app. A poll can
@@ -826,6 +904,7 @@ class ClaudeDesktopStore {
     const root = this.findRoot();
     if (!root || root === this.root || !fs.existsSync(path.join(root, 'claude-code-sessions'))) return false;
     this.root = root; this.metaCache.clear(); this.usageSampleCache = null;
+    this.desktopResponseCache = null; this.usageHistoryOrg = null;
     this.officialUsageCache = null;
     if (this.findLogFiles) this.permissionLog = new DesktopPermissionLog(this.findLogFiles(root));
     return true;
@@ -833,6 +912,9 @@ class ClaudeDesktopStore {
 
   // Sessions the desktop is currently waiting on (unanswered prompts).
   pendingPrompts(now) { return this.permissionLog.poll(now); }
+  // A prompt the desktop closed without logging a response (a scheduled run's
+  // request is denied when the run ends; only the transcript records it).
+  dismissPrompt(requestId) { this.permissionLog.pending.delete(requestId); }
   // Read after pendingPrompts(), which reads the log.
   pendingOffers(now) { return this.permissionLog.offersBySession(now); }
   pendingTrustChecks(now) { return this.permissionLog.recentTrustChecks(now); }
@@ -931,9 +1013,12 @@ class ClaudeDesktopStore {
       if (!best || entry.seq > best.seq) best = entry;
     }
     if (!best) return [];
-    const match = /"pinnedOrder":(\[[^\]]*\])/.exec(best.text);
-    if (!match) return [];
-    try { return JSON.parse(match[1]).map((id) => String(id).replace(/^code:/, '')).filter((id) => id.startsWith('local_')); } catch { return []; }
+    try {
+      const data = JSON.parse(best.text);
+      const order = (data.value || data.state || data).pinnedOrder;
+      return Array.isArray(order) ? [...new Set(order.filter(id => typeof id === 'string')
+        .map(id => id.replace(/^code:/, '')).filter(id => id.startsWith('local_')))] : [];
+    } catch { return []; }
   }
 
   // Sessions merged with pin state. `pinOrder` follows the sidebar.
@@ -941,7 +1026,7 @@ class ClaudeDesktopStore {
     const order = this.readPinnedOrder(); const rank = new Map(order.map((id, index) => [id, index]));
     return this.readSessions().map((session) => {
       const pinned = session.starred;
-      return { ...session, pinned, pinOrder: pinned ? (rank.has(session.desktopId) ? rank.get(session.desktopId) : 10_000) : -1 };
+      return { ...session, pinned, pinOrder: pinned ? (rank.get(session.desktopId) ?? UNKNOWN_PIN_ORDER) : -1 };
     });
   }
 
@@ -978,7 +1063,7 @@ class ClaudeDesktopStore {
           cacheDir: guarded(path.join('profiles', active.alias, 'Cache/Cache_Data')),
           hintFile: guarded(path.join('usage', active.alias + '-mobile-cache-address.json')),
           observationsDir: guarded(path.join('usage', active.alias + '-official-observations')),
-        }, now);
+        }, now, this.readUsageCache);
       } catch { /* Unsupported or moving files cannot supply a quota. */ }
       this.officialUsageCache = { key, usage, readAt: now };
     }
@@ -997,7 +1082,10 @@ class ClaudeDesktopStore {
   }
 
   resetProfileCaches() {
+    this.sessionScanGeneration = (this.sessionScanGeneration || 0) + 1;
     this.metaCache.clear(); this.usageSampleCache = null; this.officialUsageCache = null;
+    this.desktopResponseCache = null;
+    this.sidebarPins.probe = null;
     // The linked path stays the same, but the new profile's log has its own
     // byte offsets and pending permission prompts.
     if (this.findLogFiles) this.permissionLog = new DesktopPermissionLog(this.findLogFiles(this.root));
@@ -1010,10 +1098,16 @@ class ClaudeDesktopStore {
     if (this.managedProfile && !account) { this.usageSampleCache = null; this.usageOrg = null; return null; }
     const org = account ? path.basename(account) : null;
     this.usageOrg = org;
+    this.usageHistoryOrg = null;
     if (org && this.usageSampleCache?.org && this.usageSampleCache.org !== org) this.usageSampleCache = null;
     try {
       const data = JSON.parse(fs.readFileSync(path.join(this.root, 'plan-usage-history.json'), 'utf8'));
-      const samples = (data.samples || []).filter((sample) => sample?.u && Number.isFinite(sample.t) && sample.t > 0 && sample.t <= now + 5 * 60_000 && (!org || (!this.managedProfile && !sample.org) || sample.org === org));
+      const rows = (data.samples || []).filter(sample => sample?.u && Number.isFinite(sample.t) && sample.t > 0 && sample.t <= now + 5 * 60_000);
+      // A session folder can outlive the login. Require agreement with the
+      // latest explicitly tagged history before looking up a cached response.
+      const tagged = rows.reduce((best, row) => row.org && (!best || row.t > best.t) ? row : best, null);
+      this.usageHistoryOrg = tagged?.org || null;
+      const samples = rows.filter(sample => !org || (!this.managedProfile && !sample.org) || sample.org === org);
       const last = samples.reduce((best, sample) => !best || sample.t > best.t ? sample : best, null);
       if (!last) return this.usageSampleCache;
       const sampleOrg = last.org || org || null;
@@ -1040,10 +1134,31 @@ class ClaudeDesktopStore {
     }
   }
 
+  latestCachedResponse(now = Date.now(), cliOrg = null) {
+    const org = this.usageOrg;
+    if (this.managedProfile || !org || (this.usageHistoryOrg || cliOrg) !== org) return null;
+    const dir = path.join(this.root, 'Cache', 'Cache_Data');
+    const previous = this.desktopResponseCache;
+    const same = previous?.dir === dir && previous.org === org;
+    if (same && now >= previous.readAt && now - previous.readAt < 5000) return previous;
+    const cursor = (same && previous.readAt && previous.cursor) || {};
+    const response = this.readUsageCache(dir, org, null, now, cursor);
+    const result = { dir, org, cursor, readAt: now };
+    for (const [key, name] of [['fiveHour', 'five_hour'], ['sevenDay', 'seven_day']]) {
+      const row = response?.rate_limits[name];
+      const prior = same ? previous[key] : null;
+      result[key] = row && (!prior || response.observedAt >= prior.at)
+        ? { used: row.used_percentage / 100, resetsAt: Date.parse(row.resets_at) || null, at: response.observedAt }
+        : prior;
+    }
+    this.desktopResponseCache = result;
+    return result;
+  }
+
   // The session the desktop window most recently focused (to switch back to).
-  focusedSessionId() {
+  focusedSessionId(sessions = this.readSessions()) {
     let best = null;
-    for (const session of this.readSessions()) if (!best || session.focusedAt > best.focusedAt) best = session;
+    for (const session of sessions) if (!best || session.focusedAt > best.focusedAt) best = session;
     return best?.desktopId || null;
   }
 
@@ -1052,8 +1167,9 @@ class ClaudeDesktopStore {
   // cliSessionIds that a desktop-app Claude process currently holds. Writing
   // to such a session from the phone would fork the conversation, so callers
   // must refuse while it is open on the desktop.
-  liveDesktopSessions() {
-    if (process.platform !== 'win32') return Promise.resolve(new Set());
+  liveDesktopSessions(platform = process.platform) {
+    if (platform === 'darwin') return this.liveMacDesktopSessions();
+    if (platform !== 'win32') return Promise.resolve(new Set());
     const script = "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | ForEach-Object { $_.ExecutablePath + '|' + $_.CommandLine }";
     return new Promise((resolve) => {
       this.execFileFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
@@ -1065,12 +1181,36 @@ class ClaudeDesktopStore {
           for (const line of String(stdout || '').split(/\r?\n/)) {
             const [exe = '', cmd = ''] = line.split('|');
             // The desktop app itself (its main process, not a --type= helper).
-            if (/\\WindowsApps\\Claude_[^\\]*\\app\\claude\.exe$/i.test(exe) && !/--type=/i.test(cmd)) live.appRunning = true;
+            // Store build (WindowsApps) or standalone installer (AnthropicClaude\app-<version>).
+            if (/\\(?:WindowsApps\\Claude_[^\\]*\\app|AnthropicClaude\\app-[^\\]+)\\claude\.exe$/i.test(exe) &&!/--type=/i.test(cmd)) live.appRunning = true;
             if (!isDesktopClaudeBinaryPath(exe)) continue; // official installed or managed profile binaries
             const ids = [...line.matchAll(/--(?:resume|session-id)[= ]"?([0-9a-f-]{36})/gi)];
             if (!ids.length) live.unattributed = true; // Could be a child/background task; never assume idle.
             for (const m of ids) live.add(m[1]);
           }
+        }
+        resolve(live);
+      });
+    });
+  }
+
+  // macOS: the same from `ps` (full command lines, no shell). The app's own
+  // process is /Applications/Claude.app/Contents/MacOS/Claude; its Code
+  // sessions run ~/Library/Application Support/Claude(-3p)/claude-code/…/claude.
+  liveMacDesktopSessions() {
+    return new Promise((resolve) => {
+      this.execFileFn('/bin/ps', ['-axww', '-o', 'command='], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+        const live = new Set();
+        if (error) { live.failed = true; return resolve(live); }
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          if (/(?:^|\/)Claude\.app\/Contents\/MacOS\/Claude(?:\s|$)/.test(line)) { live.appRunning = true; continue; }
+          // `disclaimer -- <binary> …` wraps the session process; count the binary itself only.
+          if (/^\S*\/Contents\/Helpers\/disclaimer\b/.test(line)) continue;
+          const binary = line.match(/^(.*?\/claude-code\/[^ ]+?\/claude)(?:\s|$)/);
+          if (!binary || !isDesktopClaudeBinaryPath(binary[1])) continue;
+          const ids = [...line.matchAll(/--(?:resume|session-id)[= ]"?([0-9a-f-]{36})/gi)];
+          if (!ids.length) live.unattributed = true;
+          for (const m of ids) live.add(m[1]);
         }
         resolve(live);
       });
@@ -1084,6 +1224,14 @@ class ClaudeDesktopStore {
   importSession(cliSessionId, restoreDesktopId = null) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(cliSessionId || ''))) return Promise.resolve(false);
     const restore = /^local_[0-9a-f-]{36}$/.test(String(restoreDesktopId || '')) ? restoreDesktopId : '';
+    if (process.platform === 'darwin') {
+      return new Promise((resolve) => {
+        this.execFileFn('/usr/bin/open', [`claude://resume?session=${cliSessionId}`], { timeout: 20_000 }, (error) => {
+          if (error || !restore) return resolve(!error);
+          setTimeout(() => this.execFileFn('/usr/bin/open', [`claude://claude.ai/epitaxy/${restore}`], { timeout: 20_000 }, () => resolve(true)), 3500);
+        });
+      });
+    }
     const script = `Start-Process 'claude://resume?session=${cliSessionId}'${restore ? `; Start-Sleep -Milliseconds 3500; Start-Process 'claude://claude.ai/epitaxy/${restore}'` : ''}`;
     return new Promise((resolve) => {
       this.execFileFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 20_000 }, (error) => resolve(!error));
@@ -1114,9 +1262,9 @@ class ClaudeDesktopStore {
 
 module.exports = {
   DesktopPermissionLog, claudeAppDir, realDesktopPath, ClaudeDesktopStore, findDesktopClaudeBin, probeModels, modelLabel, prettyModelId,
-  transcriptItems, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, transcriptPath, projectDirName,
+  transcriptItems, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, transcriptPath, projectDirName,
   START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY,
-  readDesktopQueue: (file, maxBytes) => require('./claude-desktop-queue').readQueue(file, userText, maxBytes),
+  readDesktopQueue: (file, maxBytes) => require('./claude-desktop-queue').readQueue(file, userText, maxBytes, withoutLeadingReminders),
   snappyDecompress, tableEntries, logBatches, readLocalStorage,
   PERMISSION_TO_MODE, MODE_TO_PERMISSION,
 };

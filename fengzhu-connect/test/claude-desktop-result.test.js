@@ -7,6 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { parseDesktopResult, ADAPTER_ERRORS } = require('../src/backends/claude-desktop-result');
 const { Connector } = require('../src/connector');
 const { methods } = require('../src/backends/claude-desktop-sync');
+const { requestMarkerId, stripRequestMarker } = require('../src/request-marker');
 
 const initFailure = { ok: false, reason: 'adapter_init_failed', delivery: 'not_sent', phase: 'initialize' };
 
@@ -74,6 +75,27 @@ function sender(result) {
   owner.runDesktopSend = async () => result;
   return owner;
 }
+
+test('a desktop submission carries its exact invisible request identity', async () => {
+  const owner = sender({ ok: true });
+  const requestId = '11111111-1111-4111-8111-111111111111';
+  let delivered;
+  owner.runDesktopSend = async (_desktop, text) => { delivered = text; return { ok: true }; };
+  owner.setClaudeThreadFields = () => {};
+  owner.saveClaudeThreads = () => {};
+  owner.scheduleClaudeTranscriptSync = () => {};
+  owner.emit = () => {};
+  await owner.deliverClaudeToDesktop('test-chat', { requestId });
+  assert.equal(requestMarkerId(delivered), requestId);
+  assert.equal(stripRequestMarker(delivered), 'test only');
+  assert.ok(!delivered.includes('\u200b'), 'Claude Desktop removes zero-width spaces');
+  await owner.deliverClaudeToDesktop('test-chat', { requestId: 'not-a-uuid' });
+  assert.equal(delivered, 'test only', 'never append a visible legacy marker');
+  owner.claudeAttachmentParts = () => ({ text: '', imagePaths: ['test-image.png'] });
+  await owner.deliverClaudeToDesktop('test-chat', { requestId });
+  assert.equal(requestMarkerId(delivered), requestId);
+  assert.equal(stripRequestMarker(delivered), '', 'an image-only message gets no visible text');
+});
 
 test('a failed init reaches the phone as failed, not the repeated needs-confirmation warning', async () => {
   const owner = sender(initFailure);
@@ -155,21 +177,29 @@ test('missing native helper exits before any desktop action with a structured st
   }
 });
 
-for (const scenario of ['tooltip', 'minimized', 'ambiguous', 'unofficial']) {
+for (const scenario of ['tooltip', 'minimized', 'ambiguous', 'unofficial', 'session', 'session-tooltip', 'session-cli', 'session-ambiguous', 'other-title']) {
   test(`desktop window selection: ${scenario}`, { skip: process.platform !== 'win32' }, t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-window-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const fixture = path.join(dir, 'fixture.json');
     const main = { Current: { Name: 'Claude', ProcessId: 42, NativeWindowHandle: 100, IsOffscreen: scenario === 'minimized' } };
     const windows = [{ Current: { Name: '', ProcessId: 42, NativeWindowHandle: 200 } }, main];
+    if (scenario.startsWith('session') || scenario === 'other-title') {
+      main.Current.Name = scenario === 'other-title' ? '设置 — Claude Code' : '03 khQuant 主程序 — Claude';
+      main.Current.ClassName = scenario === 'session-tooltip' ? 'tooltips_class32' : 'Chrome_WidgetWin_1';
+      if (scenario === 'session-ambiguous') windows.push({ Current: { ...main.Current, Name: 'Claude', NativeWindowHandle: 300 } });
+    }
     if (scenario === 'ambiguous') windows.push({ Current: { ...main.Current, NativeWindowHandle: 300 } });
     fs.writeFileSync(fixture, JSON.stringify({ windows, processes: [{ Id: 42, MainWindowHandle: 200,
-      Path: scenario === 'unofficial' ? 'G:\\npm\\claude.exe' : 'C:\\Program Files\\WindowsApps\\Claude_2.42304\\app\\claude.exe' }] }));
+      Path: scenario === 'unofficial' ? 'G:\\npm\\claude.exe'
+        : scenario === 'session-cli' ? 'C:\\Claude\\claude-code\\2.1.347\\bin\\claude.exe'
+        : scenario.startsWith('session') || scenario === 'other-title' ? 'C:\\Local\\AnthropicClaude\\app-19.28495.1\\claude.exe'
+        : 'C:\\Program Files\\WindowsApps\\Claude_2.42304\\app\\claude.exe' }] }));
     const value = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
       path.join(__dirname, 'fixtures', 'claude-window-harness.ps1'), '-Source',
       path.join(__dirname, '..', 'scripts', 'claude-desktop-native.ps1'), '-Fixture', fixture],
     { windowsHide: true, encoding: 'utf8', timeout: 15_000 }).trim());
-    if (['tooltip', 'minimized'].includes(scenario)) assert.deepEqual(value, { pid: 42, handle: 100 });
+    if (['tooltip', 'minimized', 'session'].includes(scenario)) assert.deepEqual(value, { pid: 42, handle: 100 });
     else assert.equal(value, null, 'ambiguous or unofficial windows cannot receive input');
   });
 }
@@ -194,4 +224,23 @@ test('a session the window did not open is reported as not sent, in Chinese', as
   const owner = sender({ ok: false, reason: 'session_not_shown' });
   await assert.rejects(owner.deliverClaudeToDesktop('test-chat', {}),
     (error) => error.delivery === 'not_sent' && error.message === '电脑端 Claude 没能打开这个会话，消息没有发出，请稍后重试。');
+});
+
+test('a draft left on the desktop is cleared only when the phone user asked for it', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-send-draft-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scripts = path.join(root, 'scripts'); const bin = path.join(root, 'bin');
+  fs.mkdirSync(scripts); fs.mkdirSync(bin);
+  const send = path.join(scripts, 'claude-desktop-send.ps1');
+  for (const file of [send, path.join(scripts, 'claude-desktop-native.ps1'), path.join(scripts, 'claude-desktop-navigation.ps1'), path.join(bin, 'khlink-claude-desktop-native-v1.dll')]) fs.writeFileSync(file, 'fixture');
+  const calls = [];
+  const owner = { claudeDesktopSendScript: send, claudeDesktopTitle: () => '测试会话',
+    execFileFn: (_bin, args, _opts, cb) => { calls.push(args); cb(null, '{"ok":true}\n'); } };
+  await methods.runDesktopSendOnce.call(owner, 'local_test', '你好', '');
+  await methods.runDesktopSendOnce.call(owner, 'local_test', '你好', '', { replaceDraft: true });
+  await methods.runDesktopSendOnce.call(owner, 'local_test', '', '', { mode: 'interrupt', replaceDraft: true });
+  assert.deepEqual(calls.map((args) => args.includes('-ReplaceDraft')), [false, true, false]);
+  const script = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'claude-desktop-send.ps1'), 'utf8');
+  assert.match(script, /if \(\$draft -and \$ReplaceDraft -and -not \$DryRun\)/);
+  assert.match(script, /if \(\$draft\) \{ Finish \$false 'desktop_draft_present' \}/);
 });

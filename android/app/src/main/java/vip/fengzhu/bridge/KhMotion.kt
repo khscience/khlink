@@ -68,6 +68,12 @@ class KhHaptics(private val view: View) {
     fun tick() = KhVibration.touch(view, GentleCue.Tick)
     /** Needs you now: the computer is waiting for an answer. */
     fun attention() = KhVibration.touch(view, GentleCue.Attention)
+    /** Stage-1 long-press pickup: row lifts and becomes draggable. */
+    fun lift() = KhVibration.touch(view, GentleCue.Lift)
+    /** Crisp micro-tick when a dragged row swaps past a neighbor. */
+    fun dragSwap() = KhVibration.touch(view, GentleCue.DragSwap)
+    /** Stage-2 long-press confirmation: firmer double-pulse opening the action sheet. */
+    fun menuPop() = KhVibration.touch(view, GentleCue.MenuPop)
 }
 
 /** Compose's built-in long press/selection feedback uses the same gentle cue. */

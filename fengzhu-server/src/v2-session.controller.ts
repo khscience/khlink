@@ -1,8 +1,9 @@
-import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Post, Req, UseGuards } from '@nestjs/common'
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Optional, Post, Req, UseGuards } from '@nestjs/common'
 import { DatabaseService } from './database.service'
 import { isDeviceKeyEnvelope } from './device-key-envelope'
 import { EntitlementService } from './entitlement.service'
 import { KhQuantIdentityService } from './khquant-identity.service'
+import { RelayGateway } from './relay.gateway'
 import { V2AuthGuard, type V2Request } from './v2-auth.guard'
 import { V2AuthService } from './v2-auth.service'
 
@@ -16,6 +17,7 @@ export class V2SessionController {
     private readonly database: DatabaseService,
     private readonly auth: V2AuthService,
     private readonly entitlement: EntitlementService,
+    @Optional() private readonly relay?: RelayGateway,
   ) {}
 
   @Post('session/oauth/authorization')
@@ -25,11 +27,27 @@ export class V2SessionController {
 
   @Post('session/oauth/complete')
   async complete(@Body() body: { state: string; code: string; codeVerifier: string; deviceId: string; deviceName: string; publicKey: string; keyEnvelope?: string; deviceType?: 'desktop' | 'android'; clientVersion?: string }): Promise<object> {
-    if (!body.deviceId || !body.deviceName || !body.publicKey) throw new BadRequestException('Device identity is required')
+    if (!body || typeof body !== 'object' ||
+      typeof body.deviceId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(body.deviceId) ||
+      typeof body.deviceName !== 'string' || !body.deviceName.trim() || body.deviceName.length > 128 || /[\r\n\0]/.test(body.deviceName) ||
+      typeof body.publicKey !== 'string' || !body.publicKey.trim() || body.publicKey.length > 256 || /[\r\n\0]/.test(body.publicKey)) {
+      throw new BadRequestException('Device identity is required')
+    }
     const deviceType = body.deviceType === 'android' ? 'android' : 'desktop'
     const result = await this.identity.completeAuthorization(body)
-    if (result.profile.disabled) throw new BadRequestException('This khLink account is disabled')
+    if (result.profile.disabled) {
+      const existingAccount = this.database.accountBySubject(result.profile.subject)
+      if (existingAccount) {
+        this.database.upsertAccount(result.profile)
+        this.relay?.disconnectAccount(existingAccount.id)
+      }
+      throw new BadRequestException('This khLink account is disabled')
+    }
     const accountId = this.database.upsertAccount(result.profile)
+    if (this.database.isAccountBanned(accountId)) {
+      this.relay?.disconnectAccount(accountId)
+      throw new ForbiddenException('This khLink account is banned')
+    }
     this.database.upsertEntitlement({ accountId, product: 'khquant', ...result.khQuantMembership })
     if (deviceType === 'android') {
       // A phone logs in with the khQuant account directly instead of scanning a
@@ -38,6 +56,14 @@ export class V2SessionController {
       // public key with no key envelope yet, and the always-online connector
       // wraps the account key to that key (see connector key-handoff endpoints).
       this.assertPhoneLoginAllowed(result.profile.subject, accountId)
+      const owner = this.database.findAccountDevice(body.deviceId)
+      if (owner && owner.accountId !== accountId) {
+        if (owner.type !== 'android' || owner.publicKey !== body.publicKey) throw new ConflictException('This phone is bound to another account')
+        this.database.releaseAccountDevice(owner.accountId, body.deviceId)
+        this.relay?.disconnectAccount(owner.accountId, body.deviceId)
+      } else if (owner && owner.type !== 'android') {
+        throw new ConflictException('Device identity is already registered with a different type')
+      }
       const phones = this.database.listAccountDevices(accountId).filter((device) => device.type === 'android' && device.id !== body.deviceId)
       if (phones.length >= 10) throw new BadRequestException('This account already has ten phones')
       this.database.upsertAccountDevice({ accountId, id: body.deviceId, name: body.deviceName, type: 'android', publicKey: body.publicKey })
@@ -66,13 +92,16 @@ export class V2SessionController {
     if (owner && owner.accountId !== accountId) {
       if (owner.type !== 'desktop' || owner.publicKey !== body.publicKey) throw new ConflictException('This computer is bound to another account')
       this.database.releaseDesktop(owner.accountId, body.deviceId)
+      this.relay?.disconnectAccount(owner.accountId, body.deviceId)
+      this.relay?.disconnectAccount(owner.accountId, `${body.deviceId}.connector`)
+    } else if (owner && owner.type !== 'desktop') {
+      throw new ConflictException('Device identity is already registered with a different type')
     }
     const existing = this.database.getAccountDevice(accountId, body.deviceId)
     const others = this.database.listAccountDevices(accountId).filter((device) => !device.revokedAt
       && (device.type === 'desktop' || device.type === 'connector')
       && device.id !== body.deviceId && device.id !== `${body.deviceId}.connector`)
-    const keyPending = others.length > 0 && !isDeviceKeyEnvelope(existing?.keyEnvelope)
-      && (!existing || existing.keyEnvelope === KEY_PENDING || existing.publicKey !== body.publicKey)
+    const keyPending = others.length > 0 && (!existing || !!existing.revokedAt || existing.publicKey !== body.publicKey || existing.keyEnvelope === KEY_PENDING)
     // With no other computer left, this one's key becomes the account key. If
     // it is a new holder (new installation, a revoked one coming back, or one
     // that waited for a computer that is gone now), phones may still hold the
@@ -142,7 +171,9 @@ export class V2SessionController {
   @Get('connector/devices/pending-keys') @UseGuards(V2AuthGuard)
   pendingKeys(@Req() req: V2Request): object {
     if (req.accountClaims.type !== 'connector' && req.accountClaims.type !== 'desktop') throw new ForbiddenException('Only the connector provisions phone keys')
-    const caller = req.accountClaims.deviceId.replace(/.connector$/, '')
+    const caller = req.accountClaims.deviceId.replace(/\.connector$/, '')
+    const callerDesktop = this.database.getAccountDevice(req.accountClaims.sub, caller)
+    if (callerDesktop?.keyEnvelope === KEY_PENDING) return { devices: [] }
     const devices = this.database.listAccountDevices(req.accountClaims.sub)
       .filter((device) => !device.revokedAt && device.publicKey && (
         (device.type === 'android' && !isDeviceKeyEnvelope(device.keyEnvelope))
@@ -156,8 +187,18 @@ export class V2SessionController {
   @Post('connector/devices/key') @UseGuards(V2AuthGuard)
   provideKey(@Req() req: V2Request, @Body() body: { deviceId: string; keyEnvelope: string }): object {
     if (req.accountClaims.type !== 'connector' && req.accountClaims.type !== 'desktop') throw new ForbiddenException('Only the connector provisions phone keys')
-    if (!body.deviceId || !body.keyEnvelope || body.keyEnvelope.length > 8192) throw new BadRequestException('deviceId and key envelope are required')
+    if (!body || typeof body !== 'object' || typeof body.deviceId !== 'string' || !body.deviceId || body.deviceId.length > 128 || typeof body.keyEnvelope !== 'string' || !body.keyEnvelope || body.keyEnvelope.length > 8192) {
+      throw new BadRequestException('deviceId and key envelope are required')
+    }
     if (!isDeviceKeyEnvelope(body.keyEnvelope)) throw new BadRequestException('A valid device-key v3 envelope is required')
+    const caller = req.accountClaims.deviceId.replace(/\.connector$/, '')
+    if (body.deviceId === caller || body.deviceId === req.accountClaims.deviceId) {
+      throw new ForbiddenException('Device cannot provision its own key')
+    }
+    const callerDesktop = this.database.getAccountDevice(req.accountClaims.sub, caller)
+    if (callerDesktop?.keyEnvelope === KEY_PENDING) {
+      throw new ForbiddenException('A computer waiting for its own key cannot provision other devices')
+    }
     const device = this.database.getAccountDevice(req.accountClaims.sub, body.deviceId)
     const joining = device?.type === 'desktop' && device.keyEnvelope === KEY_PENDING
     if (!device || (device.type !== 'android' && !joining) || device.revokedAt) throw new BadRequestException('Target phone is not registered')
@@ -198,7 +239,13 @@ export class V2SessionController {
   @Post('devices/revoke') @UseGuards(V2AuthGuard)
   revoke(@Req() req: V2Request, @Body() body: { deviceId: string }): object {
     if (body.deviceId === req.accountClaims.deviceId) throw new BadRequestException('Cannot revoke current device')
+    const target = this.database.getAccountDevice(req.accountClaims.sub, body.deviceId)
     this.database.revokeAccountDevice(req.accountClaims.sub, body.deviceId)
+    this.relay?.disconnectAccount(req.accountClaims.sub, body.deviceId)
+    if (target?.type === 'desktop') {
+      this.database.revokeAccountDevice(req.accountClaims.sub, `${body.deviceId}.connector`)
+      this.relay?.disconnectAccount(req.accountClaims.sub, `${body.deviceId}.connector`)
+    }
     return { revoked: true }
   }
 }

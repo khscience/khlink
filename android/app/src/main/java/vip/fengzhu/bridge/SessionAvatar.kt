@@ -112,6 +112,12 @@ object SessionAvatarStore {
         }
     }
 
+    /** A session's photo without giving it one: pages that only show it must not claim photos. */
+    fun peek(context: Context, id: String): Int {
+        ensureLoaded(context)
+        return photoOf(saved[id]) ?: autoAvatarPhoto(id)
+    }
+
     /** [photo] null: back to an automatic one, given afresh. */
     fun choose(context: Context, id: String, photo: Int?) {
         ensureLoaded(context)

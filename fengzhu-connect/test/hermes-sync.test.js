@@ -369,3 +369,22 @@ test('a picture the user sent shows as the picture and the words, not Hermes mar
   assert.equal(item.value.images.length, 1);
   assert.match(item.value.images[0].data, /^data:image\/jpeg;base64,/);
 });
+
+test('desktop ACP image survives the screenshot placeholder, restart and an identical later prompt', async () => {
+  const file = { path: 'fixture.png', mimeType: 'image/png' };
+  const ctx = context({
+    workbenchApi: { workbenchAttachments: files => files },
+    claudeAttachmentParts: args => ({ text: args.text || '', imagePaths: [file.path], images: [{ mediaType: 'image/png', data: 'QUJD' }] }),
+  });
+  const meta = {};
+  const blocks = await ctx.hermesPromptBlocks({ _workbench: true, text: '看图', attachments: [file] }, meta);
+  assert.equal(blocks[1].type, 'image');
+  const restored = JSON.parse(JSON.stringify(meta));
+  const read = async (id, text) => (await ctx.hermesItemsForMessage('hermes-fixture', restored, { id, role: 'user', content: text }))[0].value;
+  const stored = blocks[0].text + '\n[screenshot]';
+  const first = await read(1, stored);
+  assert.equal(first.text, '看图');
+  assert.equal(first.images[0].data, 'data:image/png;base64,QUJD');
+  assert.deepEqual((await read(1, stored)).images, first.images);
+  assert.equal((await read(2, '看图\n[screenshot]')).images, undefined);
+});

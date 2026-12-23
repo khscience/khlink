@@ -6,6 +6,7 @@
 // /kanban are run by the gateway itself.
 const readline = require('node:readline');
 const { EventEmitter } = require('node:events');
+const { killChildTree } = require('../process-tree');
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const PROMPT_TIMEOUT_MS = 6 * 60 * 60_000;
@@ -24,6 +25,7 @@ class HermesAcp extends EventEmitter {
     this.nextId = 0;
     this.pending = new Map();
     this.attached = new Set();   // sessions resumed/created on this child
+    this.attaching = new Map();  // sessionId -> in-flight attach Promise
     // Sessions Hermes' ACP cannot resume (see attach); they outlive a child.
     this.unresumable = new Set();
     this.models = null;          // last availableModels from session/new|resume
@@ -42,16 +44,30 @@ class HermesAcp extends EventEmitter {
     const child = this.transport.spawnAcp();
     this.child = child;
     this.attached = new Set();
+    this.attaching = new Map();
     child.stdin.on('error', () => {});
-    child.stderr.on('data', (chunk) => { this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4000); });
-    readline.createInterface({ input: child.stdout }).on('line', (line) => this._onLine(line));
+    child.stderr.on('data', (chunk) => {
+      if (this.child !== child) return;
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4000);
+    });
+    readline.createInterface({ input: child.stdout }).on('line', (line) => {
+      if (this.child !== child) return;
+      this._onLine(line);
+    });
     child.on('exit', (code, signal) => this._onExit(child, code, signal));
     child.on('error', (error) => this._onExit(child, null, error.message));
-    const init = await this._request('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: 'khLink', version: require('../../package.json').version },
-    }, 30_000);
+    let init;
+    try {
+      init = await this._request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'khLink', version: require('../../package.json').version },
+      }, 30_000);
+    } catch (error) {
+      if (this.child === child) this.child = null;
+      killChildTree(child);
+      throw error;
+    }
     this.agentInfo = init?.agentInfo || null;
     return init;
   }
@@ -61,6 +77,7 @@ class HermesAcp extends EventEmitter {
     this.child = null;
     this.ready = null;
     this.attached = new Set();
+    this.attaching = new Map();
     const tail = this.stderrTail.trim().split('\n').slice(-3).join(' | ');
     const error = new AcpError(`Hermes ACP 进程已退出（${signal || code}）${tail ? `：${tail.slice(0, 300)}` : ''}`, 'hermes-acp-exit');
     for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(error); }
@@ -71,7 +88,12 @@ class HermesAcp extends EventEmitter {
   stop() {
     const child = this.child;
     this.child = null; this.ready = null;
-    try { child?.kill(); } catch {}
+    this.attached = new Set();
+    this.attaching = new Map();
+    const error = new AcpError('Hermes ACP 已停止', 'hermes-acp-stopped');
+    for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(error); }
+    this.pending.clear();
+    if (child) killChildTree(child);
   }
 
   _write(message) {
@@ -138,16 +160,22 @@ class HermesAcp extends EventEmitter {
     if (this.unresumable.has(sessionId)) return null;
     await this.start();
     if (this.attached.has(sessionId)) return null;
-    const result = await this._request('session/resume', { sessionId, cwd: cwd || '/', mcpServers: [] }, 120_000);
-    this.attached.add(sessionId);
-    // Hermes v0.19 (its Windows install) resumes only sessions it created over
-    // ACP. For one made in its desktop app or CLI it opens a new, empty session
-    // instead and answers every prompt to the old id with "refusal"; the
-    // provenance in its answer then names that other session.
-    const provenance = result?._meta?.hermes?.sessionProvenance?.acpSessionId;
-    if (provenance && provenance !== sessionId) this.unresumable.add(sessionId); else this.unresumable.delete(sessionId);
-    if (result?.models) { this.models = result.models; this.sessionModels.set(sessionId, result.models.currentModelId); }
-    return result;
+    if (this.attaching.has(sessionId)) return this.attaching.get(sessionId);
+    const work = (async () => {
+      const result = await this._request('session/resume', { sessionId, cwd: cwd || '/', mcpServers: [] }, 120_000);
+      this.attached.add(sessionId);
+      // Hermes v0.19 (its Windows install) resumes only sessions it created over
+      // ACP. For one made in its desktop app or CLI it opens a new, empty session
+      // instead and answers every prompt to the old id with "refusal"; the
+      // provenance in its answer then names that other session.
+      const provenance = result?._meta?.hermes?.sessionProvenance?.acpSessionId;
+      if (provenance && provenance !== sessionId) this.unresumable.add(sessionId); else this.unresumable.delete(sessionId);
+      if (result?.models) { this.models = result.models; this.sessionModels.set(sessionId, result.models.currentModelId); }
+      return result;
+    })();
+    this.attaching.set(sessionId, work);
+    try { return await work; }
+    finally { if (this.attaching.get(sessionId) === work) this.attaching.delete(sessionId); }
   }
 
   /** Whether prompts to this session can go over ACP (known after attach). */

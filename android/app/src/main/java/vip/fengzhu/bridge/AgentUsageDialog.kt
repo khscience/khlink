@@ -55,7 +55,14 @@ import androidx.compose.ui.window.DialogProperties
 import java.util.Locale
 
 @Composable
-internal fun AgentUsageDialog(vm: BridgeViewModel, backend: String, connectorId: String?, unit: TokenDisplayUnit, dismiss: () -> Unit) {
+internal fun AgentUsageDialog(
+    vm: BridgeViewModel,
+    backend: String,
+    connectorId: String?,
+    unit: TokenDisplayUnit,
+    openFullDashboard: (() -> Unit)? = null,
+    dismiss: () -> Unit,
+) {
     val palette = KhThemeState.current.palette
     val snapshot by vm.agentUsage.collectAsState()
     val liveThreads by vm.threads.collectAsState()
@@ -86,6 +93,11 @@ internal fun AgentUsageDialog(vm: BridgeViewModel, backend: String, connectorId:
                     Column(Modifier.weight(1f)) {
                         Text("对话 Token 用量", color = palette.ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text("${homeTabLabel(backend, 6)} · 当前电脑", color = palette.muted, style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (openFullDashboard != null) {
+                        TextButton(openFullDashboard) {
+                            Text("全机总览", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     IconButton({ vm.loadAgentUsage(backend) }) { Icon(Icons.Default.Refresh, "刷新用量", tint = palette.ink) }
                 }

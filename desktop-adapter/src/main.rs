@@ -51,6 +51,8 @@ struct Request {
     service_tier: Option<String>,
     permission_mode: Option<String>,
     collaboration_mode: Option<String>,
+    card_title: Option<String>,
+    button: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,17 @@ struct Response {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_presence: Option<AgentPresence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_prompt: Option<DesktopApprovalPrompt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopApprovalPrompt {
+    header: String,
+    title: String,
+    detail: String,
+    buttons: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -376,6 +389,9 @@ fn run(request: Request) -> Response {
     }
     if request.action == "interrupt" {
         return interrupt(&automation, request);
+    }
+    if request.action == "resolve_approval" {
+        return resolve_approval(&automation, request);
     }
     if request.action != "dispatch" {
         return error(
@@ -672,6 +688,7 @@ fn agent_presence_snapshot() -> Response {
         mode_sync_state: None,
         reason: None,
         agent_presence: Some(detect_agent_presence()),
+        approval_prompt: None,
     }
 }
 
@@ -828,6 +845,7 @@ fn apply_settings(automation: &UIAutomation, request: Request) -> Response {
             }
             thread::sleep(Duration::from_millis(120));
         }
+        dismiss_settings_menu_if_open(automation, &root);
         // Apply approval last. YOLO may open a delayed confirmation dialog;
         // keeping it last prevents that dialog from hiding the other menus.
         if let Some(mode) = request.permission_mode.as_deref() {
@@ -1453,10 +1471,43 @@ fn visible_summary(names: &[String]) -> String {
 }
 
 // Older releases include the current model in this label; newer releases use
-// the explicit "选择模型" item. Neither item is itself a model option.
+// the explicit "选择模型" / "Select model" item. Neither item is itself a model option.
 fn is_category_name(name: &str, category_prefix: &str) -> bool {
+    let trimmed = name.trim();
     name.starts_with(category_prefix)
-        || (category_prefix == "模型 " && name.trim() == "选择模型")
+        || (category_prefix == "模型 "
+            && (trimmed == "选择模型" || trimmed.eq_ignore_ascii_case("Select model")))
+        || (category_prefix == "推理强度 "
+            && trimmed.starts_with("Reasoning effort "))
+}
+
+fn is_modern_effort_control_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == "强度" || trimmed.eq_ignore_ascii_case("Power")
+}
+
+fn is_older_models_menu_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == "旧版模型" || trimmed.eq_ignore_ascii_case("Older models")
+}
+
+fn dismiss_settings_menu_if_open(automation: &UIAutomation, root: &UIElement) {
+    let live_root = live_root_or(automation, root);
+    let open = visible_menu_items(automation, &live_root)
+        .iter()
+        .any(|(_, name)| is_settings_menu_name(name));
+    if !open {
+        return;
+    }
+    let foreground_ok = unsafe {
+        codex_main_window()
+            .map(|window| GetForegroundWindow() == window)
+            .unwrap_or(false)
+    };
+    if foreground_ok {
+        let _ = live_root.send_keys("{esc}", 0);
+        thread::sleep(Duration::from_millis(120));
+    }
 }
 
 fn category_index(names: &[String], category_prefix: &str) -> Option<usize> {
@@ -1566,20 +1617,44 @@ where
     // The current Desktop UI replaced the speed submenu with a toggle and
     // the reasoning submenu with a keyboard-adjustable scale. Keep the old
     // submenu path below for earlier Desktop releases.
-    let live_root = live_root_or(automation, root);
-    let items = visible_menu_items(automation, &live_root);
     if category == "service_tier" {
+        let live_root = live_root_or(automation, root);
+        let items = visible_menu_items(automation, &live_root);
         if let Some((toggle, _)) = items.iter().find(|(_, name)| is_modern_speed_toggle_name(name)) {
             return apply_modern_speed_toggle(toggle, desired);
         }
     }
     if category == "effort" {
-        if let Some((scale, _)) = items.iter().find(|(_, name)| name.trim() == "强度") {
-            return apply_modern_effort(automation, root, scale, desired);
+        // After a model switch, Codex Desktop animates back from the model list
+        // to the simple view. Wait briefly for either the modern Power slider or
+        // the legacy reasoning category to become visible.
+        let found = poll_until(Duration::from_millis(2000), Duration::from_millis(100), || {
+            let items = visible_menu_items(automation, &live_root_or(automation, root));
+            if let Some((scale, _)) = items.iter().find(|(_, name)| is_modern_effort_control_name(name)) {
+                return Some((true, scale.clone()));
+            }
+            let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
+            category_index(&names, category_prefix).map(|index| (false, items[index].0.clone()))
+        });
+        if let Some((true, scale)) = found {
+            return apply_modern_effort(automation, root, &scale, desired);
+        }
+    }
+    // If the popup is already showing the advanced model list (e.g. on retry),
+    // select the matching model directly without requiring the "选择模型" toggle.
+    if category == "model" {
+        let items = visible_menu_items(automation, &live_root_or(automation, root));
+        let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
+        if let Some(index) = option_index(&names, category_prefix, &matcher) {
+            if !activate_element(&items[index].0) {
+                return Err(MenuFailure::OptionNotMatched { visible: Vec::new() });
+            }
+            thread::sleep(Duration::from_millis(500));
+            return Ok(());
         }
     }
 
-    let category_item = poll_until(Duration::from_millis(1000), Duration::from_millis(100), || {
+    let category_item = poll_until(Duration::from_millis(1200), Duration::from_millis(100), || {
         let items = visible_menu_items(automation, &live_root_or(automation, root));
         let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
         category_index(&names, category_prefix).map(|index| items[index].0.clone())
@@ -1595,11 +1670,27 @@ where
         return Err(MenuFailure::CategoryNotFound { visible: Vec::new() });
     }
 
-    let option = poll_until(Duration::from_millis(2500), Duration::from_millis(100), || {
+    let mut option = poll_until(Duration::from_millis(2500), Duration::from_millis(100), || {
         let items = visible_menu_items(automation, &live_root_or(automation, root));
         let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
         option_index(&names, category_prefix, &matcher).map(|index| items[index].0.clone())
     });
+    // Codex Desktop 26.11+ groups legacy models under an "旧版模型" / "Older models" submenu.
+    if option.is_none() && category == "model" {
+        let older_item = visible_menu_items(automation, &live_root_or(automation, root))
+            .into_iter()
+            .find(|(_, name)| is_older_models_menu_name(name))
+            .map(|(el, _)| el);
+        if let Some(older) = older_item {
+            if open_menu_trigger(&older) {
+                option = poll_until(Duration::from_millis(2000), Duration::from_millis(100), || {
+                    let items = visible_menu_items(automation, &live_root_or(automation, root));
+                    let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
+                    option_index(&names, category_prefix, &matcher).map(|index| items[index].0.clone())
+                });
+            }
+        }
+    }
     let Some(option) = option else {
         let names = visible_menu_items(automation, &live_root_or(automation, root))
             .into_iter()
@@ -1624,13 +1715,22 @@ fn requested_fast_mode(tier: &str) -> Option<bool> {
 }
 
 fn is_modern_speed_toggle_name(name: &str) -> bool {
-    matches!(name.trim(), "启用快速模式" | "启用标准模式")
+    let trimmed = name.trim();
+    matches!(trimmed, "启用快速模式" | "启用标准模式")
+        || trimmed.eq_ignore_ascii_case("Enable fast mode")
+        || trimmed.eq_ignore_ascii_case("Enable standard mode")
 }
 
 fn is_settings_menu_name(name: &str) -> bool {
-    is_category_name(name, "模型 ") || name.starts_with("推理强度 ")
-        || name.starts_with("速度 ") || name.trim() == "强度"
-        || is_modern_speed_toggle_name(name)
+    let trimmed = name.trim();
+    is_category_name(name, "模型 ")
+        || is_category_name(name, "推理强度 ")
+        || name.starts_with("速度 ")
+        || is_modern_effort_control_name(trimmed)
+        || is_modern_speed_toggle_name(trimmed)
+        || is_older_models_menu_name(trimmed)
+        || trimmed == "重置为默认"
+        || trimmed.eq_ignore_ascii_case("Reset to default")
 }
 
 fn apply_modern_speed_toggle(toggle: &UIElement, tier: &str) -> Result<(), MenuFailure> {
@@ -1655,36 +1755,243 @@ fn apply_modern_speed_toggle(toggle: &UIElement, tier: &str) -> Result<(), MenuF
     Ok(())
 }
 
+const EFFORT_RANK_ULTRA: u8 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModernEffortState {
+    rank: u8,
+    position: Option<u8>,
+    total: Option<u8>,
+}
+
 fn desired_effort_rank(value: &str) -> Option<u8> {
-    match value.to_ascii_lowercase().as_str() {
-        "minimal" | "none" | "light" | "low" | "轻度" => Some(0),
-        "medium" | "standard" | "中" | "标准" => Some(1),
-        "high" | "高" | "深度" => Some(2),
-        "xhigh" | "extra-high" | "very-high" | "极高" => Some(3),
-        "max" | "最高" => Some(4),
-        "ultra" => Some(5),
+    let cleaned = value
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '。' | '.' | '，' | ',' | '!' | '！'));
+    match cleaned.to_ascii_lowercase().as_str() {
+        "none" | "无" => Some(0),
+        "minimal" | "极低" | "最低" => Some(1),
+        "light" | "low" | "轻度" | "低" => Some(2),
+        "medium" | "standard" | "中" | "标准" => Some(3),
+        "high" | "extended" | "高" | "深度" | "扩展" => Some(4),
+        "xhigh" | "extra-high" | "extra high" | "very-high" | "very high" | "极高" => Some(5),
+        "max" | "最高" => Some(6),
+        "ultra" => Some(EFFORT_RANK_ULTRA),
         _ => None,
     }
 }
 
-fn modern_effort_rank(name: &str) -> Option<u8> {
-    // The live region is e.g. "GPT-6 Astra 标准，第 2 项，共 6 项。".
-    // Require its ordinal so unrelated model text cannot be mistaken for it.
-    let (label, ordinal) = name.split_once("，第 ")?;
-    if !ordinal.contains("项") { return None; }
-    let value = label.split_whitespace().last()?;
-    desired_effort_rank(value)
+fn effort_rank_from_label(label: &str) -> Option<u8> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rank) = desired_effort_rank(trimmed) {
+        return Some(rank);
+    }
+    // Check multi-word English labels before splitting by whitespace.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(" extra high") || lower.ends_with(" very high") {
+        return Some(5);
+    }
+    if let Some(last) = trimmed.split_whitespace().last() {
+        if let Some(rank) = desired_effort_rank(last) {
+            return Some(rank);
+        }
+    }
+    // Fallback for labels without a space before a trailing Chinese effort word.
+    for (suffix, rank) in [
+        ("极高", 5),
+        ("最高", 6),
+        ("极低", 1),
+        ("最低", 1),
+        ("轻度", 2),
+        ("标准", 3),
+        ("深度", 4),
+        ("扩展", 4),
+        ("高", 4),
+        ("中", 3),
+        ("低", 2),
+        ("无", 0),
+    ] {
+        if trimmed.ends_with(suffix) {
+            return Some(rank);
+        }
+    }
+    None
 }
 
-fn read_modern_effort(automation: &UIAutomation, root: &UIElement) -> Option<u8> {
-    // The descriptive live region itself is visually hidden; constrain the
-    // search to a visible menu instead of discarding off-screen text nodes.
-    descendants_of_type(automation, &live_root_or(automation, root), ControlType::Menu)
+fn parse_leading_u8(s: &str) -> Option<u8> {
+    let digits: String = s.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u8>().ok()
+}
+
+fn modern_effort_state(name: &str) -> Option<ModernEffortState> {
+    let trimmed = name.trim();
+    // Chinese: "GPT-6.2 Astra 深度，第 3 项，共 6 项。" or "6.2 Astra 标准, 第2项, 共5项"
+    for sep in ["，第", ", 第", "， 第", ",第"] {
+        if let Some((label, rest)) = trimmed.split_once(sep) {
+            if let Some((pos_part, after_item)) = rest.split_once('项') {
+                let position = parse_leading_u8(pos_part);
+                let total = after_item
+                    .split_once('共')
+                    .and_then(|(_, t)| parse_leading_u8(t));
+                if let Some(rank) = effort_rank_from_label(label) {
+                    return Some(ModernEffortState { rank, position, total });
+                }
+            }
+        }
+    }
+    // English: "6.2 Astra Extended, 3 of 6." (may be followed by instructions in FullDescription)
+    if let Some((label, rest)) = trimmed.split_once(", ") {
+        if let Some(pos) = parse_leading_u8(rest) {
+            let after_pos = rest
+                .trim_start()
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start();
+            if let Some(after_of) = after_pos.strip_prefix("of ") {
+                if let Some(total) = parse_leading_u8(after_of) {
+                    if let Some(rank) = effort_rank_from_label(label) {
+                        return Some(ModernEffortState {
+                            rank,
+                            position: Some(pos),
+                            total: Some(total),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn modern_effort_rank(name: &str) -> Option<u8> {
+    modern_effort_state(name).map(|s| s.rank)
+}
+
+fn element_full_description(element: &UIElement) -> Option<String> {
+    element
+        .get_property_value(UIProperty::FullDescription)
+        .ok()
+        .and_then(|value| value.get_string().ok())
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn read_modern_effort(
+    automation: &UIAutomation,
+    root: &UIElement,
+    scale: &UIElement,
+    allow_header_fallback: bool,
+) -> Option<ModernEffortState> {
+    // 1. Follow `aria-describedby` directly from the slider control: works even
+    //    when the live region is a `role="status"` StatusBar or sr-only span.
+    if let Ok(described) = scale.get_described_by() {
+        for el in described {
+            if let Ok(name) = el.get_name() {
+                if let Some(state) = modern_effort_state(&name) {
+                    return Some(state);
+                }
+            }
+            for child in descendants_of_type(automation, &el, ControlType::Text) {
+                if let Ok(name) = child.get_name() {
+                    if let Some(state) = modern_effort_state(&name) {
+                        return Some(state);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(desc) = element_full_description(scale) {
+        if let Some(state) = modern_effort_state(&desc) {
+            return Some(state);
+        }
+    }
+    if let Ok(help) = scale.get_help_text() {
+        if let Some(state) = modern_effort_state(&help) {
+            return Some(state);
+        }
+    }
+    if let Ok(name) = scale.get_name() {
+        if let Some(state) = modern_effort_state(&name) {
+            return Some(state);
+        }
+    }
+    // 2. Scan visible Menu containers for StatusBar / Text / Group live regions.
+    let live_root = live_root_or(automation, root);
+    let visible_menus: Vec<UIElement> = descendants_of_type(automation, &live_root, ControlType::Menu)
         .into_iter()
         .filter(|menu| !menu.is_offscreen().unwrap_or(true))
-        .flat_map(|menu| descendants_of_type(automation, &menu, ControlType::Text))
-        .filter_map(|element| element.get_name().ok())
-        .find_map(|name| modern_effort_rank(&name))
+        .collect();
+    for menu in &visible_menus {
+        for kind in [ControlType::StatusBar, ControlType::Text, ControlType::Group] {
+            for element in descendants_of_type(automation, menu, kind) {
+                if let Ok(name) = element.get_name() {
+                    if let Some(state) = modern_effort_state(&name) {
+                        return Some(state);
+                    }
+                }
+            }
+        }
+    }
+    // 3. Fallback: read the visible effort label inside the menu header
+    //    (ViewToggleEffortLabel renders h.h[reasoningEffort] directly).
+    if allow_header_fallback {
+        for menu in &visible_menus {
+            for element in descendants_of_type(automation, menu, ControlType::Text) {
+                if element.is_offscreen().unwrap_or(true) {
+                    continue;
+                }
+                if let Ok(name) = element.get_name() {
+                    if let Some(rank) = desired_effort_rank(&name) {
+                        return Some(ModernEffortState {
+                            rank,
+                            position: None,
+                            total: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_effort_diagnostics(
+    automation: &UIAutomation,
+    root: &UIElement,
+    scale: &UIElement,
+) -> Vec<String> {
+    let mut out = vec!["effort state unknown".to_string()];
+    if let Some(desc) = element_full_description(scale) {
+        out.push(format!("desc={desc}"));
+    }
+    if let Ok(described) = scale.get_described_by() {
+        for el in described.into_iter().take(3) {
+            if let Ok(name) = el.get_name() {
+                if !name.trim().is_empty() {
+                    out.push(format!("by={name}"));
+                }
+            }
+        }
+    }
+    let live_root = live_root_or(automation, root);
+    for menu in descendants_of_type(automation, &live_root, ControlType::Menu)
+        .into_iter()
+        .filter(|menu| !menu.is_offscreen().unwrap_or(true))
+    {
+        for kind in [ControlType::StatusBar, ControlType::Text] {
+            for el in descendants_of_type(automation, &menu, kind).into_iter().take(6) {
+                if let Ok(name) = el.get_name() {
+                    let t = name.trim();
+                    if !t.is_empty() && !out.iter().any(|s| s == t) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn apply_modern_effort(
@@ -1697,22 +2004,72 @@ fn apply_modern_effort(
         .ok_or(MenuFailure::OptionNotMatched { visible: vec![] })?;
     // Ultra can open a separate full-access confirmation. Never approve that
     // dialog on the user's behalf: ask them to complete it on the computer.
-    if desired == 5 { return Err(MenuFailure::ConfirmationRequired); }
-    let mut current = read_modern_effort(automation, root)
-        .ok_or(MenuFailure::OptionNotMatched { visible: vec!["effort state unknown".into()] })?;
-    for _ in 0..6 {
-        if current == desired { return Ok(()); }
-        focus_codex();
-        let foreground_ok = unsafe { codex_main_window().map(|window| GetForegroundWindow() == window).unwrap_or(false) };
-        if !foreground_ok { return Err(MenuFailure::MenuNotOpened); }
-        let key = if current < desired { "{right}" } else { "{left}" };
-        scale.send_keys(key, 0).map_err(|_| MenuFailure::OptionNotMatched { visible: vec![] })?;
-        let previous = current;
-        current = poll_until(Duration::from_millis(1200), Duration::from_millis(100), || {
-            read_modern_effort(automation, root).filter(|rank| *rank != previous)
-        }).ok_or(MenuFailure::OptionNotMatched { visible: vec!["effort change unconfirmed".into()] })?;
+    if desired == EFFORT_RANK_ULTRA {
+        return Err(MenuFailure::ConfirmationRequired);
     }
-    Err(MenuFailure::OptionNotMatched { visible: vec!["effort value unavailable".into()] })
+    let mut current = poll_until(Duration::from_millis(1200), Duration::from_millis(100), || {
+        read_modern_effort(automation, root, scale, false)
+    })
+    .or_else(|| read_modern_effort(automation, root, scale, true))
+    .ok_or_else(|| MenuFailure::OptionNotMatched {
+        visible: collect_effort_diagnostics(automation, root, scale),
+    })?;
+    let mut visited = vec![(current.rank, current.position)];
+    for _ in 0..10 {
+        if current.rank == desired {
+            return Ok(());
+        }
+        if desired < current.rank && current.position == Some(1) {
+            return Err(MenuFailure::OptionNotMatched {
+                visible: vec![format!("at min rank={} pos=1", current.rank)],
+            });
+        }
+        if desired > current.rank && current.position.is_some() && current.position == current.total {
+            return Err(MenuFailure::OptionNotMatched {
+                visible: vec![format!(
+                    "at max rank={} pos={}",
+                    current.rank,
+                    current.position.unwrap_or(0)
+                )],
+            });
+        }
+        focus_codex();
+        let foreground_ok = unsafe {
+            codex_main_window()
+                .map(|window| GetForegroundWindow() == window)
+                .unwrap_or(false)
+        };
+        if !foreground_ok {
+            return Err(MenuFailure::MenuNotOpened);
+        }
+        let _ = scale.set_focus();
+        let key = if current.rank < desired { "{right}" } else { "{left}" };
+        scale
+            .send_keys(key, 0)
+            .map_err(|_| MenuFailure::OptionNotMatched { visible: vec![] })?;
+        let previous = current;
+        let use_header = previous.position.is_none();
+        current = poll_until(Duration::from_millis(1200), Duration::from_millis(100), || {
+            read_modern_effort(automation, root, scale, use_header)
+                .filter(|state| *state != previous)
+        })
+        .ok_or(MenuFailure::OptionNotMatched {
+            visible: vec![format!(
+                "effort change unconfirmed from rank={} pos={:?}",
+                previous.rank, previous.position
+            )],
+        })?;
+        let marker = (current.rank, current.position);
+        if visited.contains(&marker) {
+            return Err(MenuFailure::OptionNotMatched {
+                visible: vec![format!("effort value unavailable near rank={}", current.rank)],
+            });
+        }
+        visited.push(marker);
+    }
+    Err(MenuFailure::OptionNotMatched {
+        visible: vec!["effort value unavailable".into()],
+    })
 }
 
 fn find_composer_settings_button(automation: &UIAutomation, root: &UIElement) -> Option<UIElement> {
@@ -1734,8 +2091,17 @@ fn find_composer_settings_button(automation: &UIAutomation, root: &UIElement) ->
                 "更改权限",
                 "听写",
                 "发送",
+                "停止",
+                "排队",
+                "加入队列",
                 "开始新的语音聊天",
                 "开启语音聊天",
+                "Add files and more",
+                "Change permissions",
+                "Dictate",
+                "Send",
+                "Stop",
+                "Queue",
             ]
             .contains(&name.as_str())
                 || name.contains("语音")
@@ -1752,23 +2118,60 @@ fn find_composer_settings_button(automation: &UIAutomation, root: &UIElement) ->
         .map(|(_, element)| element)
 }
 
+fn strip_gpt_prefix(normalized: &str) -> &str {
+    match normalized.strip_prefix("gpt") {
+        Some(rest) if rest.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) => rest,
+        _ => normalized,
+    }
+}
+
+fn clean_model_menu_label(name: &str) -> &str {
+    let mut head = name.lines().next().unwrap_or(name).trim();
+    for suffix in [
+        "，已锁定",
+        ", locked",
+        " 已锁定",
+        " 已达到使用限额",
+        " Usage limit reached",
+        " 推荐",
+        " 默认",
+        " Default",
+    ] {
+        if let Some(stripped) = head.strip_suffix(suffix) {
+            head = stripped.trim();
+        }
+    }
+    head
+}
+
 fn model_menu_matches(name: &str, model: &str) -> bool {
     // Ignore punctuation and spacing but preserve the version and family.
-    // A substring match on "Sol" could select 6.1 when 6 was requested.
+    // Codex Desktop 26.11+ sets stripGptPrefix=true ("GPT-6.2 Astra" -> "6.2 Astra"),
+    // so compare both with and without a leading "gpt" prefix before a digit.
+    // A substring match on "Sol" could still select 6.1 when 6 was requested.
     let normalize = |value: &str| value.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect::<String>();
     let expected = normalize(model);
-    !expected.is_empty() && normalize(name) == expected
+    if expected.is_empty() {
+        return false;
+    }
+    let candidate = normalize(clean_model_menu_label(name));
+    if candidate.is_empty() {
+        return false;
+    }
+    candidate == expected || strip_gpt_prefix(&candidate) == strip_gpt_prefix(&expected)
 }
 
 fn effort_menu_matches(name: &str, effort: &str) -> bool {
     let target = match effort.to_ascii_lowercase().as_str() {
-        "minimal" | "none" | "light" | "low" | "轻度" => "轻度",
-        "medium" | "中" => "中",
-        "high" | "高" => "高",
-        "xhigh" | "extra-high" | "very-high" | "极高" => "极高",
+        "none" | "无" => "无",
+        "minimal" | "极低" | "最低" => "极低",
+        "light" | "low" | "轻度" | "低" => "轻度",
+        "medium" | "standard" | "中" | "标准" => "中",
+        "high" | "extended" | "高" | "深度" => "高",
+        "xhigh" | "extra-high" | "extra high" | "very-high" | "极高" => "极高",
         "max" | "ultra" | "最高" => "最高",
         _ => effort,
     };
@@ -2226,13 +2629,19 @@ fn is_default_codex_window(window: HWND) -> bool {
 // processes without rejecting a minimized main window.
 fn classify_agent_executable(path: &str) -> Option<&'static str> {
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    if normalized.contains("\\windowsapps\\openai.codex_")
+    if (normalized.contains("\\windowsapps\\openai.codex_")
+        || normalized.contains("\\windowsapps\\openai.codexbeta_"))
         && normalized.ends_with("\\app\\chatgpt.exe")
     {
         return Some("codex");
     }
-    if normalized.contains("\\windowsapps\\claude_")
-        && normalized.ends_with("\\app\\claude.exe")
+    // Store (MSIX) package, or the standalone installer build at
+    // `%LOCALAPPDATA%\AnthropicClaude\app-<version>\claude.exe` (this PC
+    // switched to it on 2026-12-06).
+    if (normalized.contains("\\windowsapps\\claude_")
+        && normalized.ends_with("\\app\\claude.exe"))
+        || (normalized.contains("\\anthropicclaude\\app-")
+            && normalized.ends_with("\\claude.exe"))
     {
         return Some("claude");
     }
@@ -2263,7 +2672,10 @@ fn agent_window_candidate(
         // Confirmed on this host: the main Codex Desktop, Claude Desktop and
         // Antigravity windows are all Chrome_WidgetWin_1 with these titles.
         "codex" => title.eq_ignore_ascii_case("ChatGPT") && class_name == "Chrome_WidgetWin_1",
-        "claude" => title.eq_ignore_ascii_case("Claude") && class_name == "Chrome_WidgetWin_1",
+        // Claude Desktop 19 prefixes the app name with the Code session title.
+        "claude" => class_name == "Chrome_WidgetWin_1"
+            && (title.eq_ignore_ascii_case("Claude")
+                || title.strip_suffix(" — Claude").is_some_and(|name| !name.trim().is_empty())),
         "antigravity" => {
             title.eq_ignore_ascii_case("Antigravity") && class_name == "Chrome_WidgetWin_1"
         }
@@ -2763,16 +3175,317 @@ fn list_queued(automation: &UIAutomation, request: &Request) -> Response {
     );
     // A Desktop-owned tool approval is not delivered to the connector's own
     // app-server. Observe the currently selected task's visible prompt; never
-    // click or approve it here. Both controls must be present in this window.
-    snapshot.reason = desktop_approval_observation(automation, &root, &active[0])
-        .map(|pending| if pending { "desktop_approval_pending" } else { "desktop_approval_clear" }.into());
+    // click or approve it here.
+    let (pending, prompt) = desktop_approval_observation(automation, &root, &active[0]);
+    snapshot.reason = pending
+        .map(|is_pending| if is_pending { "desktop_approval_pending" } else { "desktop_approval_clear" }.into());
+    snapshot.approval_prompt = prompt;
     snapshot
 }
 
+fn approval_button_kind(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if ["允许一次", "Allow once", "Allow Once"]
+        .iter()
+        .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    {
+        return Some("allow_once");
+    }
+    if [
+        "允许此对话",
+        "允许本会话",
+        "Allow this conversation",
+        "Allow for this conversation",
+        "Allow for this session",
+    ]
+    .iter()
+    .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    {
+        return Some("allow_session");
+    }
+    if ["始终允许", "Always allow", "Always Allow"]
+        .iter()
+        .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    {
+        return Some("allow_always");
+    }
+    if ["拒绝", "Deny"]
+        .iter()
+        .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    {
+        return Some("deny");
+    }
+    None
+}
+
+fn approval_button_sort_key(name: &str) -> u8 {
+    match approval_button_kind(name) {
+        Some("allow_once") => 0,
+        Some("allow_session") => 1,
+        Some("allow_always") => 2,
+        Some("deny") => 3,
+        _ => 4,
+    }
+}
+
+fn approval_button_matches(actual: &str, requested: &str) -> bool {
+    let actual_trimmed = actual.trim();
+    let requested_trimmed = requested.trim();
+    if actual_trimmed.is_empty() || requested_trimmed.is_empty() {
+        return false;
+    }
+    if actual_trimmed.eq_ignore_ascii_case(requested_trimmed) {
+        return true;
+    }
+    let Some(actual_kind) = approval_button_kind(actual_trimmed) else {
+        return false;
+    };
+    if let Some(requested_kind) = approval_button_kind(requested_trimmed) {
+        return actual_kind == requested_kind;
+    }
+    match requested_trimmed.to_ascii_lowercase().as_str() {
+        "allow" | "accept" | "allow_once" => actual_kind == "allow_once",
+        "allow_session" | "accept_for_session" | "acceptforsession" | "session" => {
+            actual_kind == "allow_session"
+        }
+        "allow_always" | "accept_always" | "acceptalways" | "always" => {
+            actual_kind == "allow_always"
+        }
+        "deny" | "decline" | "reject" => actual_kind == "deny",
+        _ => false,
+    }
+}
+
 fn approval_button_names_have_pending(names: &[String]) -> bool {
-    let allow = names.iter().any(|name| ["允许一次", "Allow once", "Allow Once"].contains(&name.as_str()));
-    let deny = names.iter().any(|name| ["拒绝", "Deny"].contains(&name.as_str()));
-    allow && deny
+    let allow_once = names
+        .iter()
+        .any(|name| approval_button_kind(name) == Some("allow_once"));
+    let allow_session = names
+        .iter()
+        .any(|name| approval_button_kind(name) == Some("allow_session"));
+    let allow_always = names
+        .iter()
+        .any(|name| approval_button_kind(name) == Some("allow_always"));
+    let deny = names
+        .iter()
+        .any(|name| approval_button_kind(name) == Some("deny"));
+    ((allow_once || allow_session || allow_always) && deny) || (allow_always && allow_session)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in value.chars().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_approval_prompt_from_texts(
+    texts: &[String],
+    mut buttons: Vec<String>,
+) -> DesktopApprovalPrompt {
+    buttons.sort_by_key(|name| approval_button_sort_key(name));
+    buttons.dedup_by(|a, b| a.trim().eq_ignore_ascii_case(b.trim()));
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in texts {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if buttons
+            .iter()
+            .any(|btn| btn.trim().eq_ignore_ascii_case(value))
+            || approval_button_kind(value).is_some()
+        {
+            continue;
+        }
+        if cleaned.last().is_some_and(|prev| prev == value) {
+            continue;
+        }
+        if !cleaned.iter().any(|existing| existing == value) {
+            cleaned.push(value.to_string());
+        }
+    }
+    if cleaned.is_empty() {
+        return DesktopApprovalPrompt {
+            header: "Codex".into(),
+            title: "电脑端正在等待批准".into(),
+            detail: String::new(),
+            buttons,
+        };
+    }
+    if cleaned.len() == 1 {
+        return DesktopApprovalPrompt {
+            header: "Codex".into(),
+            title: truncate_chars(&cleaned[0], 240),
+            detail: String::new(),
+            buttons,
+        };
+    }
+    let first = &cleaned[0];
+    let looks_like_header = first.chars().count() <= 36
+        && !first.contains('\n')
+        && !first.ends_with('?')
+        && !first.ends_with('？');
+    let (header, title, rest) = if looks_like_header {
+        (first.clone(), cleaned[1].clone(), &cleaned[2..])
+    } else {
+        ("Codex".to_string(), cleaned[0].clone(), &cleaned[1..])
+    };
+    let detail = truncate_chars(&rest.join("\n"), 1200);
+    DesktopApprovalPrompt {
+        header: truncate_chars(&header, 64),
+        title: truncate_chars(&title, 240),
+        detail,
+        buttons,
+    }
+}
+
+struct ObservedApprovalCard {
+    prompt: DesktopApprovalPrompt,
+    buttons: Vec<(String, UIElement)>,
+}
+
+fn element_has_positive_area(element: &UIElement) -> bool {
+    element
+        .get_bounding_rectangle()
+        .map(|r| r.get_right() > r.get_left() && r.get_bottom() > r.get_top())
+        .unwrap_or(false)
+}
+
+fn observe_approval_card(automation: &UIAutomation, root: &UIElement) -> Option<ObservedApprovalCard> {
+    let candidates: Vec<(String, UIElement)> = descendants_of_type(automation, root, ControlType::Button)
+        .into_iter()
+        .filter(|element| element.is_enabled().unwrap_or(false))
+        .filter_map(|element| {
+            let name = element.get_name().unwrap_or_default().trim().to_string();
+            if approval_button_kind(&name).is_some() {
+                Some((name, element))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return None;
+    }
+    let all_names: Vec<String> = candidates.iter().map(|(name, _)| name.clone()).collect();
+    if !approval_button_names_have_pending(&all_names) {
+        return None;
+    }
+    let root_height = root
+        .get_bounding_rectangle()
+        .map(|r| (r.get_bottom() - r.get_top()).max(0))
+        .unwrap_or(0);
+    let max_card_height = if root_height > 0 {
+        ((root_height as f64) * 0.7).round() as i32
+    } else {
+        640
+    };
+    let Ok(walker) = automation.get_control_view_walker() else {
+        return None;
+    };
+    // Prefer candidates that are on-screen as seeds first so narrow windows
+    // where right-hand buttons are clipped still anchor on the visible card.
+    let mut seeds: Vec<&UIElement> = candidates
+        .iter()
+        .filter(|(_, el)| !el.is_offscreen().unwrap_or(true) && element_has_positive_area(el))
+        .map(|(_, el)| el)
+        .collect();
+    if seeds.is_empty() {
+        seeds = candidates.iter().map(|(_, el)| el).collect();
+    }
+    for seed in seeds {
+        let mut ancestor = seed.clone();
+        let mut best_container: Option<(UIElement, Vec<(String, UIElement)>, Vec<String>)> = None;
+        for _ in 0..8 {
+            let Ok(parent) = walker.get_parent(&ancestor) else {
+                break;
+            };
+            ancestor = parent;
+            if automation.compare_elements(&ancestor, root).unwrap_or(true) {
+                break;
+            }
+            if matches!(
+                ancestor.get_control_type().ok(),
+                Some(ControlType::Document | ControlType::Window)
+            ) {
+                break;
+            }
+            // Stop before climbing out of the approval card into the composer dock.
+            if !descendants_of_type(automation, &ancestor, ControlType::Edit).is_empty() {
+                break;
+            }
+            if let Ok(rect) = ancestor.get_bounding_rectangle() {
+                let height = rect.get_bottom() - rect.get_top();
+                if height > max_card_height && best_container.is_some() {
+                    break;
+                }
+            }
+            let local_buttons: Vec<(String, UIElement)> =
+                descendants_of_type(automation, &ancestor, ControlType::Button)
+                    .into_iter()
+                    .filter(|el| el.is_enabled().unwrap_or(false))
+                    .filter_map(|el| {
+                        let name = el.get_name().unwrap_or_default().trim().to_string();
+                        if approval_button_kind(&name).is_some() {
+                            Some((name, el))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            let local_names: Vec<String> = local_buttons.iter().map(|(n, _)| n.clone()).collect();
+            if !approval_button_names_have_pending(&local_names) {
+                continue;
+            }
+            let any_visible = (!ancestor.is_offscreen().unwrap_or(true)
+                && element_has_positive_area(&ancestor))
+                || local_buttons
+                    .iter()
+                    .any(|(_, el)| !el.is_offscreen().unwrap_or(true) && element_has_positive_area(el));
+            if !any_visible {
+                continue;
+            }
+            let texts: Vec<String> = descendants_of_type(automation, &ancestor, ControlType::Text)
+                .into_iter()
+                .map(|el| el.get_name().unwrap_or_default().trim().to_string())
+                .filter(|value| !value.is_empty())
+                .collect();
+            let non_button_texts = texts
+                .iter()
+                .filter(|text| {
+                    approval_button_kind(text).is_none()
+                        && !local_names.iter().any(|btn| btn.eq_ignore_ascii_case(text))
+                })
+                .count();
+            let prev_texts = best_container
+                .as_ref()
+                .map(|(_, _, prev)| {
+                    prev.iter()
+                        .filter(|text| approval_button_kind(text).is_none())
+                        .count()
+                })
+                .unwrap_or(0);
+            if best_container.is_none() || non_button_texts > prev_texts {
+                best_container = Some((ancestor.clone(), local_buttons, texts));
+            }
+            // Once we have at least header + title text (2+ non-button texts),
+            // we have captured the full request card.
+            if non_button_texts >= 2 {
+                break;
+            }
+        }
+        if let Some((_, buttons, texts)) = best_container {
+            let names: Vec<String> = buttons.iter().map(|(n, _)| n.clone()).collect();
+            let prompt = extract_approval_prompt_from_texts(&texts, names);
+            return Some(ObservedApprovalCard { prompt, buttons });
+        }
+    }
+    None
 }
 
 fn approval_row_status(rows: &[String], title: &str) -> Option<bool> {
@@ -2790,23 +3503,204 @@ fn approval_row_status(rows: &[String], title: &str) -> Option<bool> {
     if matched.len() == 1 { Some(matched[0]) } else { None }
 }
 
-fn desktop_approval_observation(automation: &UIAutomation, root: &UIElement, title: &str) -> Option<bool> {
+fn desktop_approval_observation(
+    automation: &UIAutomation,
+    root: &UIElement,
+    title: &str,
+) -> (Option<bool>, Option<DesktopApprovalPrompt>) {
     // The sidebar supplies an explicit state even when the prompt is scrolled
-    // away; checking it first avoids several full-tree searches on every poll.
+    // away; checking it first avoids scanning buttons on every idle poll.
     let rows: Vec<String> = descendants_of_type(automation, root, ControlType::ListItem)
         .into_iter().map(|element| element.get_name().unwrap_or_default()).collect();
-    if let Some(status) = approval_row_status(&rows, title) { return Some(status); }
-    let names: Vec<String> = ["允许一次", "Allow once", "Allow Once", "拒绝", "Deny"]
-        .into_iter()
-        .flat_map(|name| descendants_named(automation, root, name))
-        .filter(|element| element.get_control_type().ok() == Some(ControlType::Button)
-            && !element.is_offscreen().unwrap_or(true))
-        .map(|element| element.get_name().unwrap_or_default())
+    match approval_row_status(&rows, title) {
+        Some(false) => return (Some(false), None),
+        Some(true) => {
+            let prompt = observe_approval_card(automation, root).map(|card| card.prompt);
+            return (Some(true), prompt);
+        }
+        None => {}
+    }
+    if let Some(card) = observe_approval_card(automation, root) {
+        return (Some(true), Some(card.prompt));
+    }
+    // When the sidebar is collapsed but the active task's composer is visible
+    // (Codex Desktop pins approval cards directly above the composer), absence
+    // of an approval card confirms no approval is currently pending.
+    if active_document_title(automation, root)
+        .as_deref()
+        .is_some_and(|active| title_matches(active, title))
+        && find_composer_in(automation, root).is_some()
+    {
+        return (Some(false), None);
+    }
+    (None, None)
+}
+
+fn resolve_approval(automation: &UIAutomation, request: Request) -> Response {
+    let button_query = request
+        .button
+        .as_deref()
+        .or(request.target.as_deref())
+        .unwrap_or_default()
+        .trim();
+    if button_query.is_empty()
+        || (approval_button_kind(button_query).is_none()
+            && !matches!(
+                button_query.to_ascii_lowercase().as_str(),
+                "allow"
+                    | "accept"
+                    | "allow_once"
+                    | "allow_session"
+                    | "accept_for_session"
+                    | "acceptforsession"
+                    | "session"
+                    | "allow_always"
+                    | "accept_always"
+                    | "acceptalways"
+                    | "always"
+                    | "deny"
+                    | "decline"
+                    | "reject"
+            ))
+    {
+        return error(
+            "invalid_approval_button",
+            "A valid approval decision button is required",
+            "not_sent",
+        );
+    }
+    let thread_id = request.thread_id.as_deref().unwrap_or_default();
+    let expected_title = request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let previous = unsafe { GetForegroundWindow() };
+    let mut switched = false;
+    let root = if let Some(existing) = codex_root(automation) {
+        let already_active = expected_title
+            .map(|title| is_active_task(automation, &existing, title))
+            .unwrap_or(false);
+        if already_active {
+            existing
+        } else if valid_thread_id(thread_id) {
+            switched = true;
+            match select_requested_task(automation, thread_id, expected_title) {
+                Ok(value) => value,
+                Err(message) => {
+                    restore_foreground(previous);
+                    return error("task_identity_unconfirmed", &message, "not_sent");
+                }
+            }
+        } else {
+            return error(
+                "task_identity_unconfirmed",
+                "Codex Desktop is not showing the requested task",
+                "not_sent",
+            );
+        }
+    } else {
+        return error(
+            "desktop_not_ready",
+            "Codex Desktop was not found",
+            "not_sent",
+        );
+    };
+    let finish = |response: Response| {
+        if switched {
+            restore_foreground(previous);
+        }
+        response
+    };
+    let Some(card) = observe_approval_card(automation, &root) else {
+        return finish(error(
+            "approval_not_found",
+            "No active Codex Desktop approval prompt was found",
+            "not_sent",
+        ));
+    };
+    if let Some(expected_card) = request
+        .card_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !title_matches(&card.prompt.title, expected_card) {
+            return finish(error(
+                "approval_mismatch",
+                "The active Codex Desktop approval prompt changed before clicking",
+                "not_sent",
+            ));
+        }
+    }
+    let matches: Vec<&(String, UIElement)> = card
+        .buttons
+        .iter()
+        .filter(|(label, _)| approval_button_matches(label, button_query))
         .collect();
-    if approval_button_names_have_pending(&names) { return Some(true); }
-    // With a collapsed or unavailable sidebar, absence of buttons is not
-    // proof that the task no longer needs approval.
-    None
+    if matches.is_empty() {
+        return finish(error(
+            "approval_button_not_found",
+            "The requested approval button is not present on the active prompt",
+            "not_sent",
+        ));
+    }
+    if matches.len() > 1 {
+        return finish(error(
+            "approval_button_ambiguous",
+            "Multiple approval buttons matched the requested action",
+            "not_sent",
+        ));
+    }
+    let target_button = &matches[0].1;
+    let Ok(pattern) = target_button.get_pattern::<UIInvokePattern>() else {
+        return finish(error(
+            "approval_invoke_unavailable",
+            "The approval button does not expose UIA InvokePattern",
+            "not_sent",
+        ));
+    };
+    if let Some(id) = request.transport_id {
+        use std::io::Write;
+        let mut stdout = io::stdout();
+        let _ = writeln!(stdout, "{{\"id\":{id},\"phase\":\"write\"}}");
+        let _ = stdout.flush();
+    }
+    if pattern.invoke().is_err() {
+        return finish(error(
+            "approval_invoke_failed",
+            "Failed to invoke the Codex Desktop approval button",
+            "uncertain",
+        ));
+    }
+    let original_title = card.prompt.title.clone();
+    let original_buttons = card.prompt.buttons.clone();
+    for _ in 0..16 {
+        thread::sleep(Duration::from_millis(150));
+        match observe_approval_card(automation, &root) {
+            None => {
+                return finish(ok(
+                    "approval_resolved",
+                    "Codex Desktop approval prompt was resolved",
+                ));
+            }
+            Some(next)
+                if next.prompt.title != original_title
+                    || next.prompt.buttons != original_buttons =>
+            {
+                return finish(ok(
+                    "approval_resolved",
+                    "Codex Desktop approval prompt advanced to a new prompt",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    finish(error(
+        "approval_unconfirmed",
+        "Codex Desktop approval prompt remained visible after invoking the button",
+        "uncertain",
+    ))
 }
 
 fn visible_queued_items(automation: &UIAutomation, root: &UIElement) -> Vec<DesktopQueuedItem> {
@@ -2879,6 +3773,7 @@ fn queue_snapshot(active_title: Option<String>, items: Vec<DesktopQueuedItem>) -
         mode_sync_state: None,
         reason: None,
         agent_presence: None,
+        approval_prompt: None,
     }
 }
 
@@ -3140,10 +4035,35 @@ mod agent_presence_tests {
         );
         assert_eq!(
             classify_agent_executable(
+                r"C:\Users\me\AppData\Local\AnthropicClaude\app-18.35363.2\claude.exe"
+            ),
+            Some("claude")
+        );
+        assert_eq!(
+            classify_agent_executable(
+                r"C:\Users\me\AppData\Roaming\Claude\claude-code\2.1.335\b4d854cb6e07\claude.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_agent_executable(
                 r"C:\Users\me\AppData\Local\Programs\antigravity\Antigravity.exe"
             ),
             Some("antigravity")
         );
+    }
+    #[test]
+    fn claude_session_title_requires_a_main_window() {
+        let title = "03 khQuant 主程序 — Claude";
+        let chrome = "Chrome_WidgetWin_1";
+        assert!(agent_window_candidate("claude", true, false, false, title, chrome));
+        assert!(agent_window_candidate("claude", false, true, false, title, chrome));
+        assert!(!agent_window_candidate("claude", false, false, false, title, chrome));
+        assert!(!agent_window_candidate("claude", true, false, true, title, chrome));
+        assert!(!agent_window_candidate("claude", true, false, false, title, "tooltips_class32"));
+        for name in ["— Claude", "Claude Settings", "Project — Claude Code", "Claude — Help"] {
+            assert!(!agent_window_candidate("claude", true, false, false, name, chrome));
+        }
     }
     #[test]
     fn minimized_main_window_still_counts_but_hidden_tool_windows_do_not() {
@@ -3211,6 +4131,7 @@ fn ok(code: &str, message: &str) -> Response {
         mode_sync_state: None,
         reason: None,
         agent_presence: None,
+        approval_prompt: None,
     }
 }
 fn mode_error(
@@ -3233,6 +4154,7 @@ fn mode_error(
         mode_sync_state: Some(sync_state.into()),
         reason: Some(message.into()),
         agent_presence: None,
+        approval_prompt: None,
     }
 }
 fn error(code: &str, message: &str, delivery: &str) -> Response {
@@ -3248,6 +4170,7 @@ fn error(code: &str, message: &str, delivery: &str) -> Response {
         mode_sync_state: None,
         reason: None,
         agent_presence: None,
+        approval_prompt: None,
     }
 }
 fn print(value: Response, code: i32) {
@@ -3259,9 +4182,9 @@ fn print(value: Response, code: i32) {
 mod settings_menu_tests {
     use super::{
         category_index, desired_effort_rank, effort_menu_matches, is_modern_speed_toggle_name,
-        is_settings_menu_name, menu_failure_code,
-        model_menu_matches, modern_effort_rank, option_index, poll_until, requested_fast_mode,
-        tier_menu_matches, visible_summary, MenuFailure,
+        is_settings_menu_name, menu_failure_code, model_menu_matches, modern_effort_rank,
+        modern_effort_state, option_index, poll_until, requested_fast_mode, tier_menu_matches,
+        visible_summary, MenuFailure, ModernEffortState, EFFORT_RANK_ULTRA,
     };
     use std::cell::Cell;
     use std::time::Duration;
@@ -3333,8 +4256,18 @@ mod settings_menu_tests {
         assert!(model_menu_matches("GPT-6 Astra", "gpt-6-astra"));
         assert!(model_menu_matches("GPT-6.1 Sol", "gpt-6.1-sol"));
         assert!(!model_menu_matches("GPT-6.1 Sol", "gpt-6-sol"));
+        // Codex Desktop 26.11+ strips the "GPT-" prefix in the model picker list.
+        assert!(model_menu_matches("6.2 Astra", "gpt-6.2-astra"));
+        assert!(model_menu_matches("6.1 Sol", "gpt-6.1-sol"));
+        assert!(model_menu_matches("5.4", "gpt-5.4"));
+        assert!(model_menu_matches("5.4 mini", "gpt-5.4-mini"));
+        assert!(model_menu_matches("6.2 Astra 推荐", "gpt-6.2-astra"));
+        assert!(!model_menu_matches("5.4 mini", "gpt-5.4"));
+        assert!(!model_menu_matches("6.1 Sol", "gpt-6-sol"));
+        assert!(!model_menu_matches("5.4", "gpt-5.5"));
         assert!(effort_menu_matches("中", "medium"));
         assert!(effort_menu_matches("极高", "xhigh"));
+        assert!(effort_menu_matches("极低", "minimal"));
         assert!(!effort_menu_matches("高", "xhigh"));
         assert!(tier_menu_matches("快速 2 倍速", "priority"));
         assert!(tier_menu_matches("标准", "default"));
@@ -3342,19 +4275,48 @@ mod settings_menu_tests {
 
     #[test]
     fn modern_strength_and_speed_read_exact_known_values() {
-        assert_eq!(modern_effort_rank("GPT-6 Astra 标准，第 2 项，共 6 项。"), Some(1));
-        assert_eq!(modern_effort_rank("GPT-6.1 Sol Max，第 5 项，共 6 项。"), Some(4));
+        assert_eq!(
+            modern_effort_state("GPT-6 Astra 标准，第 2 项，共 6 项。"),
+            Some(ModernEffortState { rank: 3, position: Some(2), total: Some(6) })
+        );
+        assert_eq!(
+            modern_effort_state("6.2 Astra 深度，第 3 项，共 6 项。 使用左右方向键调整强度"),
+            Some(ModernEffortState { rank: 4, position: Some(3), total: Some(6) })
+        );
+        assert_eq!(
+            modern_effort_state("6.2 Astra 极低，第1项，共5项。"),
+            Some(ModernEffortState { rank: 1, position: Some(1), total: Some(5) })
+        );
+        assert_eq!(
+            modern_effort_state("6.2 Astra Extra High, 4 of 6. Use Left and Right arrow keys to adjust power"),
+            Some(ModernEffortState { rank: 5, position: Some(4), total: Some(6) })
+        );
+        assert_eq!(
+            modern_effort_state("6.2 Astra Extended, 3 of 6."),
+            Some(ModernEffortState { rank: 4, position: Some(3), total: Some(6) })
+        );
+        assert_eq!(modern_effort_rank("GPT-6.1 Sol Max，第 5 项，共 6 项。"), Some(6));
         assert_eq!(modern_effort_rank("GPT-6 Astra 标准"), None);
-        assert_eq!(desired_effort_rank("ultra"), Some(5));
+        assert_eq!(desired_effort_rank("ultra"), Some(EFFORT_RANK_ULTRA));
+        assert_eq!(desired_effort_rank("minimal"), Some(1));
+        assert_eq!(desired_effort_rank("low"), Some(2));
+        assert_eq!(desired_effort_rank("medium"), Some(3));
+        assert_eq!(desired_effort_rank("high"), Some(4));
+        assert_eq!(desired_effort_rank("xhigh"), Some(5));
+        assert_eq!(desired_effort_rank("max"), Some(6));
         assert_eq!(desired_effort_rank("unrecognised"), None);
         assert_eq!(requested_fast_mode("priority"), Some(true));
         assert_eq!(requested_fast_mode("default"), Some(false));
         assert_eq!(requested_fast_mode("unrecognised"), None);
         assert!(is_modern_speed_toggle_name("启用快速模式"));
         assert!(is_modern_speed_toggle_name("启用标准模式"));
+        assert!(is_modern_speed_toggle_name("Enable fast mode"));
         assert!(!is_modern_speed_toggle_name("重置为默认"));
         assert!(!is_settings_menu_name("文件"));
         assert!(is_settings_menu_name("选择模型"));
+        assert!(is_settings_menu_name("Select model"));
+        assert!(is_settings_menu_name("旧版模型"));
+        assert!(is_settings_menu_name("Power"));
         assert_eq!(menu_failure_code("effort", &MenuFailure::ConfirmationRequired), "effort_confirmation_required");
     }
 }
@@ -3495,12 +4457,45 @@ mod guarded_write_tests {
 mod tests {
     #[test]
     fn desktop_approval_requires_both_visible_decision_buttons() {
-        use super::approval_button_names_have_pending as pending;
+        use super::{
+            approval_button_matches, approval_button_names_have_pending as pending,
+            classify_agent_executable, extract_approval_prompt_from_texts,
+        };
         assert!(pending(&["允许一次".into(), "拒绝".into()]));
         assert!(pending(&["Allow once".into(), "Deny".into()]));
+        assert!(pending(&["始终允许".into(), "允许此对话".into(), "拒绝".into()]));
+        assert!(pending(&["Always allow".into(), "Allow this conversation".into(), "Deny".into()]));
+        assert!(pending(&["允许此对话".into(), "拒绝".into()]));
+        assert!(pending(&["始终允许".into(), "拒绝".into()]));
+        assert!(pending(&["始终允许".into(), "允许此对话".into()]));
         assert!(!pending(&["允许一次".into()]));
+        assert!(!pending(&["始终允许".into()]));
         assert!(!pending(&["拒绝".into()]));
         assert!(!pending(&["已允许".into(), "拒绝".into()]));
+        assert!(approval_button_matches("始终允许", "始终允许"));
+        assert!(approval_button_matches("始终允许", "allow_always"));
+        assert!(approval_button_matches("允许此对话", "allow_session"));
+        assert!(approval_button_matches("Allow this conversation", "允许此对话"));
+        assert!(approval_button_matches("拒绝", "deny"));
+        assert!(!approval_button_matches("拒绝", "allow_always"));
+        let cua = extract_approval_prompt_from_texts(
+            &[
+                "Computer Use".into(),
+                "允许 ChatGPT 使用 MiniMax Code?".into(),
+                "始终允许".into(),
+                "允许此对话".into(),
+                "拒绝".into(),
+            ],
+            vec!["拒绝".into(), "始终允许".into(), "允许此对话".into()],
+        );
+        assert_eq!(cua.header, "Computer Use");
+        assert_eq!(cua.title, "允许 ChatGPT 使用 MiniMax Code?");
+        assert_eq!(cua.detail, "");
+        assert_eq!(cua.buttons, vec!["允许此对话", "始终允许", "拒绝"]);
+        assert_eq!(
+            classify_agent_executable(r"C:\Program Files\WindowsApps\OpenAI.CodexBeta_26.727.4816.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"),
+            Some("codex")
+        );
         assert_eq!(super::approval_row_status(&["回复好的Needs approval".into()], "回复好的"), Some(true));
         assert_eq!(super::approval_row_status(&["回复好的".into()], "回复好的"), Some(false));
         assert_eq!(super::approval_row_status(&["其他对话Needs approval".into()], "回复好的"), None);

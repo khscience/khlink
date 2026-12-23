@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common'
 import { AdminController } from './admin.controller'
 import { AdminGuard } from './admin.guard'
 import { DownloadMetricsService } from './download-metrics.service'
+import { EventRetentionService } from './event-retention.service'
 import { AuthController } from './auth.controller'
 import { BillingController } from './billing.controller'
 import { AuthGuard } from './auth.guard'
@@ -24,6 +25,6 @@ import { V2SessionController } from './v2-session.controller'
 
 @Module({
   controllers: [AdminController, AuthController, EventController, HistoryController, KhQuantIdentityController, V2SessionController, PairingController, BillingController, V2EventController, V2HistoryController],
-  providers: [DatabaseService, DownloadMetricsService, AdminGuard, AuthService, AuthGuard, RelayGateway, KhQuantIdentityService, EntitlementService, TrafficService, V2AuthService, V2AuthGuard, V2WriteGuard, PairingService],
+  providers: [DatabaseService, DownloadMetricsService, EventRetentionService, AdminGuard, AuthService, AuthGuard, RelayGateway, KhQuantIdentityService, EntitlementService, TrafficService, V2AuthService, V2AuthGuard, V2WriteGuard, PairingService],
 })
 export class AppModule {}

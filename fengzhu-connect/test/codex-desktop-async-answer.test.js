@@ -40,6 +40,19 @@ test('the exact live single-question call and option are required; free text rem
   assert.equal(prepareAsyncAnswer(reply, live([start, { ...ask, questions: [{ ...ask.questions[0], options: ['茶', '茶'] }] }])), null);
 });
 
+test('only the matching normal completion leaves an unanswered native panel eligible', () => {
+  const reply = parseAsyncAnswer(payload());
+  const end = { type: 'end', at: 3, turnId: start.turnId };
+  const completed = { ...live([start, ask, end]), status: 'completed', statusMarker: { at: 3 }, statusTurnId: start.turnId };
+  assert.equal(prepareAsyncAnswer(reply, completed).answer.value, '咖啡');
+  for (const change of [
+    { status: 'cancelled' }, { status: 'failed' }, { statusTurnId: 'another-turn' },
+    { statusMarker: { at: 4 } }, { turnStartMarker: { at: 4 } }, { questionEvents: [ask, end] },
+    { questionEvents: [start, ask, end, { type: 'answer', at: 4, ids: [id] }] },
+    { questionEvents: [start, ask, end, { ...start, at: 4, turnId: 'new' }] },
+  ]) assert.equal(prepareAsyncAnswer(reply, { ...completed, ...change }), null);
+});
+
 test('native receipt must be a complete new unescaped user record for the exact question and answer', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-native-async-'));
   const file = path.join(dir, 'rollout.jsonl');
@@ -134,4 +147,43 @@ test('the Windows PowerShell 5 script remains ASCII and accepts a noninteractive
     const text = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', prefixFile, '-InputFile', file], { encoding: 'utf8' });
     assert.equal(text.trim(), `steps=${count}`);
   }
+});
+
+test('rendered inline-code titles match their text but two indistinguishable questions cannot be answered', () => {
+  const { displayedQuestion } = require('../src/codex-desktop-async-answer');
+  const title = '`finesse-ui` 使用哪种风格？';
+  const plain = 'finesse-ui 使用哪种风格？';
+  assert.equal(displayedQuestion(title), plain);
+  const reply = { ...parseAsyncAnswer(payload()), question: title };
+  const formatted = { ...ask, questions: [{ ...ask.questions[0], question: title }] };
+  assert.equal(prepareAsyncAnswer(reply, live([start, formatted])).answer.value, '咖啡');
+  const alias = { ...ask, callId: 'call-b', at: 3, questions: [{ ...ask.questions[0],
+    id: JSON.stringify(['request_user_input_async', 'call-b', 0]), question: plain }] };
+  assert.equal(prepareAsyncAnswer(reply, live([start, formatted, alias])), null);
+});
+
+test('the Windows driver only joins complete adjacent title fragments on the request card', { skip: process.platform !== 'win32' }, t => {
+  const { execFileSync } = require('node:child_process');
+  const source = fs.readFileSync(path.join(__dirname, '../scripts/codex-desktop-answer.ps1'), 'utf8');
+  const matcher = source.slice(source.indexOf('function Matches-Heading'), source.indexOf('function Get-Card'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-split-heading-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'verify.ps1');
+  fs.writeFileSync(script, [
+    'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes',
+    'function Elements($panel,$type) { return @() }',
+    matcher,
+    '$data = @{ question = "raw"; heading = "finesse-ui style?" }',
+    '$panel = [pscustomobject]@{ Current=@{ ClassName="@container/request-card" } }',
+    '$panel | Add-Member ScriptMethod FindAll { return $children }',
+    'function Node($type,$name) { [pscustomobject]@{ Current=@{ControlType=$type; Name=$name; IsOffscreen=$false} } }',
+    '$text=[System.Windows.Automation.ControlType]::Text; $button=[System.Windows.Automation.ControlType]::Button',
+    '$first=Node $text "finesse-ui"; $last=Node $text " style?"; $divider=Node $button "skip"',
+    '$children=@($first,$last,$divider); if (-not (Matches-Heading $panel)) { exit 1 }',
+    '$children=@($first,$divider,$last); if (Matches-Heading $panel) { exit 2 }',
+    '$children=@($first,$last,(Node $text " more")); if (Matches-Heading $panel) { exit 3 }',
+    '$children=@($first,$last,$divider,$first,$last); if (Matches-Heading $panel) { exit 4 }',
+    '$panel.Current.ClassName="transcript"; $children=@($first,$last); if (Matches-Heading $panel) { exit 5 }',
+  ].join('\n'));
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script]);
 });

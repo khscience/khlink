@@ -6,6 +6,14 @@ import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { AccountDevice, AccountProfile, AuthDevice, DeviceType, EncryptedFrame, KhQuantProfile, StoredEntitlement } from './types'
 
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+function rowPayloadBytes(row: { ciphertext?: string; nonce?: string }): number {
+  const ct = typeof row.ciphertext === 'string' ? Buffer.byteLength(row.ciphertext, 'utf8') : 0
+  const nc = typeof row.nonce === 'string' ? Buffer.byteLength(row.nonce, 'utf8') : 0
+  return ct + nc + 128
+}
+
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   private db!: Database.Database
@@ -18,6 +26,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     mkdirSync(dirname(path), { recursive: true })
     this.db = new Database(path)
     this.db.pragma('journal_mode = WAL')
+    this.db.pragma('busy_timeout = 15000')
     this.db.pragma('foreign_keys = ON')
     this.migrate()
   }
@@ -121,6 +130,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         UNIQUE(account_id, id), FOREIGN KEY(account_id) REFERENCES accounts_v2(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_account_events_v2_target ON account_events_v2(account_id, target_device_id, sequence);
+      CREATE INDEX IF NOT EXISTS idx_account_events_v2_account_seq_src_tgt ON account_events_v2(account_id, sequence, source_device_id, target_device_id);
       CREATE TABLE IF NOT EXISTS account_history_threads_v2 (
         account_id TEXT NOT NULL, id TEXT NOT NULL, connector_id TEXT NOT NULL, nonce TEXT NOT NULL,
         ciphertext TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
@@ -162,6 +172,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       this.db.exec('UPDATE account_history_threads_v2 SET changed_at=updated_at')
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_account_history_threads_v2_changed ON account_history_threads_v2(account_id, changed_at)')
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_account_history_threads_v2_updated ON account_history_threads_v2(account_id, updated_at DESC)')
     // The last stamp given out per account. MAX(changed_at) would go back when
     // the newest row is deleted, and the next row could reuse a stamp a phone
     // has already passed.
@@ -176,9 +187,14 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     this.db.exec(`CREATE TABLE IF NOT EXISTS account_history_items_changed_v2 (
       account_id TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts_v2(id) ON DELETE CASCADE)`)
     // Older deployments created this as a unique partial index, which made
-    // the account schema accidentally single-computer. Replace it with a
-    // normal lookup index so each installation can own its own connector.
-    this.db.exec('DROP INDEX IF EXISTS idx_account_devices_v2_active_desktop')
+    // the account schema accidentally single-computer. Replace it only when
+    // the existing index definition is actually UNIQUE.
+    const activeDesktopIdx = this.db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_account_devices_v2_active_desktop'",
+    ).get() as { sql?: string } | undefined
+    if (activeDesktopIdx?.sql && /CREATE\s+UNIQUE\s+INDEX/i.test(activeDesktopIdx.sql)) {
+      this.db.exec('DROP INDEX idx_account_devices_v2_active_desktop')
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_account_devices_v2_active_desktop ON account_devices_v2(account_id) WHERE type=\'desktop\' AND revoked_at IS NULL')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS admin_nonces_v2 (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
@@ -214,17 +230,22 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   upsertAccount(input: KhQuantProfile): string {
-    const now = Date.now()
-    const existing = this.db.prepare('SELECT id FROM accounts_v2 WHERE khquant_subject=?').get(input.subject) as { id: string } | undefined
-    const id = existing?.id || randomUUID()
-    this.db.prepare(`INSERT INTO accounts_v2
-      (id,khquant_subject,display_name,avatar_url,membership_state,membership_plan,membership_expires_at,disabled_at,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(khquant_subject) DO UPDATE SET
-      display_name=excluded.display_name,avatar_url=excluded.avatar_url,disabled_at=excluded.disabled_at,updated_at=excluded.updated_at`)
-      .run(id, input.subject, input.displayName, input.avatarUrl || null, 'unavailable', null, null, input.disabled ? now : null, now, now)
-    const pending = this.db.prepare('SELECT entitlement_json FROM pending_entitlements_v2 WHERE subject=?').get(input.subject) as { entitlement_json: string } | undefined
-    if (pending) this.upsertEntitlement({ ...JSON.parse(pending.entitlement_json), accountId: id, product: 'kh_link' })
-    return id
+    return this.db.transaction(() => {
+      const now = Date.now()
+      const existing = this.db.prepare('SELECT id FROM accounts_v2 WHERE khquant_subject=?').get(input.subject) as { id: string } | undefined
+      const id = existing?.id || randomUUID()
+      this.db.prepare(`INSERT INTO accounts_v2
+        (id,khquant_subject,display_name,avatar_url,membership_state,membership_plan,membership_expires_at,disabled_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(khquant_subject) DO UPDATE SET
+        display_name=excluded.display_name,avatar_url=excluded.avatar_url,disabled_at=excluded.disabled_at,updated_at=excluded.updated_at`)
+        .run(id, input.subject, input.displayName, input.avatarUrl || null, 'unavailable', null, null, input.disabled ? now : null, now, now)
+      const pending = this.db.prepare('SELECT entitlement_json FROM pending_entitlements_v2 WHERE subject=?').get(input.subject) as { entitlement_json: string } | undefined
+      if (pending) {
+        this.upsertEntitlement({ ...JSON.parse(pending.entitlement_json), accountId: id, product: 'kh_link' })
+        this.db.prepare('DELETE FROM pending_entitlements_v2 WHERE subject=?').run(input.subject)
+      }
+      return id
+    })()
   }
 
   claimAdminNonce(nonce: string, timestamp: number): boolean {
@@ -290,10 +311,22 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   applyAdminAction(body: { subject: string; operation: string; deviceId?: string; actorSubject: string; reason: string; eventId: string; policy?: object }, accountId?: string): object {
     return this.db.transaction(() => {
       const before = accountId ? { banned: this.isAccountBanned(accountId), devices: this.adminDevices(accountId) } : null
-      if (body.operation === 'ban') this.db.prepare('INSERT OR REPLACE INTO account_bans_v2(account_id,reason,actor_subject,updated_at) VALUES(?,?,?,?)').run(accountId!, body.reason, body.actorSubject, Date.now())
+      if (body.operation === 'ban') {
+        const now = Date.now()
+        this.db.prepare('INSERT OR REPLACE INTO account_bans_v2(account_id,reason,actor_subject,updated_at) VALUES(?,?,?,?)').run(accountId!, body.reason, body.actorSubject, now)
+        this.db.prepare("UPDATE pairing_sessions_v2 SET status='expired', expires_at=MIN(expires_at, ?) WHERE account_id=? AND status IN ('created','pending','confirmed')").run(now, accountId!)
+      }
       if (body.operation === 'unban') this.db.prepare('DELETE FROM account_bans_v2 WHERE account_id=?').run(accountId!)
-      if (body.operation === 'revoke-device') this.revokeAccountDevice(accountId!, body.deviceId!)
-      if (body.operation === 'revoke-all') this.db.prepare('UPDATE account_devices_v2 SET revoked_at=?,refresh_hash=NULL,refresh_expires_at=NULL WHERE account_id=? AND revoked_at IS NULL').run(Date.now(), accountId!)
+      if (body.operation === 'revoke-device') {
+        const target = this.getAccountDevice(accountId!, body.deviceId!)
+        this.revokeAccountDevice(accountId!, body.deviceId!)
+        if (target?.type === 'desktop') this.revokeAccountDevice(accountId!, `${body.deviceId!}.connector`)
+      }
+      if (body.operation === 'revoke-all') {
+        const now = Date.now()
+        this.db.prepare('UPDATE account_devices_v2 SET revoked_at=?,refresh_hash=NULL,refresh_expires_at=NULL WHERE account_id=? AND revoked_at IS NULL').run(now, accountId!)
+        this.db.prepare("UPDATE pairing_sessions_v2 SET status='expired', expires_at=MIN(expires_at, ?) WHERE account_id=? AND status IN ('created','pending','confirmed')").run(now, accountId!)
+      }
       const result = { accepted: true, subject: body.subject, operation: body.operation, actorSubject: body.actorSubject, deviceId: body.deviceId || null, reason: body.reason,
         before, after: accountId ? { banned: this.isAccountBanned(accountId), devices: this.adminDevices(accountId) } : null, policy: body.policy || null, at: Date.now() }
       this.db.prepare('INSERT INTO admin_operations_v2(event_id,result_json,created_at) VALUES(?,?,?)').run(body.eventId, JSON.stringify(result), Date.now())
@@ -309,21 +342,52 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         return { accepted: true, changed: false, pending: !this.accountBySubject(subject) }
       }
       const account = this.accountBySubject(subject)
-      const pending = this.db.prepare('INSERT INTO pending_entitlements_v2(subject,entitlement_json,updated_at) VALUES(?,?,?) ON CONFLICT(subject) DO UPDATE SET entitlement_json=excluded.entitlement_json,updated_at=excluded.updated_at WHERE excluded.updated_at>pending_entitlements_v2.updated_at')
-        .run(subject, JSON.stringify(input), input.updatedAt)
-      const changed = account ? this.upsertEntitlement({ ...input, accountId: account.id, product: 'kh_link' }) : pending.changes > 0
+      let changed: boolean
+      if (account) {
+        changed = this.upsertEntitlement({ ...input, accountId: account.id, product: 'kh_link' })
+      } else {
+        const pending = this.db.prepare('INSERT INTO pending_entitlements_v2(subject,entitlement_json,updated_at) VALUES(?,?,?) ON CONFLICT(subject) DO UPDATE SET entitlement_json=excluded.entitlement_json,updated_at=excluded.updated_at WHERE excluded.updated_at>=pending_entitlements_v2.updated_at')
+          .run(subject, JSON.stringify(input), input.updatedAt)
+        changed = pending.changes > 0
+      }
       this.db.prepare('INSERT INTO billing_events_v2(event_id,subject,payload_hash,created_at) VALUES(?,?,?,?)').run(input.providerEventId!, subject, payloadHash, Date.now())
       return { accepted: true, changed, pending: !account }
     })()
   }
 
+  applyAccountEntitlement(accountId: string, input: Omit<StoredEntitlement, 'accountId' | 'product'>, payloadHash: string): { accepted: boolean; changed: boolean } {
+    const scope = `account:${accountId}`
+    return this.db.transaction(() => {
+      const previous = this.db.prepare('SELECT subject,payload_hash FROM billing_events_v2 WHERE event_id=?').get(input.providerEventId!) as { subject: string; payload_hash: string } | undefined
+      if (previous) {
+        if (previous.subject !== scope || previous.payload_hash !== payloadHash) throw new Error('Billing event identity conflict')
+        return { accepted: true, changed: false }
+      }
+      const changed = this.upsertEntitlement({ ...input, accountId, product: 'kh_link' })
+      this.db.prepare('INSERT INTO billing_events_v2(event_id,subject,payload_hash,created_at) VALUES(?,?,?,?)').run(input.providerEventId!, scope, payloadHash, Date.now())
+      return { accepted: true, changed }
+    })()
+  }
+
   recordAdminDownload(input: { requestId: string; version: string; platform: string; source: string; ip: string; at: number }): void {
+    this.recordAdminDownloads([input])
+  }
+
+  recordAdminDownloads(
+    events: Array<{ requestId: string; version: string; platform: string; source: string; ip: string; at: number }>,
+    cursor?: { file: string; state: { inode: number; position: number; pending: string } },
+  ): void {
+    const insertEvent = this.db.prepare('INSERT OR IGNORE INTO download_events_v2(request_id,version,platform,source,ip_address,created_at) VALUES(?,?,?,?,?,?)')
+    const upsertDaily = this.db.prepare('INSERT INTO download_daily_v2(day,version,platform,source,count) VALUES(?,?,?,?,1) ON CONFLICT(day,version,platform,source) DO UPDATE SET count=count+1')
+    const saveCursor = cursor
+      ? this.db.prepare('INSERT INTO download_cursors_v2(log_path,cursor_json) VALUES(?,?) ON CONFLICT(log_path) DO UPDATE SET cursor_json=excluded.cursor_json')
+      : null
     this.db.transaction(() => {
-      const inserted = this.db.prepare('INSERT OR IGNORE INTO download_events_v2(request_id,version,platform,source,ip_address,created_at) VALUES(?,?,?,?,?,?)')
-        .run(input.requestId, input.version, input.platform, input.source, input.ip, input.at)
-      if (inserted.changes) this.db.prepare('INSERT INTO download_daily_v2(day,version,platform,source,count) VALUES(?,?,?,?,1) ON CONFLICT(day,version,platform,source) DO UPDATE SET count=count+1')
-        .run(new Date(input.at).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' }), input.version, input.platform, input.source)
-      this.db.prepare('DELETE FROM download_events_v2 WHERE created_at<?').run(Date.now() - 90 * 86_400_000)
+      for (const input of events) {
+        const inserted = insertEvent.run(input.requestId, input.version, input.platform, input.source, input.ip, input.at)
+        if (inserted.changes) upsertDaily.run(new Date(input.at).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' }), input.version, input.platform, input.source)
+      }
+      if (saveCursor && cursor) saveCursor.run(cursor.file, JSON.stringify(cursor.state))
     })()
   }
 
@@ -362,13 +426,14 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     const now = Date.now()
     const owner = this.findAccountDevice(input.id)
     if (owner && owner.accountId !== input.accountId) throw new Error('Device identity is already bound to another account')
+    if (owner && owner.type !== input.type) throw new ConflictException('Device identity is already registered with a different type')
     this.db.prepare(`INSERT INTO account_devices_v2
       (account_id,id,name,type,public_key,key_envelope,last_seen_at,created_at)
       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,id) DO UPDATE SET
       name=excluded.name,type=excluded.type,public_key=COALESCE(excluded.public_key,account_devices_v2.public_key),
       key_envelope=CASE
         WHEN excluded.key_envelope IS NOT NULL THEN excluded.key_envelope
-        WHEN excluded.type='android' AND excluded.public_key IS NOT NULL
+        WHEN excluded.type IN ('android', 'desktop') AND excluded.public_key IS NOT NULL
           AND excluded.public_key IS NOT account_devices_v2.public_key THEN NULL
         ELSE account_devices_v2.key_envelope END,
       last_seen_at=excluded.last_seen_at,revoked_at=NULL`)
@@ -409,7 +474,15 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   // A computer that signed in to another account leaves its previous one:
   // the desktop row and its connector row go, with their refresh tokens.
   releaseDesktop(accountId: string, deviceId: string): void {
-    this.db.prepare('DELETE FROM account_devices_v2 WHERE account_id=? AND id IN (?,?)').run(accountId, deviceId, `${deviceId}.connector`)
+    const now = Date.now()
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE pairing_sessions_v2 SET status='expired', expires_at=MIN(expires_at, ?) WHERE account_id=? AND desktop_device_id=? AND status IN ('created','pending','confirmed')").run(now, accountId, deviceId)
+      this.db.prepare('DELETE FROM account_devices_v2 WHERE account_id=? AND id IN (?,?)').run(accountId, deviceId, `${deviceId}.connector`)
+    })()
+  }
+
+  releaseAccountDevice(accountId: string, deviceId: string): void {
+    this.db.prepare('DELETE FROM account_devices_v2 WHERE account_id=? AND id=?').run(accountId, deviceId)
   }
 
   setDeviceKeyEnvelope(accountId: string, deviceId: string, keyEnvelope: string | null): void {
@@ -424,8 +497,13 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   revokeAccountDevice(accountId: string, deviceId: string): void {
-    this.db.prepare(`UPDATE account_devices_v2 SET revoked_at=?,refresh_hash=NULL,refresh_expires_at=NULL
-      WHERE account_id=? AND id=?`).run(Date.now(), accountId, deviceId)
+    const now = Date.now()
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE account_devices_v2 SET revoked_at=?,refresh_hash=NULL,refresh_expires_at=NULL
+        WHERE account_id=? AND id=?`).run(now, accountId, deviceId)
+      this.db.prepare(`UPDATE pairing_sessions_v2 SET status='expired', expires_at=MIN(expires_at, ?)
+        WHERE account_id=? AND desktop_device_id=? AND status IN ('created','pending','confirmed')`).run(now, accountId, deviceId)
+    })()
   }
 
   createPairing(input: { id: string; accountId: string; desktopDeviceId: string; secretHash: string; expiresAt: number }): void {
@@ -477,11 +555,19 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     return this.db.transaction(() => {
       const pairing = this.getPairing(id)
       if (!pairing || pairing.status !== 'confirmed' || Number(pairing.expiresAt) <= Date.now()) return undefined
-      if (!this.consumePairing(id)) return undefined
       const accountId = String(pairing.accountId)
+      const account = this.getAccount(accountId)
+      if (!account || account.disabledAt || this.isAccountBanned(accountId)) throw new ConflictException('Account is revoked')
+      const desktopId = String(pairing.desktopDeviceId || '')
+      const desktop = desktopId ? this.getAccountDevice(accountId, desktopId) : undefined
+      if (!desktop || desktop.revokedAt) throw new ConflictException('Desktop device is revoked')
       const deviceId = String(pairing.androidDeviceId)
       const owner = this.findAccountDevice(deviceId)
-      if (owner && owner.accountId !== accountId) throw new Error('Device identity is already bound to another account')
+      if (owner && owner.accountId !== accountId) throw new ConflictException('Device identity is already bound to another account')
+      if (owner && owner.type !== 'android') throw new ConflictException('Device identity is already registered with a different type')
+      const phones = this.listAccountDevices(accountId).filter((device) => device.type === 'android' && device.id !== deviceId)
+      if (phones.length >= 10) throw new ConflictException('This account already has ten phones')
+      if (!this.consumePairing(id)) return undefined
       this.upsertAccountDevice({
         accountId,
         id: deviceId,
@@ -657,15 +743,27 @@ ${row.deviceId}`
   }
 
   listThreads(before: number | null, limit: number): unknown[] {
+    if (before !== null) {
+      return this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt
+        FROM history_threads WHERE updated_at<? ORDER BY updated_at DESC LIMIT ?`)
+        .all(before, limit)
+    }
     return this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt
-      FROM history_threads WHERE (? IS NULL OR updated_at<?) ORDER BY updated_at DESC LIMIT ?`)
-      .all(before, before, limit)
+      FROM history_threads ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit)
   }
 
   upsertItems(threadId: string, items: Array<{ id: string; order: number; nonce: string; ciphertext: string; createdAt: number }>): void {
     const stmt = this.db.prepare(`INSERT OR REPLACE INTO history_items
       (id,thread_id,item_order,nonce,ciphertext,created_at) VALUES(?,?,?,?,?,?)`)
-    this.db.transaction(() => items.forEach((i) => stmt.run(i.id, threadId, i.order, i.nonce, i.ciphertext, i.createdAt)))()
+    try {
+      this.db.transaction(() => items.forEach((i) => stmt.run(i.id, threadId, i.order, i.nonce, i.ciphertext, i.createdAt)))()
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+        throw new ConflictException('Thread does not exist; upload the thread first')
+      }
+      throw error
+    }
   }
 
   listItems(threadId: string, before: number | null, limit: number, after: number | null = null): unknown[] {
@@ -674,9 +772,14 @@ ${row.deviceId}`
         FROM history_items WHERE thread_id=? AND item_order>?
         ORDER BY item_order ASC LIMIT ?`).all(threadId, after, limit)
     }
+    if (before !== null) {
+      return this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
+        FROM history_items WHERE thread_id=? AND item_order<?
+        ORDER BY item_order DESC LIMIT ?`).all(threadId, before, limit)
+    }
     return this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
-      FROM history_items WHERE thread_id=? AND (? IS NULL OR item_order<?)
-      ORDER BY item_order DESC LIMIT ?`).all(threadId, before, before, limit)
+      FROM history_items WHERE thread_id=?
+      ORDER BY item_order DESC LIMIT ?`).all(threadId, limit)
   }
 
   appendAccountEvent(accountId: string, frame: EncryptedFrame, sourceDeviceId: string): number {
@@ -692,14 +795,38 @@ ${row.deviceId}`
   }
 
   /** `skipConnectorSources`: leave out what connectors sent (a connector catching up never uses another connector's frames). */
-  listAccountEvents(accountId: string, deviceId: string, after: number, limit: number, skipConnectorSources = false): EncryptedFrame[] {
-    return this.db.prepare(`SELECT sequence,id,source_device_id AS sourceDeviceId,target_device_id AS targetDeviceId,
+  listAccountEventsPage(
+    accountId: string,
+    deviceId: string,
+    after: number,
+    limit: number,
+    skipConnectorSources = false,
+    maxBytes = MAX_RESPONSE_BYTES,
+  ): { items: EncryptedFrame[]; hasMore: boolean } {
+    const stmt = this.db.prepare(`SELECT sequence,id,source_device_id AS sourceDeviceId,target_device_id AS targetDeviceId,
       kind,thread_id AS threadId,nonce,ciphertext,created_at AS createdAt FROM account_events_v2 e
       WHERE account_id=? AND sequence>? AND source_device_id<>?
       AND (target_device_id IS NULL OR target_device_id=?)
       AND NOT (? AND EXISTS (SELECT 1 FROM account_devices_v2 d WHERE d.account_id=e.account_id AND d.id=e.source_device_id AND d.type='connector'))
       ORDER BY sequence LIMIT ?`)
-      .all(accountId, after, deviceId, deviceId, skipConnectorSources ? 1 : 0, limit) as EncryptedFrame[]
+    const items: EncryptedFrame[] = []
+    let totalBytes = 0
+    let hasMore = false
+    for (const row of stmt.iterate(accountId, after, deviceId, deviceId, skipConnectorSources ? 1 : 0, limit + 1) as Iterable<EncryptedFrame>) {
+      const bytes = rowPayloadBytes(row)
+      if (items.length >= limit || (items.length > 0 && totalBytes + bytes > maxBytes)) {
+        hasMore = true
+        break
+      }
+      items.push(row)
+      totalBytes += bytes
+    }
+    return { items, hasMore }
+  }
+
+  /** `skipConnectorSources`: leave out what connectors sent (a connector catching up never uses another connector's frames). */
+  listAccountEvents(accountId: string, deviceId: string, after: number, limit: number, skipConnectorSources = false, maxBytes = MAX_RESPONSE_BYTES): EncryptedFrame[] {
+    return this.listAccountEventsPage(accountId, deviceId, after, limit, skipConnectorSources, maxBytes).items
   }
 
   latestAccountEventSequence(accountId: string): number {
@@ -709,23 +836,25 @@ ${row.deviceId}`
 
   /** False when the thread was deleted and this upload is not newer than that: it is dropped. */
   upsertAccountThread(accountId: string, input: { id: string; connectorId: string; nonce: string; ciphertext: string; archived: boolean; updatedAt: number }): boolean {
-    const deletedAt = this.accountThreadDeletedAt(accountId, input.id)
-    if (deletedAt !== null) {
-      if (input.updatedAt <= deletedAt) return false
-      // New activity after the deletion: the conversation is back, from here on.
-      this.db.prepare('DELETE FROM account_history_deleted_v2 WHERE account_id=? AND thread_id=?').run(accountId, input.id)
-    }
-    // Strictly increasing per account, so a phone's cursor never skips a row
-    // stored in the same millisecond as the last one it saw.
-    const changedAt = Math.max(Date.now(), this.accountThreadsCursor(accountId) + 1)
-    this.db.prepare(`INSERT INTO account_history_changed_v2 (account_id,changed_at) VALUES(?,?)
-      ON CONFLICT(account_id) DO UPDATE SET changed_at=excluded.changed_at`).run(accountId, changedAt)
-    this.db.prepare(`INSERT INTO account_history_threads_v2
-      (account_id,id,connector_id,nonce,ciphertext,archived,updated_at,changed_at) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(account_id,id) DO UPDATE SET connector_id=excluded.connector_id,nonce=excluded.nonce,
-      ciphertext=excluded.ciphertext,archived=excluded.archived,updated_at=excluded.updated_at,changed_at=excluded.changed_at`)
-      .run(accountId, input.id, input.connectorId, input.nonce, input.ciphertext, input.archived ? 1 : 0, input.updatedAt, changedAt)
-    return true
+    return this.db.transaction(() => {
+      const deletedAt = this.accountThreadDeletedAt(accountId, input.id)
+      if (deletedAt !== null) {
+        if (input.updatedAt <= deletedAt) return false
+        // New activity after the deletion: the conversation is back, from here on.
+        this.db.prepare('DELETE FROM account_history_deleted_v2 WHERE account_id=? AND thread_id=?').run(accountId, input.id)
+      }
+      // Strictly increasing per account, so a phone's cursor never skips a row
+      // stored in the same millisecond as the last one it saw.
+      const changedAt = Math.max(Date.now(), this.accountThreadsCursor(accountId) + 1)
+      this.db.prepare(`INSERT INTO account_history_changed_v2 (account_id,changed_at) VALUES(?,?)
+        ON CONFLICT(account_id) DO UPDATE SET changed_at=excluded.changed_at`).run(accountId, changedAt)
+      this.db.prepare(`INSERT INTO account_history_threads_v2
+        (account_id,id,connector_id,nonce,ciphertext,archived,updated_at,changed_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(account_id,id) DO UPDATE SET connector_id=excluded.connector_id,nonce=excluded.nonce,
+        ciphertext=excluded.ciphertext,archived=excluded.archived,updated_at=excluded.updated_at,changed_at=excluded.changed_at`)
+        .run(accountId, input.id, input.connectorId, input.nonce, input.ciphertext, input.archived ? 1 : 0, input.updatedAt, changedAt)
+      return true
+    })()
   }
 
   private accountThreadDeletedAt(accountId: string, threadId: string): number | null {
@@ -776,6 +905,40 @@ ${row.deviceId}`
     return { events: this.db.prepare('DELETE FROM account_events_v2 WHERE created_at<?').run(before).changes }
   }
 
+  /**
+   * The first event sequence written at or after `before` (ms); everything
+   * below it is older. created_at has no index (and comes from the sender),
+   * but sequence, the primary key, grows with time, so this is a binary
+   * search of point reads instead of a scan of millions of rows.
+   */
+  accountEventsCutoff(before: number): number {
+    // Separate MIN and MAX queries so SQLite uses the primary-key B-tree endpoints (O(log N))
+    // instead of a full table scan on multi-million-row tables.
+    const loRow = this.db.prepare('SELECT MIN(sequence) AS lo FROM account_events_v2').get() as { lo: number | null } | undefined
+    const hiRow = this.db.prepare('SELECT MAX(sequence) AS hi FROM account_events_v2').get() as { hi: number | null } | undefined
+    if (loRow?.lo == null || hiRow?.hi == null) return 0
+    const at = this.db.prepare('SELECT sequence, created_at AS createdAt FROM account_events_v2 WHERE sequence>=? ORDER BY sequence LIMIT 1')
+    let lo = loRow.lo
+    let hi = hiRow.hi + 1
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2)
+      const row = at.get(mid) as { sequence: number; createdAt: number } | undefined
+      if (row && row.createdAt < before) lo = row.sequence + 1
+      else hi = mid
+    }
+    return lo
+  }
+
+  /**
+   * Removes at most `limit` of the oldest events below sequence `cutoff` that
+   * are also older than `before`: a sender clock off by days can put the
+   * search past newer events, which this keeps.
+   */
+  pruneAccountEventsBelow(cutoff: number, before: number, limit: number): number {
+    return this.db.prepare(`DELETE FROM account_events_v2 WHERE sequence IN
+      (SELECT sequence FROM account_events_v2 WHERE sequence<? AND created_at<? ORDER BY sequence LIMIT ?)`).run(cutoff, before, limit).changes
+  }
+
   measureAccountEventsBefore(before: number): { events: number; eventBytes: number } {
     const row = this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(ciphertext)),0) AS bytes FROM account_events_v2 WHERE created_at<?').get(before) as { n: number; bytes: number }
     return { events: row.n, eventBytes: row.bytes }
@@ -787,15 +950,20 @@ ${row.deviceId}`
   }
 
   /** What deleting these threads frees: rows and stored bytes (ciphertext). */
-  measureAccountThreads(accountId: string, threadIds: string[]): { threads: number; items: number; itemBytes: number; events: number; eventBytes: number } {
+  measureAccountThreads(accountId: string, threadIds: string[], options: { includeEvents?: boolean } = {}): { threads: number; items: number; itemBytes: number; events: number; eventBytes: number } {
+    const includeEvents = options.includeEvents !== false
     const total = { threads: 0, items: 0, itemBytes: 0, events: 0, eventBytes: 0 }
     const thread = this.db.prepare('SELECT COUNT(*) AS n FROM account_history_threads_v2 WHERE account_id=? AND id=?')
     const items = this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(ciphertext)),0) AS bytes FROM account_history_items_v2 WHERE account_id=? AND thread_id=?')
-    const events = this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(ciphertext)),0) AS bytes FROM account_events_v2 WHERE account_id=? AND thread_id=?')
+    const events = includeEvents
+      ? this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(ciphertext)),0) AS bytes FROM account_events_v2 WHERE account_id=? AND thread_id=?')
+      : null
     for (const id of threadIds) {
       total.threads += (thread.get(accountId, id) as { n: number }).n
       const i = items.get(accountId, id) as { n: number; bytes: number }; total.items += i.n; total.itemBytes += i.bytes
-      const e = events.get(accountId, id) as { n: number; bytes: number }; total.events += e.n; total.eventBytes += e.bytes
+      if (events) {
+        const e = events.get(accountId, id) as { n: number; bytes: number }; total.events += e.n; total.eventBytes += e.bytes
+      }
     }
     return total
   }
@@ -833,10 +1001,21 @@ ${row.deviceId}`
    * Rows stored after `since`, oldest change first, and the cursor to ask
    * from next: the last row's stamp when the page is full, else the newest.
    */
-  listAccountThreadsChangedSince(accountId: string, since: number, limit: number): { items: unknown[]; cursor: number; more: boolean } {
-    const rows = this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt,changed_at AS changedAt
-      FROM account_history_threads_v2 WHERE account_id=? AND changed_at>? ORDER BY changed_at ASC LIMIT ?`).all(accountId, since, limit) as Array<{ changedAt: number }>
-    const more = rows.length >= limit
+  listAccountThreadsChangedSince(accountId: string, since: number, limit: number, maxBytes = MAX_RESPONSE_BYTES): { items: unknown[]; cursor: number; more: boolean } {
+    const stmt = this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt,changed_at AS changedAt
+      FROM account_history_threads_v2 WHERE account_id=? AND changed_at>? ORDER BY changed_at ASC LIMIT ?`)
+    const rows: Array<{ changedAt: number; ciphertext?: string; nonce?: string }> = []
+    let totalBytes = 0
+    let more = false
+    for (const row of stmt.iterate(accountId, since, limit + 1) as Iterable<{ changedAt: number; ciphertext?: string; nonce?: string }>) {
+      const bytes = rowPayloadBytes(row)
+      if (rows.length >= limit || (rows.length > 0 && totalBytes + bytes > maxBytes)) {
+        more = true
+        break
+      }
+      rows.push(row)
+      totalBytes += bytes
+    }
     const cursor = more ? rows[rows.length - 1].changedAt : Math.max(since, this.accountThreadsCursor(accountId))
     return { items: rows.map(({ changedAt: _changedAt, ...row }) => row), cursor, more }
   }
@@ -846,10 +1025,34 @@ ${row.deviceId}`
       .all(accountId, since) as Array<{ id: string; deletedAt: number }>
   }
 
-  listAccountThreads(accountId: string, before: number | null, limit: number): unknown[] {
-    return this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt
-      FROM account_history_threads_v2 WHERE account_id=? AND (? IS NULL OR updated_at<?)
-      ORDER BY updated_at DESC LIMIT ?`).all(accountId, before, before, limit)
+  listAccountThreadsPage(accountId: string, before: number | null, limit: number, maxBytes = MAX_RESPONSE_BYTES): { items: unknown[]; hasMore: boolean } {
+    const stmt = before !== null
+      ? this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt
+          FROM account_history_threads_v2 WHERE account_id=? AND updated_at<?
+          ORDER BY updated_at DESC LIMIT ?`)
+      : this.db.prepare(`SELECT id,connector_id AS connectorId,nonce,ciphertext,archived,updated_at AS updatedAt
+          FROM account_history_threads_v2 WHERE account_id=?
+          ORDER BY updated_at DESC LIMIT ?`)
+    const iterable = (before !== null
+      ? stmt.iterate(accountId, before, limit + 1)
+      : stmt.iterate(accountId, limit + 1)) as Iterable<{ ciphertext?: string; nonce?: string }>
+    const items: unknown[] = []
+    let totalBytes = 0
+    let hasMore = false
+    for (const row of iterable) {
+      const bytes = rowPayloadBytes(row)
+      if (items.length >= limit || (items.length > 0 && totalBytes + bytes > maxBytes)) {
+        hasMore = true
+        break
+      }
+      items.push(row)
+      totalBytes += bytes
+    }
+    return { items, hasMore }
+  }
+
+  listAccountThreads(accountId: string, before: number | null, limit: number, maxBytes = MAX_RESPONSE_BYTES): unknown[] {
+    return this.listAccountThreadsPage(accountId, before, limit, maxBytes).items
   }
 
   /**
@@ -876,17 +1079,24 @@ ${row.deviceId}`
       ciphertext=excluded.ciphertext,created_at=excluded.created_at,changed_at=excluded.changed_at`)
     const stamp = this.db.prepare(`INSERT INTO account_history_items_changed_v2 (account_id,changed_at) VALUES(?,?)
       ON CONFLICT(account_id) DO UPDATE SET changed_at=excluded.changed_at`)
-    this.db.transaction(() => {
-      // One strictly increasing stamp per row, so a page that ends inside a
-      // batch never makes the phone skip the rest of it.
-      let changedAt = Math.max(Date.now(), this.accountItemsCursor(accountId) + 1)
-      items.forEach((item) => {
-        removeOrder.run(accountId, threadId, item.order, item.id)
-        save.run(accountId, threadId, item.id, item.order, item.nonce, item.ciphertext, item.createdAt, changedAt)
-        changedAt += 1
-      })
-      stamp.run(accountId, changedAt - 1)
-    })()
+    try {
+      this.db.transaction(() => {
+        // One strictly increasing stamp per row, so a page that ends inside a
+        // batch never makes the phone skip the rest of it.
+        let changedAt = Math.max(Date.now(), this.accountItemsCursor(accountId) + 1)
+        items.forEach((item) => {
+          removeOrder.run(accountId, threadId, item.order, item.id)
+          save.run(accountId, threadId, item.id, item.order, item.nonce, item.ciphertext, item.createdAt, changedAt)
+          changedAt += 1
+        })
+        stamp.run(accountId, changedAt - 1)
+      })()
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+        throw new ConflictException('Thread does not exist; upload the thread first')
+      }
+      throw error
+    }
     return items.length
   }
 
@@ -897,24 +1107,67 @@ ${row.deviceId}`
   }
 
   /** Items of one conversation stored after `since`, oldest change first, and the cursor to ask from next. */
-  listAccountItemsChangedSince(accountId: string, threadId: string, since: number, limit: number): { items: unknown[]; cursor: number; more: boolean } {
+  listAccountItemsChangedSince(accountId: string, threadId: string, since: number, limit: number, maxBytes = MAX_RESPONSE_BYTES): { items: unknown[]; cursor: number; more: boolean } {
     const cursorBefore = this.accountItemsCursor(accountId)
-    const rows = this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt,changed_at AS changedAt
+    const stmt = this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt,changed_at AS changedAt
       FROM account_history_items_v2 WHERE account_id=? AND thread_id=? AND changed_at>? ORDER BY changed_at ASC LIMIT ?`)
-      .all(accountId, threadId, since, limit) as Array<{ changedAt: number }>
-    const more = rows.length >= limit
+    const rows: Array<{ changedAt: number; ciphertext?: string; nonce?: string }> = []
+    let totalBytes = 0
+    let more = false
+    for (const row of stmt.iterate(accountId, threadId, since, limit + 1) as Iterable<{ changedAt: number; ciphertext?: string; nonce?: string }>) {
+      const bytes = rowPayloadBytes(row)
+      if (rows.length >= limit || (rows.length > 0 && totalBytes + bytes > maxBytes)) {
+        more = true
+        break
+      }
+      rows.push(row)
+      totalBytes += bytes
+    }
     const cursor = more ? rows[rows.length - 1].changedAt : Math.max(since, cursorBefore)
     return { items: rows.map(({ changedAt: _changedAt, ...row }) => row), cursor, more }
   }
 
-  listAccountItems(accountId: string, threadId: string, before: number | null, limit: number, after: number | null = null): unknown[] {
+  listAccountItemsPage(
+    accountId: string,
+    threadId: string,
+    before: number | null,
+    limit: number,
+    after: number | null = null,
+    maxBytes = MAX_RESPONSE_BYTES,
+  ): { items: unknown[]; hasMore: boolean } {
+    let iterable: Iterable<{ ciphertext?: string; nonce?: string }>
     if (after !== null) {
-      return this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
+      const stmt = this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
         FROM account_history_items_v2 WHERE account_id=? AND thread_id=? AND item_order>?
-        ORDER BY item_order ASC LIMIT ?`).all(accountId, threadId, after, limit)
+        ORDER BY item_order ASC LIMIT ?`)
+      iterable = stmt.iterate(accountId, threadId, after, limit + 1) as Iterable<{ ciphertext?: string; nonce?: string }>
+    } else if (before !== null) {
+      const stmt = this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
+        FROM account_history_items_v2 WHERE account_id=? AND thread_id=? AND item_order<?
+        ORDER BY item_order DESC LIMIT ?`)
+      iterable = stmt.iterate(accountId, threadId, before, limit + 1) as Iterable<{ ciphertext?: string; nonce?: string }>
+    } else {
+      const stmt = this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
+        FROM account_history_items_v2 WHERE account_id=? AND thread_id=?
+        ORDER BY item_order DESC LIMIT ?`)
+      iterable = stmt.iterate(accountId, threadId, limit + 1) as Iterable<{ ciphertext?: string; nonce?: string }>
     }
-    return this.db.prepare(`SELECT id,item_order AS itemOrder,nonce,ciphertext,created_at AS createdAt
-      FROM account_history_items_v2 WHERE account_id=? AND thread_id=? AND (? IS NULL OR item_order<?)
-      ORDER BY item_order DESC LIMIT ?`).all(accountId, threadId, before, before, limit)
+    const items: unknown[] = []
+    let totalBytes = 0
+    let hasMore = false
+    for (const row of iterable) {
+      const bytes = rowPayloadBytes(row)
+      if (items.length >= limit || (items.length > 0 && totalBytes + bytes > maxBytes)) {
+        hasMore = true
+        break
+      }
+      items.push(row)
+      totalBytes += bytes
+    }
+    return { items, hasMore }
+  }
+
+  listAccountItems(accountId: string, threadId: string, before: number | null, limit: number, after: number | null = null, maxBytes = MAX_RESPONSE_BYTES): unknown[] {
+    return this.listAccountItemsPage(accountId, threadId, before, limit, after, maxBytes).items
   }
 }

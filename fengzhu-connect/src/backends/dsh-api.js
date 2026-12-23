@@ -139,7 +139,12 @@ class DshClient {
       });
     } catch (error) {
       this.cookie = null;
-      throw new DshApiError(`DeepSeek Harness 没有响应：${error.message}`, { code: 'request-failed' });
+      const causeCode = String(error?.cause?.code || error?.code || '');
+      const preConnect = ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH'].includes(causeCode);
+      throw new DshApiError(`DeepSeek Harness 没有响应：${error.message}`, {
+        code: 'request-failed',
+        delivery: preConnect ? 'not_sent' : 'unknown',
+      });
     }
     if (response.status === 401 && retry) {
       this.cookie = null;
@@ -150,8 +155,8 @@ class DshClient {
     let envelope;
     // Not DSH answering (or not this DSH): drop the session so the next call
     // reads the bridge file and connects again.
-    try { envelope = await response.json(); } catch { this.cookie = null; throw new DshApiError(`DeepSeek Harness 返回了无法解析的响应（HTTP ${response.status}）`, { code: 'bad-response', status: response.status }); }
-    if (!envelope || envelope.type !== 'server-response') { this.cookie = null; throw new DshApiError('DeepSeek Harness 返回了意外的响应。', { code: 'bad-response', status: response.status }); }
+    try { envelope = await response.json(); } catch { this.cookie = null; throw new DshApiError(`DeepSeek Harness 返回了无法解析的响应（HTTP ${response.status}）`, { code: 'bad-response', status: response.status, delivery: 'unknown' }); }
+    if (!envelope || envelope.type !== 'server-response') { this.cookie = null; throw new DshApiError('DeepSeek Harness 返回了意外的响应。', { code: 'bad-response', status: response.status, delivery: 'unknown' }); }
     const result = envelope.result || {};
     if (result.ok !== true) {
       const error = result.error || {};
@@ -189,7 +194,7 @@ class DshClient {
     } catch (error) {
       // A cached projection watermark is not in this connection's cursor
       // space; the Host reports the real last cursor in the refusal.
-      const past = /past cursor (\d+)/i.exec(String(error.message || ''));
+      const past = /(?:past cursor |session history cut \d+ exceeds )(\d+)/i.exec(String(error.message || ''));
       if (past) return await request(Number(past[1]), maxMessages) || { records: [], hasMore: false };
       // An append racing a large page can surface as a 500. A smaller page
       // after a short pause sees the settled log.
@@ -272,7 +277,7 @@ class DshClient {
 function isNotSent(code) {
   return new Set([
     'bridge-missing', 'bridge-stale', 'connect-failed', 'connect-rejected', 'connect-no-cookie',
-    'request-failed', 'method-not-found', 'empty-prompt',
+    'method-not-found', 'empty-prompt',
     'session/attachment-invalid', 'session/model-unavailable', 'session/not-found', 'session/agent-busy',
   ]).has(String(code || ''));
 }

@@ -2,20 +2,27 @@ package vip.fengzhu.bridge
 
 import org.json.JSONObject
 
-/** One step of Claude Desktop's task list; [status] is pending, in_progress or completed. */
+/** One step of a desktop task list (Claude Code / Antigravity); [status] is pending, in_progress, completed, skipped or failed. */
 data class ClaudeTaskStep(val content: String, val status: String)
 data class ClaudeTaskList(val steps: List<ClaudeTaskStep>) {
     val done: Int get() = steps.count { it.status == "completed" }
     val current: ClaudeTaskStep? get() = steps.firstOrNull { it.status == "in_progress" }
-    val finished: Boolean get() = steps.isNotEmpty() && done == steps.size
+    val currentNumber: Int? get() = steps.indexOfFirst { it.status == "in_progress" }.takeIf { it >= 0 }?.plus(1)
+    val finished: Boolean get() = steps.isNotEmpty() && steps.all { it.status == "completed" || it.status == "skipped" }
+    val hasFailed: Boolean get() = steps.any { it.status == "failed" }
 }
 
 internal fun parseClaudeTaskList(value: JSONObject?): ClaudeTaskList? {
     val rows = value?.optJSONArray("steps") ?: return null
     val steps = (0 until minOf(rows.length(), 20)).mapNotNull { index ->
         val row = rows.optJSONObject(index) ?: return@mapNotNull null
-        val content = (row.opt("content") as? String).orEmpty().trim().take(300)
-        val status = row.optString("status").takeIf { it in setOf("pending", "in_progress", "completed") } ?: "pending"
+        val content = ((row.opt("content") as? String) ?: (row.opt("title") as? String)).orEmpty().trim().take(300)
+        val rawStatus = row.optString("status").trim().lowercase()
+        val status = when (rawStatus) {
+            "done", "completed" -> "completed"
+            "in_progress", "pending", "skipped", "failed" -> rawStatus
+            else -> "pending"
+        }
         if (content.isEmpty()) null else ClaudeTaskStep(content, status)
     }
     return if (steps.isEmpty()) null else ClaudeTaskList(steps)

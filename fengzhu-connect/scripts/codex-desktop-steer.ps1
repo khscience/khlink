@@ -20,7 +20,11 @@ param(
   [Parameter(Mandatory = $true)][string]$TitleB64,
   [Parameter(Mandatory = $true)][string]$TextFile,
   [ValidateSet('steer', 'queue')][string]$Mode = 'steer',
-  [switch]$CheckReceipt
+  [switch]$CheckReceipt,
+  # Another active task has the same title: a matching window title does not
+  # prove the window shows this task, so always open it by its id.
+  [switch]$SharedTitle,
+  [switch]$MinimizeAfter
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -29,7 +33,31 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $AE = [System.Windows.Automation.AutomationElement]
 $Scope = [System.Windows.Automation.TreeScope]::Descendants
 
+Add-Type -Namespace KhLink -Name CodexWindowState -MemberDefinition @'
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+'@
+$script:restoredWindow = [IntPtr]::Zero
+function Restore-WindowState {
+  $handle = $script:restoredWindow
+  if ($handle -ne [IntPtr]::Zero) {
+    $script:restoredWindow = [IntPtr]::Zero
+    if ($MinimizeAfter -or [KhLink.CodexWindowState]::GetForegroundWindow() -ne $handle) {
+      [KhLink.CodexWindowState]::ShowWindowAsync($handle, 7) | Out-Null
+    }
+    return
+  }
+  if ($MinimizeAfter) {
+    $codexProc = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($codexProc -and -not [KhLink.CodexWindowState]::IsIconic($codexProc.MainWindowHandle)) {
+      [KhLink.CodexWindowState]::ShowWindowAsync($codexProc.MainWindowHandle, 7) | Out-Null
+    }
+  }
+}
+trap { Restore-WindowState; throw $_ }
 function Out-Result($ok, $code, $delivery, $message) {
+  Restore-WindowState
   [Console]::Out.WriteLine((@{ ok = $ok; code = $code; delivery = $delivery; message = $message } | ConvertTo-Json -Compress))
   exit 0
 }
@@ -50,7 +78,7 @@ function Get-CodexWindow {
   $best = $null; $bestArea = -1
   foreach ($p in Get-Process -Name ChatGPT -ErrorAction SilentlyContinue) {
     if ($p.MainWindowHandle -eq 0 -or $p.MainWindowTitle -ne 'ChatGPT') { continue }
-    try { if ($p.Path -notlike '*\OpenAI.Codex_*') { continue } } catch { continue }
+    try { if ($p.Path -notlike '*\OpenAI.Codex_*' -and $p.Path -notlike '*\OpenAI.CodexBeta_*') { continue } } catch { continue }
     $w = $AE::FromHandle($p.MainWindowHandle); $r = $w.Current.BoundingRectangle
     $area = if ($r.IsEmpty) { 0 } else { $r.Width * $r.Height }
     if ($area -gt $bestArea) { $best = $w; $bestArea = $area }
@@ -60,6 +88,13 @@ function Get-CodexWindow {
 function Get-ActiveTitle($w) {
   $doc = $w.FindFirst($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)))
   if ($doc) { $doc.Current.Name.Trim() }
+}
+# What the open conversation shows: changes when the window moves to another
+# task even if both have the same title.
+function Get-PageFingerprint($w) {
+  $textType = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
+  $names = @($w.FindAll($Scope, $textType) | Where-Object { -not $_.Current.IsOffscreen } | Select-Object -First 300 | ForEach-Object { [string]$_.Current.Name })
+  return ($names -join "`n")
 }
 function Get-Composer($w) {
   $candidates = @($w.FindAll($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit))) |
@@ -130,9 +165,27 @@ function Get-ComposerButton($w, [string[]]$names) {
 
 $w = Get-CodexWindow
 if (-not $w) { Out-Result $false 'desktop_not_ready' 'not_sent' 'Codex Desktop was not found' }
-if ((Get-ActiveTitle $w) -ne $title) {
+$handle = [IntPtr]$w.Current.NativeWindowHandle
+if ([KhLink.CodexWindowState]::IsIconic($handle)) {
+  # Chromium can expose a stale editable tree while minimized. Show the same
+  # window without activation before reading or writing its composer.
+  $script:restoredWindow = $handle
+  [KhLink.CodexWindowState]::ShowWindowAsync($handle, 4) | Out-Null
+  for ($i = 0; $i -lt 20 -and [KhLink.CodexWindowState]::IsIconic($handle); $i++) { Start-Sleep -Milliseconds 100 }
+  if ([KhLink.CodexWindowState]::IsIconic($handle)) { Out-Result $false 'desktop_not_ready' 'not_sent' 'Codex Desktop could not restore its editor' }
+  $w = $AE::FromHandle($handle)
+}
+if ($SharedTitle -or (Get-ActiveTitle $w) -ne $title) {
   # The task id is the identity; the title only confirms the window shows it.
+  $before = if ($SharedTitle) { Get-PageFingerprint $w } else { '' }
   Start-Process "codex://threads/$ThreadId"
+  if ($SharedTitle) {
+    # Same title before and after: wait for the page itself to change (it
+    # stays the same when the window already showed this task), then settle.
+    for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Milliseconds 200; $w = Get-CodexWindow; if ($w -and (Get-PageFingerprint $w) -ne $before) { break } }
+    Start-Sleep -Milliseconds 400
+    $w = Get-CodexWindow
+  }
   for ($i = 0; $i -lt 40 -and (Get-ActiveTitle $w) -ne $title; $i++) { Start-Sleep -Milliseconds 200; $w = Get-CodexWindow }
   if ((Get-ActiveTitle $w) -ne $title) { Out-Result $false 'task_identity_unconfirmed' 'not_sent' 'Codex Desktop did not show the requested task' }
 }

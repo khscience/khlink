@@ -43,7 +43,11 @@ class DirectHistory {
     let text;
     try { text = await fs.promises.readFile(file, 'utf8'); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    try { return JSON.parse(text); }
+    try {
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) throw new Error('Expected JSON array');
+      return parsed;
+    }
     catch {
       // One damaged conversation file must not break the others: drop it so
       // the next sync of that conversation writes it again.
@@ -68,10 +72,19 @@ class DirectHistory {
     let entry = this.items.get(file);
     if (!entry) {
       entry = { busy: 0, rows: this.read(file).then((rows) => new Map(rows.map((row) => [row.id, row]))) };
+      entry.rows.catch(() => { if (this.items.get(file) === entry) this.items.delete(file); });
       this.items.set(file, entry);
     } else { this.items.delete(file); this.items.set(file, entry); }
     entry.busy++;
-    try { return await use(await entry.rows); }
+    try {
+      let rows;
+      try { rows = await entry.rows; }
+      catch (error) {
+        if (this.items.get(file) === entry) this.items.delete(file);
+        throw error;
+      }
+      return await use(rows);
+    }
     finally {
       entry.busy--;
       for (const [key, value] of this.items) {
@@ -91,12 +104,18 @@ class DirectHistory {
     const file = this.itemFile(decodeURIComponent(match[1]));
     return this.withItems(file, async (rows) => {
       const byOrder = new Map([...rows.values()].map((row) => [row.itemOrder, row.id]));
+      const now = Date.now();
       for (const item of body.items || []) {
         const oldId = byOrder.get(item.order);
         if (oldId && oldId !== item.id) rows.delete(oldId);
-        rows.set(item.id, { ...item, itemOrder: item.order, savedAt: Date.now() }); byOrder.set(item.order, item.id);
+        rows.set(item.id, { ...item, itemOrder: item.order, savedAt: now }); byOrder.set(item.order, item.id);
       }
-      await this.write(file, [...rows.values()]); return { saved: body.items.length };
+      await this.write(file, [...rows.values()]);
+      const threadId = decodeURIComponent(match[1]);
+      const existingThread = this.threads.get(threadId);
+      if (existingThread) existingThread.savedAt = Math.max(existingThread.savedAt || 0, now);
+      try { this.onItemsWritten?.(threadId, (body.items || []).length); } catch {}
+      return { saved: body.items.length };
     });
   }
   /**
@@ -108,9 +127,14 @@ class DirectHistory {
     await this.ready;
     const changes = [];
     for (const row of this.threads.values()) {
-      if ((row.savedAt ?? row.updatedAt ?? 0) < since) continue;
+      const itemFile = this.itemFile(row.id);
+      let itemMtime = 0;
+      if ((row.savedAt ?? row.updatedAt ?? 0) < since) {
+        try { itemMtime = fs.statSync(itemFile).mtimeMs; } catch { itemMtime = 0; }
+        if (itemMtime < since) continue;
+      }
       const { connectorId, savedAt, ...thread } = row;
-      const items = await this.withItems(this.itemFile(row.id), (values) => [...values.values()]
+      const items = await this.withItems(itemFile, (values) => [...values.values()]
         .filter((item) => (item.savedAt ?? item.createdAt ?? 0) >= since)
         .map(({ itemOrder, savedAt: itemSavedAt, ...item }) => ({ ...item, order: item.order ?? itemOrder })));
       changes.push({ thread, items });

@@ -33,7 +33,7 @@
   if (typeof module !== 'undefined' && module.exports) { module.exports = { quotaView, accountDescription }; return; }
   const $ = id => document.getElementById(id);
   const invoke = (...args) => root.__TAURI__.core.invoke(...args);
-  let snapshot = null, busy = false, refreshing = false, managing = false, creating = false, renameId = null, page = 'remote', requestVersion = 0;
+  let snapshot = null, busy = false, refreshing = false, managing = false, creating = false, renameId = null, page = 'workbench', requestVersion = 0;
   const errorText = error => root.KhAccountManagement?.errorText(error) || String(error);
   // Temporarily closed on 2026-10-18; see features.js. Tests run without the
   // gate file and keep exercising the page code.
@@ -43,19 +43,25 @@
   let feedback = null;
   function element(tag, className, text) { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; }
   function navigate(next) {
-    page = ['claude', 'codex'].includes(next) && accountSwitchEnabled() && (next !== 'claude' || claudeAccountSwitchEnabled()) ? next : 'remote';
-    for (const name of ['remote', 'claude', 'codex']) {
-      $(name + '-view').classList.toggle('hidden', name !== page);
-      $('nav-' + name).setAttribute('aria-current', name === page ? 'page' : 'false');
+    root.KhChrome?.closeUsagePopover?.();
+    const previous = page;
+    page = ['workbench', 'usage', 'settings'].includes(next) || (next === 'codex' && accountSwitchEnabled()) ||
+      (next === 'claude' && accountSwitchEnabled() && claudeAccountSwitchEnabled()) ? next : 'remote';
+    for (const name of ['workbench', 'remote', 'claude', 'codex', 'usage', 'settings']) {
+      $(name + '-view')?.classList.toggle('hidden', name !== page);
+      $('nav-' + name)?.setAttribute('aria-current', name === page ? 'page' : 'false');
     }
     document.body.dataset.page = page;
-    $('page-title').textContent = ({claude:'Claude 切换',codex:'Codex 切换',remote:'手机远程控制'})[page];
-    $('page-group').textContent = page === 'remote' ? '工作区' : '账号切换';
-    $('nav-accounts').classList.toggle('group-selected', page !== 'remote');
-    if (page !== 'remote') { $('account-navigation').classList.remove('hidden'); $('nav-accounts').setAttribute('aria-expanded','true'); }
-    try { localStorage.setItem('khlink.workspace', page); } catch {}
+    $('page-title').textContent = ({workbench:'聚合对话',claude:'Claude 切换',codex:'Codex 切换',remote:'手机远程控制',usage:'Token 用量',settings:'设置'})[page];
+    $('page-group').textContent = page === 'claude' || page === 'codex' ? '账号切换' : '工作区';
+    $('nav-accounts').classList.toggle('group-selected', page === 'claude' || page === 'codex');
+    if (page === 'claude' || page === 'codex') { $('account-navigation').classList.remove('hidden'); $('nav-accounts').setAttribute('aria-expanded','true'); }
     if (page === 'claude') refresh();
     if (page === 'codex') root.KhCodexProfiles?.refresh();
+    root.KhWorkbench?.setActive(page === 'workbench');
+    root.khTokenDashboard?.setActive(page === 'usage');
+    root.KhTokenDashboard?.visible?.(page === 'usage');
+    root.KhDesktopSettings?.onNavigate(page, previous);
   }
   function operation(value) {
     if (!value) return;
@@ -208,7 +214,11 @@
   }
   root.KhProfiles = { navigate, quotaView, quota, element, refresh, accountDescription };
   document.addEventListener('DOMContentLoaded', () => {
+    $('nav-workbench').addEventListener('click', () => navigate('workbench'));
     $('nav-remote').addEventListener('click', () => navigate('remote'));
+    $('nav-usage').addEventListener('click', () => navigate('usage'));
+    $('token-mini')?.addEventListener('click', () => navigate('usage'));
+    root.KhTokenDashboard?.onOpen?.(() => navigate('usage'));
     $('nav-claude').addEventListener('click', () => { if (claudeAccountSwitchEnabled()) navigate('claude'); });
     $('nav-codex').addEventListener('click', () => navigate('codex'));
     $('nav-accounts').addEventListener('click', () => {
@@ -248,8 +258,7 @@
       $('nav-accounts').setAttribute('aria-expanded', 'false');
       $('nav-accounts').setAttribute('aria-hidden', 'true');
     }
-    try { page=localStorage.getItem('khlink.workspace') || 'remote'; } catch {page='remote';}
-    if (page === 'claude' && !claudeAccountSwitchEnabled()) page = 'remote';
+    page = 'workbench';
     navigate(page);
     setInterval(() => { if (claudeAccountSwitchEnabled() && !document.hidden && page === 'claude') refresh(); }, 2_000);
     document.addEventListener('keydown', e => {

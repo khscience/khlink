@@ -43,4 +43,10 @@ class MessageStartFeedback(saved: Map<String, Long> = emptyMap()) {
 /** Explicit low amplitudes; never fall back to Android's default/full strength. */
 enum class GentleCue(val durationMs: Long, val amplitude: Int) {
     Tick(10, 28), Started(18, 40), Confirm(14, 32), Reject(18, 40), Attention(20, 40),
+    /** Stage-1 long-press pickup: light crisp lift before drag begins. */
+    Lift(10, 26),
+    /** Ultra-light notch tick as a dragged row crosses a neighbor slot. */
+    DragSwap(6, 20),
+    /** Stage-2 hold-still confirmation: distinct gentle double-pulse opening the action sheet. */
+    MenuPop(18, 40),
 }

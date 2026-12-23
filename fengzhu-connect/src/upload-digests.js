@@ -13,14 +13,20 @@
 // One small file per conversation, written a moment after its uploads. The
 // digest is an HMAC under the account key, so another account (or a new key)
 // never matches and the file reveals nothing about the content. A
-// conversation's record is dropped after MAX_AGE_MS: if the relay lost rows,
-// the next sync after that sends them again.
+// conversation's record is dropped once it has not been used for MAX_AGE_MS:
+// if the relay lost rows, the next sync after that sends them again.
+//
+// The age counts from the last use, not from when the record was first
+// written: with a fixed start every record made on the day this shipped
+// (2026-11-15) would have lapsed together a week later, and the next replay of
+// each long conversation would have sent all of it again.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MAX_AGE_MS = 7 * 24 * 3_600_000;
+const MAX_AGE_MS = 30 * 24 * 3_600_000;
+const TOUCH_SAVE_MS = 24 * 3_600_000;
 const SAVE_DELAY_MS = 2_000;
 const MAX_PENDING_HASHES = 20_000;
 
@@ -58,17 +64,19 @@ class UploadDigests {
   load(threadId) {
     let entry = this.threads.get(threadId);
     if (entry) {
-      if (this.now() - entry.startedAt > this.maxAgeMs) { entry = null; this.threads.delete(threadId); }
+      if (this.now() - entry.usedAt > this.maxAgeMs) { entry = null; this.threads.delete(threadId); }
       else return entry;
     }
     try {
       const saved = JSON.parse(fs.readFileSync(this.file(threadId), 'utf8'));
+      // Records written before the last use was kept count as used now.
+      const usedAt = Number.isFinite(saved?.usedAt) ? saved.usedAt : this.now();
       if (saved?.threadId === threadId && saved.items && typeof saved.items === 'object' &&
-        Number.isFinite(saved.startedAt) && this.now() - saved.startedAt <= this.maxAgeMs) {
-        entry = { startedAt: saved.startedAt, items: new Map(Object.entries(saved.items)) };
+        Number.isFinite(saved.startedAt) && this.now() - usedAt <= this.maxAgeMs) {
+        entry = { startedAt: saved.startedAt, usedAt, items: new Map(Object.entries(saved.items)) };
       }
     } catch { /* No record yet, or unreadable: start a new one. */ }
-    entry ||= { startedAt: this.now(), items: new Map() };
+    entry ||= { startedAt: this.now(), usedAt: this.now(), items: new Map() };
     this.threads.set(threadId, entry);
     return entry;
   }
@@ -91,6 +99,7 @@ class UploadDigests {
       if (key && entry.items.get(String(row.id)) === key) skipped.push(item);
       else send.push(item);
     }
+    if (skipped.length) this.touch(threadId, entry);
     return { send, skipped };
   }
 
@@ -102,7 +111,15 @@ class UploadDigests {
       if (!key || entry.items.get(String(row.id)) === key) continue;
       entry.items.set(String(row.id), key); changed = true;
     }
-    if (changed) this.markDirty(threadId);
+    if (changed) { entry.usedAt = this.now(); this.markDirty(threadId); }
+    else this.touch(threadId, entry);
+  }
+
+  /** Keeps a record in use alive; saved at most once a day per conversation. */
+  touch(threadId, entry) {
+    const stale = this.now() - entry.usedAt >= TOUCH_SAVE_MS;
+    entry.usedAt = this.now();
+    if (stale) this.markDirty(threadId);
   }
 
   /** Forgets one conversation (or all): its next sync sends every row again. */
@@ -132,7 +149,7 @@ class UploadDigests {
       if (!entry) continue;
       const file = this.file(threadId);
       try {
-        fs.writeFileSync(`${file}.tmp`, JSON.stringify({ threadId, startedAt: entry.startedAt, items: Object.fromEntries(entry.items) }));
+        fs.writeFileSync(`${file}.tmp`, JSON.stringify({ threadId, startedAt: entry.startedAt, usedAt: entry.usedAt, items: Object.fromEntries(entry.items) }));
         fs.renameSync(`${file}.tmp`, file);
       } catch { /* A lost record only means rows are sent again. */ }
     }

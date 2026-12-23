@@ -29,10 +29,23 @@ process.stdin.on('end', () => {
 function save(file, data) {
   const window = (value) => value && Number.isFinite(value.used_percentage) && value.used_percentage >= 0 && value.used_percentage <= 100
     ? { used: value.used_percentage, resetsAt: Number.isFinite(value.resets_at) ? value.resets_at : null } : null;
-  const fiveHour = window(data?.rate_limits?.five_hour);
-  const sevenDay = window(data?.rate_limits?.seven_day);
+  let prior;
+  try { prior = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* first observation */ }
+  const now = Date.now();
+  // Terminal redraws can repeat a previous API response. Only date a quota
+  // window anew when the percentage or the reset supplied by Claude changes.
+  const observation = (value, old) => {
+    const row = window(value);
+    if (!row) return null;
+    const unchanged = old?.used === row.used && old.resetsAt === row.resetsAt;
+    return { ...row, observedAt: unchanged ? (old.observedAt || prior.at || now) : now };
+  };
+  const fiveHour = observation(data?.rate_limits?.five_hour, prior?.fiveHour);
+  const sevenDay = observation(data?.rate_limits?.seven_day, prior?.sevenDay);
   if (!fiveHour && !sevenDay) return;
+  const at = Math.max(fiveHour?.observedAt || 0, sevenDay?.observedAt || 0);
+  if (prior?.at >= at) return;
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ at: Date.now(), fiveHour, sevenDay }), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify({ at, fiveHour, sevenDay }), { mode: 0o600 });
   fs.renameSync(tmp, file);
 }

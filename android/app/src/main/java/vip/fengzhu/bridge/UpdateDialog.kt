@@ -52,8 +52,12 @@ internal fun UpdateDialog(
     val title = when (download) {
         UpdateDownloadState.Idle -> "发现新版本"
         is UpdateDownloadState.Downloading -> "正在下载更新"
-        is UpdateDownloadState.Ready -> "更新已下载"
+        is UpdateDownloadState.Ready -> "新版本已就绪"
         is UpdateDownloadState.Failed -> "下载未完成"
+    }
+    val subtitle = when (download) {
+        is UpdateDownloadState.Ready -> "${BuildConfig.VERSION_NAME} → ${update.versionName}"
+        else -> "khLink ${update.versionName}"
     }
     Dialog(
         onDismissRequest = { if (!downloading) postpone() },
@@ -82,7 +86,7 @@ internal fun UpdateDialog(
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                            Text("khLink ${update.versionName}", style = MaterialTheme.typography.bodyMedium, color = colors.muted)
+                            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.muted)
                         }
                     }
                     when (download) {
@@ -123,9 +127,8 @@ internal fun UpdateDialog(
                             Text("请保持 khLink 打开，下载完成后会打开系统安装页面。", style = MaterialTheme.typography.bodyMedium)
                         }
                         is UpdateDownloadState.Ready -> {
-                            Text("当前版本 ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
-                            UpdateNotes(update.noteGroups)
-                            Text("安装包已校验，可以继续安装。如果系统要求授权，请允许 khLink 安装应用后返回。",
+                            UpdateNotes(update.noteGroups, fromVersion = BuildConfig.VERSION_NAME)
+                            Text("安装包已下载并校验完成，更新会保留登录信息和聊天记录。如果系统要求授权，请允许 khLink 安装应用后返回。",
                                 style = MaterialTheme.typography.bodyMedium)
                         }
                         is UpdateDownloadState.Failed -> {
@@ -150,8 +153,9 @@ internal fun UpdateDialog(
                         is UpdateDownloadState.Downloading -> UpdateSecondaryButton("取消下载", cancel)
                         is UpdateDownloadState.Ready -> {
                             Button(onClick = { install() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(12.dp)) { Text("继续安装") }
+                                shape = RoundedCornerShape(12.dp)) { Text("立即安装") }
                             UpdateSecondaryButton("稍后安装", postpone)
+                            UpdateSecondaryButton("跳过此版本", skip)
                         }
                     }
                 }
@@ -177,15 +181,21 @@ private fun updateSize(bytes: Long): String = when {
 
 /** "这次更新": the version's changes, one row per line. */
 @Composable
-private fun UpdateNotes(groups: List<UpdateNoteGroup>) {
+private fun UpdateNotes(groups: List<UpdateNoteGroup>, fromVersion: String? = null) {
     val colors = LocalKhLinkSkin.current.palette
+    val heading = when {
+        fromVersion != null && groups.size > 1 -> "距当前版本（$fromVersion）更新内容 · 共 ${groups.size} 个版本"
+        fromVersion != null -> "距当前版本（$fromVersion）更新内容"
+        groups.size > 1 -> "更新内容（包含 ${groups.size} 个版本）"
+        else -> "这次更新"
+    }
     Surface(shape = RoundedCornerShape(14.dp), color = colors.surfaceAlt, contentColor = colors.ink) {
         // Several skipped versions can be long: the list scrolls inside the dialog.
         Column(
             Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(if (groups.size > 1) "更新内容（包含 ${groups.size} 个版本）" else "这次更新", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Text(heading, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             if (groups.size > 1) Text("上下滑动查看更多", style = MaterialTheme.typography.labelSmall, color = colors.muted)
             if (groups.isEmpty()) Text("暂无更新说明", style = MaterialTheme.typography.bodyMedium, color = colors.muted)
             groups.forEachIndexed { index, group ->

@@ -43,10 +43,32 @@ function readVersion() {
   }
 }
 
+// The tokenized loopback URL. Up to 0.2.2 the Connection service built it
+// (`connection.authenticatedUrl`). From 0.2.3-alpha.1 that method is gone:
+// the launch token belongs to host-authentication-token, which contributes it
+// only through the `webserver/entry-url` event (WebApp collects entries the
+// same way). Desktop's own cookie (DesktopAuthentication) is never read.
+export function tokenUrl(ctx, base) {
+  if (typeof ctx.connection?.authenticatedUrl === 'function') return ctx.connection.authenticatedUrl(base);
+  const entries = [];
+  ctx.emit('webserver/entry-url', base, entries);
+  for (const entry of entries) {
+    try {
+      const url = new URL(entry?.url);
+      if (url.searchParams.get('token')) return url.href;
+    } catch {
+      // Not a URL: another contributor's entry.
+    }
+  }
+  const error = new Error('no launch token entry');
+  error.code = 'ENOTOKEN';
+  throw error;
+}
+
 function publish(ctx, state) {
   try {
     const base = `${ctx.webServer.protocol}//127.0.0.1:${ctx.webServer.port}`;
-    const url = ctx.connection.authenticatedUrl(base);
+    const url = tokenUrl(ctx, base);
     const value = {
       schema: SCHEMA,
       url,

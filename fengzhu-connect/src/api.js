@@ -30,8 +30,37 @@ function serverFailureReason(error) {
 const IDEMPOTENT = new Set(['GET', 'PUT', 'DELETE']);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Hourly totals of the bytes actually put on the wire for history uploads,
+// every attempt included. On 2026-11-25 the relay counted 163 MB of
+// history.items.upload from this computer while the row-level upload stats
+// said about 1 MB; this line is the ground truth to compare against.
+class HistoryPutStats {
+  constructor(log, now = Date.now) { this.log = log; this.now = now; this.reset(); }
+  reset() { this.since = this.now(); this.bytes = 0; this.requests = 0; this.retries = 0; this.failed = 0; this.targets = new Map(); }
+  add(path, bytes, attempt, ok) {
+    const match = /\/history\/threads\/([^/?]+)(\/items)?/.exec(path);
+    const key = match ? `${match[2] ? 'items' : 'thread'} ${decodeURIComponent(match[1]).slice(0, 16)}` : path.replace(/^\/api\/v\d/, '').slice(0, 40);
+    this.bytes += bytes; this.requests += 1;
+    if (attempt > 0) this.retries += 1;
+    if (!ok) this.failed += 1;
+    const entry = this.targets.get(key) || { bytes: 0, requests: 0 };
+    entry.bytes += bytes; entry.requests += 1; this.targets.set(key, entry);
+    if (this.now() - this.since >= 3_600_000) this.report();
+  }
+  report() {
+    if (this.requests) {
+      const top = [...this.targets].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 5)
+        .map(([key, entry]) => `${key} ${(entry.bytes / 1048576).toFixed(2)} MB (${entry.requests})`).join(', ');
+      this.log(`[fengzhu-connect] relay history PUT since ${new Date(this.since).toISOString()}: ${(this.bytes / 1048576).toFixed(2)} MB in ${this.requests} requests (${this.retries} retries, ${this.failed} failed); top ${top}`);
+    }
+    this.reset();
+  }
+}
+
 class BridgeApi {
   constructor(config) { this.config = config; this.accessToken = null; this.expiresAt = 0; this.serverAbort = new AbortController(); }
+
+  historyPutStats() { return (this.putStats ||= new HistoryPutStats((line) => console.log(line))); }
 
   get version() { return this.config.protocolVersion === 2 ? 'v2' : 'v1'; }
   path(suffix) { return `/api/${this.version}${suffix}`; }
@@ -121,24 +150,34 @@ class BridgeApi {
       let saved;
       try { saved = await this.localHistory.put(path, options.body); }
       catch (error) { if (localOnly) throw error; }
-      if (localOnly && saved) return saved;
+      if (localOnly && saved) {
+        return Object.defineProperty({ ...saved }, 'localOnly', { value: true, enumerable: false, configurable: true });
+      }
     }
     if (!relayEnabled(this.config)) throw new Error('当前为二维码直连模式，已关闭业务服务器请求');
     const method = options.method || 'GET';
     const delays = IDEMPOTENT.has(method) ? (this.retryDelays || RETRY_DELAYS_MS) : [];
     const body = options.body === undefined ? undefined : JSON.stringify(options.body);
     let response;
+    let usedToken = null;
     for (let attempt = 0; ; attempt++) {
       if (!relayEnabled(this.config)) throw new Error('当前为二维码直连模式，已关闭业务服务器请求');
       const headers = { 'content-type': 'application/json' };
-      if (options.auth !== false) headers.authorization = `Bearer ${await this.token()}`;
+      if (options.auth !== false) {
+        usedToken = await this.token();
+        headers.authorization = `Bearer ${usedToken}`;
+      }
+      const counted = method === 'PUT' && body && path.includes('/history/');
       try {
         response = await fetch(`${this.config.serverUrl}${path}`, { method, headers, body,
           signal: AbortSignal.any([AbortSignal.timeout(options.timeoutMs || REQUEST_TIMEOUT_MS), this.serverAbort.signal]) });
       } catch (error) {
+        // The relay may have received the whole body before the line failed.
+        if (counted) this.historyPutStats().add(path, Buffer.byteLength(body), attempt, false);
         if (attempt >= delays.length) throw error;
         await sleep(delays[attempt]); continue;
       }
+      if (counted) this.historyPutStats().add(path, Buffer.byteLength(body), attempt, response.ok);
       if (!RETRYABLE_STATUS.has(response.status) || attempt >= delays.length) break;
       await response.text().catch(() => '');
       await sleep(delays[attempt]);
@@ -146,8 +185,9 @@ class BridgeApi {
     if (!response.ok) {
       const text = await response.text();
       // The token ran out while the request was on its way: renew and resend once.
+      // Only clear accessToken if no concurrent request has already refreshed it.
       if (response.status === 401 && options.auth !== false && !retried && /Token expired/i.test(text)) {
-        this.accessToken = null; this.expiresAt = 0;
+        if (this.accessToken === usedToken) { this.accessToken = null; this.expiresAt = 0; }
         return this.sendRequest(path, options, true);
       }
       // An error page (e.g. a proxy's 503 HTML) is not worth carrying whole.
@@ -158,4 +198,4 @@ class BridgeApi {
   }
 }
 
-module.exports = { BridgeApi, serverFailureReason };
+module.exports = { BridgeApi, serverFailureReason, HistoryPutStats };

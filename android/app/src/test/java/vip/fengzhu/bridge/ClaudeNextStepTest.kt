@@ -78,10 +78,18 @@ class ClaudeNextStepTest {
         }
     }
 
-    @Test fun suggestionsOnlyFillEmptyDraftsAndNeverRewriteFreeText() {
+    @Test fun tappingAnOptionSendsDirectlyWhenComposerIsEmptyAndAccountIsReady() {
         val action = step.actions.single()
-        assertEquals(action.message, claudeNextStepDraft("", action))
-        assertEquals("我想换成下午去湖边。", claudeNextStepDraft("我想换成下午去湖边。", action))
+        assertEquals(action.message, claudeNextStepReply("", action))
+        assertEquals("去公园吧。", claudeNextStepReply("   ", ClaudeNextStepAction("公园", "  去公园吧。  ")))
+        assertNull(claudeNextStepReply("我想换成下午去湖边。", action))
+        assertNull(claudeNextStepReply("", action, accountSwitching = true))
+        assertNull(claudeNextStepReply("", ClaudeNextStepAction("空", "   ")))
+        assertEquals("点选选项会直接发送，也可在下方输入反馈后发送。", claudeNextStepHint(step, hasDraft = false))
+        assertEquals("下方有未发送的草稿，修改后点发送，或清空后直接点选。", claudeNextStepHint(step, hasDraft = true))
+        assertEquals("电脑正在切换 Claude 账号，请稍后再点选。", claudeNextStepHint(step, hasDraft = false, accountSwitching = true))
+        val noActions = step.copy(actions = emptyList())
+        assertEquals("可在下方输入回复，再点发送。", claudeNextStepHint(noActions, hasDraft = false))
     }
 
     @Test fun malformedOrOversizedActionsCannotBecomePartialAnswers() {

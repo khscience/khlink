@@ -51,11 +51,13 @@ class CodexQuestionStateTest {
         }
     }
 
-    @Test fun dismissingThePromptIsNotResolvingTheQuestion() {
-        val reopened = pending.prompt()
-        assertEquals(pending.questions, reopened.questions)
-        assertEquals("waiting_answer", codexQuestionDisplayStatus("desktop_running", pending))
-        assertEquals("test-thread", reopened.threadId)
+    @Test fun stateRendersOneInlineCardBeforeHistoryAndNeverDuplicatesItsQuestions() {
+        val row = withPendingQuestion(emptyList(), pending).single()
+        assertEquals(pending.questions, row.questions)
+        assertEquals(listOf(row), withPendingQuestion(listOf(row), pending))
+        val partial = row.copy(questions = listOf(q1))
+        assertEquals(listOf(row), withPendingQuestion(listOf(partial), pending))
+        assertEquals(listOf(row), withPendingQuestion(listOf(row), null))
     }
 
     @Test fun partialAnswerKeepsWaitingAndFinalAnswerRestoresActualExecutionStatus() {
@@ -111,5 +113,15 @@ class CodexQuestionStateTest {
         val history = listOf(HistoryItem("user-1", 1, "userMessage", questionReplyText(q1, "绿色"), null, false))
         assertEquals(mapOf(q1.id to "绿色"), confirmedCodexAnswers(history, listOf(row.copy(state = "uncertain"))))
         assertTrue(confirmedCodexAnswers(emptyList(), listOf(row.copy(state = "cancelled"))).isEmpty())
+    }
+
+    @Test fun reselectOnlyClearsDefiniteFailuresAndNeverMasksAnUncertainDelivery() {
+        val failed = QueuedInstruction("one", questionReplyText(q1, "蓝色"), 1_000, "failed")
+        val failedAgain = failed.copy(id = "two")
+        val uncertain = failed.copy(id = "three", state = "uncertain")
+        assertEquals(listOf("one", "two"), pendingCodexAnswers(listOf(failed, failedAgain))[q1.id]?.failedIds)
+        for (rows in listOf(listOf(failed, uncertain), listOf(uncertain, failed))) {
+            assertTrue(pendingCodexAnswers(rows).getValue(q1.id).failedIds.isEmpty())
+        }
     }
 }

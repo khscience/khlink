@@ -124,13 +124,13 @@ AI 编程智能体一跑就是十几分钟，中间时不时停下来：要你�
 
 ## 开始使用
 
-需要一台 Windows 10 / 11（64 位）电脑，上面装好你要用的智能体；一部安卓 7.0 及以上的手机。
+需要一台 Windows 10 / 11（64 位）电脑或 Mac（macOS 13 及以上，Apple 芯片或 Intel），上面装好你要用的智能体；一部安卓 7.0 及以上的手机。
 
-1. **电脑装 khLink**：[下载安装包](https://github.com/khscience/khlink-releases/releases/latest)，桌面控制台和后台连接器在同一个包里。
+1. **电脑装 khLink**：[下载安装包](https://github.com/khscience/khlink-releases/releases/latest)。Windows 用 `khLink-windows-*-setup.exe`，桌面控制台和后台连接器在同一个包里；Mac 用 `khLink-mac-*.dmg`，把 khLink 拖进「应用程序」后打开，按菜单栏程序的设置向导走，见 [Mac 说明](docs/zh-CN/macos.md)。
 2. **手机装 App**：从同一页面下载 APK，安装时由你确认系统提示。
 3. **连起来**：两端登录同一个 khLink 账号，或者扫一次电脑上的二维码。
 
-电脑安装包暂时没有代码签名，Windows 提示“已保护你的电脑”时，用发布页上的 SHA-256 核对文件后，点“更多信息 → 仍要运行”。详细步骤见[使用教程](https://khsci.com/khlink/tutorial)。
+电脑安装包暂时没有代码签名，Windows 提示“已保护你的电脑”时，用发布页上的 SHA-256 核对文件后，点“更多信息 → 仍要运行”。Mac 第一次打开提示“无法验证”时，到「系统设置 → 隐私与安全性」点“仍要打开”。详细步骤见[使用教程](https://khsci.com/khlink/tutorial)。
 
 ## 三种连接方式
 
@@ -213,7 +213,7 @@ flowchart LR
     pc <--> agents["🤖 Codex · Claude · DeepSeek · …"]
 ```
 
-连接器以当前用户的计划任务在后台运行，不需要管理员权限。更新先从 GitHub Releases 下载，手机还会试 jsDelivr，都连不上时用 khLink 服务器。
+连接器以当前用户的计划任务（Windows）或 LaunchAgent（Mac）在后台运行，不需要管理员权限。更新先从 GitHub Releases 下载，手机还会试 jsDelivr，都连不上时用 khLink 服务器。
 
 | 组成 | 目录 | 技术 |
 | --- | --- | --- |
@@ -272,7 +272,7 @@ flowchart LR
 <details>
 <summary><b>有 iPhone 版吗？电脑支持 macOS 吗？</b></summary>
 
-暂时没有。App 只有安卓版，电脑端只支持 Windows（Hermes 运行在这台电脑的 WSL 里）。
+手机 App 暂时只有安卓版。电脑支持 Windows 和 macOS：Mac 上装菜单栏应用 khLink，可以遥控 Codex、Claude Code、Hermes、DSH 和反重力；Claude Desktop 的桌面遥控暂时只有 Windows 版。见 [Mac 说明](docs/zh-CN/macos.md)。
 </details>
 
 更多问题见 [使用教程](https://khsci.com/khlink/tutorial) 和 [排障](docs/zh-CN/troubleshooting.md)。
@@ -308,6 +308,7 @@ cd desktop-adapter && cargo test
 | [自建中转](docs/zh-CN/self-hosting.md) | 部署自己的中转服务器 |
 | [桌面连接流程](docs/zh-CN/desktop-connection-flow.md) | 电脑上的登录、绑定和状态 |
 | [一个账号多台电脑](docs/zh-CN/multi-pc.md) | 多台电脑接入同一个账号 |
+| [Mac](docs/zh-CN/macos.md) | Mac 菜单栏应用的安装、授权和更新 |
 | [手机更新](docs/zh-CN/android-app-updates.md) | 签名校验的应用内更新 |
 | [排障](docs/zh-CN/troubleshooting.md) | 常见问题处理 |
 | [协议](protocol/v1.md) | 通信格式和加密 |

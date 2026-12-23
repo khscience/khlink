@@ -43,6 +43,13 @@ async function main() {
   }, 180_000) : null;
   // Used by scripts/khlink-macos.sh update: fetch, verify and unpack a newer
   // connector; the script swaps it in and restarts. Prints one JSON line.
+  // With --mac-app <khLink.app>: the same for the macOS menu bar app.
+  if (command === 'update-stage' && arg('mac-app')) {
+    const { stageMacApp } = require('./self-update');
+    const result = await stageMacApp({ appPath: path.resolve(arg('mac-app')), workDir: path.resolve(arg('work', path.join(path.dirname(file), 'update'))) });
+    console.log(JSON.stringify(result));
+    return;
+  }
   if (command === 'update-stage') {
     const { stageUpdate } = require('./self-update');
     const appDir = path.resolve(arg('app', path.join(__dirname, '..')));
@@ -77,8 +84,38 @@ async function main() {
       serverUrl: arg('server', DEFAULT_SERVER_URL), deviceName: arg('name', os.hostname()),
       workspace: arg('workspace', previous?.workspace || os.homedir()), codexBin: arg('codex-bin', previous?.codexBin || null),
       clientVersion: CONNECTOR_VERSION, protect, unprotect, saveConfig, dataDir: path.dirname(file), openUrl,
+      // The khLink app on a Mac uses the account session for its window (account, pairing, devices).
+      saveSession: process.platform === 'darwin' ? ({ session, profile }) => require('./desktop-session').saveLoginSession({
+        dataDir: path.dirname(file), protect, unprotect, serverUrl: arg('server', DEFAULT_SERVER_URL), session, profile,
+      }) : null,
     });
     console.log(`khLink 连接器已配置：${result.configFile}`);
+    return;
+  }
+  // For the khLink window on a Mac: one JSON line per call.
+  if (command === 'desktop') {
+    const { protect, unprotect } = require('./config');
+    const sub = process.argv[3];
+    let args = {}; try { args = JSON.parse(process.argv[4] || '{}'); } catch { /* none */ }
+    let out;
+    try {
+      let value;
+      if (sub === 'update_check') {
+        const { fetchManifest, newer } = require('./self-update');
+        const m = await fetchManifest({ key: 'macApp' });
+        const c = m.windowsConnector || {}, a = m.macApp || {};
+        value = {
+          connector: { installed: CONNECTOR_VERSION, latest: c.version || null, available: Boolean(c.version && newer(c.version, CONNECTOR_VERSION)), notes: c.notes || '' },
+          app: { installed: args.app || null, latest: a.version || null, available: Boolean(a.version && args.app && newer(a.version, args.app)), notes: a.notes || '' },
+        };
+      } else {
+        value = await require('./desktop-session').runDesktopCommand(sub, args, {
+          dataDir: path.dirname(file), protect, unprotect, serverUrl: DEFAULT_SERVER_URL,
+        });
+      }
+      out = { ok: true, value };
+    } catch (error) { out = { ok: false, error: String(error?.message || error) }; }
+    process.stdout.write(`${JSON.stringify(out)}\n`);
     return;
   }
   const config = loadConfig();
@@ -117,10 +154,31 @@ async function main() {
       return;
     }
     process.exitCode = 0;
+    // Stopped is stopped: a leftover timer or child handle must not keep a
+    // "draining" connector on the relay next to its replacement.
+    setTimeout(() => process.exit(0), 500).unref();
   };
+  // The supervisor is gone (killed, or it crashed): nobody will restart or stop
+  // this connector any more, and launchd / Task Scheduler start a new one.
+  // Leave instead of staying on as a second copy of this computer.
+  if (process.env[WORKER_ENV] && process.send) {
+    process.on('disconnect', () => {
+      console.error('[fengzhu-connect] supervisor gone; stopping this connector');
+      setTimeout(() => process.exit(0), 20_000).unref();
+      connector.shutdown({ requireIdle: false }).catch((error) => console.error(error?.stack || error)).finally(() => process.exit(0));
+    });
+  }
   // Asked by the supervisor to make way for a new connector: save and leave,
   // leaving the Codex host (and any turn it runs) for the next one.
   process.on('message', (message) => {
+    // The supervisor was stopped (launchd's SIGTERM on a Mac): stop now, even
+    // with tasks running, so the relay hears "offline" instead of a kill.
+    if (message?.type === 'stop') {
+      console.log(`[fengzhu-connect] ${message.signal || 'stop'} from the supervisor: stopping`);
+      setTimeout(() => process.exit(0), 10_000).unref();
+      connector.shutdown({ requireIdle: false }).catch((error) => console.error(error?.stack || error)).finally(() => process.exit(0));
+      return;
+    }
     if (message?.type !== 'reload') return;
     console.log('[fengzhu-connect] reload: handing over to a new connector; the Codex host stays');
     connector.prepareReload().catch((error) => console.error(error?.stack || error)).finally(() => process.exit(0));

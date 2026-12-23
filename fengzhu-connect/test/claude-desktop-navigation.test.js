@@ -13,5 +13,14 @@ test('sidebar fallback only accepts one matching row and the exact visible sessi
     statusSuffix: true, ambiguousStatusSuffix: false, prefixWithoutBoundary: false, disabled: false, missing: false,
     correctId: true, wrongIdSameTitle: false, wrongTitle: false,
     missingUrl: false, wrongHost: false, lookalikeUrl: false,
+    codeRouteUrl: true, desktopRouteUrl: true, urlMatchesWithoutHeader: true, urlMismatchRejected: false,
+    urlWithStaleHeaderRejected: false, headerFallbackWithoutUrl: true, sidebarUrlWithoutHeader: true,
+    logMatchOverridesStaleUrl: true, logMismatchOverridesUrl: false, logMatchWithConflictingHeaderRejected: false,
+    sidebarLogMatchOverridesStaleUrl: true, sidebarLogMismatchRejected: false,
+    logParseFocused: 'local_00000000-0000-4000-8000-000000000001',
+    logParseNullClears: null, logParseNullFound: true,
+    logParseRestartStops: null, logParseRestartFound: true, logParseEmptyFound: false,
+    legacyRenameTitle: 'Plan Alpha', loadingRenameTitle: 'Plan Alpha',
+    moreOptionsTitle: 'Plan Alpha', bareMoreOptions: null,
   });
 });

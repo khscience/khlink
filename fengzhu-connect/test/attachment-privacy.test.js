@@ -42,9 +42,11 @@ test('history encryption removes only generated upload paths and leaves the agen
 test('queued attachments without message text expose their id but not the internal path', () => {
   const base = { id: 'q', threadId: 'th', text: note, displayText: '', attachments: [{ name: '说明.txt', attachmentId: uploadId, path: uploaded }] };
   const actual = publicItem(base);
-  assert.ok(actual.text.includes(uploadId));
+  assert.equal(actual.text, '');
+  assert.equal(actual.attachments[0].attachmentId, uploadId);
   assert.equal(JSON.stringify(actual).includes(uploaded), false);
   const legacy = publicItem({ ...base, displayText: undefined });
-  assert.ok(legacy.text.includes(uploadId));
+  assert.equal(legacy.text, '');
+  assert.equal(legacy.attachments[0].attachmentId, uploadId);
   assert.equal(legacy.text.includes(uploaded), false);
 });

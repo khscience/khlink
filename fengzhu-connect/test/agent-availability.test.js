@@ -161,10 +161,51 @@ test('installed agents on a Mac: Windows-only agents count only while online, an
     connector.piOnline = true;
     assert.equal(connector.agentInstalledPayload(70_000).pi, true);
     connector.config = { deviceName: 'mac' }; connector.desktopStatuses = new Map();
-    assert.deepEqual(connector.presencePayload(1).system, { platform: 'darwin', home: os.homedir(), hermes: null });
+    // Claude desktop only once khLink.app has said it knows Claude (Mac 0.3.4).
+    assert.deepEqual(connector.presencePayload(1).system, { platform: 'darwin', home: os.homedir(), hermes: null, antigravityNew: true, claudeDesktop: false });
+    connector._claudeMacHelperKnown = true;
+    assert.equal(connector.presencePayload(1).system.claudeDesktop, true);
   } finally {
     Object.defineProperty(process, 'platform', platform);
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('antigravity background ACP mode stays available when Desktop window is closed, and toggling mode republishes presence', () => {
+  const { WorkbenchApi } = require('../src/workbench-api');
+  const connector = Object.create(Connector.prototype);
+  connector.desktopAgentPresence = { codex: false, claude: false, antigravity: false };
+  connector.piOnline = false;
+  connector.dshOnline = false;
+  let acpAvailable = true;
+  connector.antigravityAcpAvailable = () => acpAvailable;
+  let published = 0;
+  connector.isConnected = () => true;
+  connector.publishPresence = ({ full } = {}) => { if (full) published += 1; };
+
+  const api = new WorkbenchApi(connector, { dataDir: '' });
+  connector.workbenchApi = api;
+
+  // 1. Background mode + ACP available -> online even though Desktop window is closed
+  api.savePrefs({ ...api.prefs, antigravityMode: 'background' });
+  assert.equal(connector.agentAvailabilityPayload().antigravity, true);
+
+  // 2. Switching to foreground -> immediately republishes presence and follows closed Desktop window
+  const beforeSwitch = published;
+  api.savePrefs({ ...api.prefs, antigravityMode: 'foreground' });
+  assert.equal(published, beforeSwitch + 1);
+  assert.equal(connector.agentAvailabilityPayload().antigravity, false);
+
+  // 3. Switching back to background -> republishes presence and becomes online again
+  api.savePrefs({ ...api.prefs, antigravityMode: 'background' });
+  assert.equal(published, beforeSwitch + 2);
+  assert.equal(connector.agentAvailabilityPayload().antigravity, true);
+
+  // 4. If ACP binary is unavailable, background pref must not fake availability
+  acpAvailable = false;
+  assert.equal(connector.agentAvailabilityPayload().antigravity, false);
+  // An open Desktop window cannot make an unavailable background driver usable.
+  connector.desktopAgentPresence.antigravity = true;
+  assert.equal(connector.agentAvailabilityPayload().antigravity, false);
 });

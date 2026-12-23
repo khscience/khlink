@@ -11,15 +11,27 @@ import android.net.Uri
 import android.util.Base64
 import android.view.Surface
 import android.view.TextureView
-import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import android.webkit.WebViewClient
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image as ComposeImage
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,7 +44,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,10 +63,12 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.clickable
@@ -75,6 +91,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -91,12 +108,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -131,10 +150,20 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
     } else null
     var source by rememberSaveable(current.path) { mutableStateOf(false) }
     var actionsExpanded by remember(current.path) { mutableStateOf(false) }
-    val content by androidx.compose.runtime.key(current.file) {
+    var chromeVisible by remember(current.path) { mutableStateOf(true) }
+    val chromeTracker = remember(current.path) { MarkdownChromeScrollTracker() }
+    val setChromeVisible: (Boolean) -> Unit = { visible ->
+        chromeVisible = visible
+        chromeTracker.reset(visible, android.os.SystemClock.uptimeMillis())
+    }
+    val onMarkdownScroll: (Float, Float) -> Unit = { scrollYDp, dyDp ->
+        val next = chromeTracker.onScroll(scrollYDp, dyDp, android.os.SystemClock.uptimeMillis())
+        if (next != chromeVisible) chromeVisible = next
+    }
+    val content by androidx.compose.runtime.key(current.file, kind == ComputerFileKind.HTML && source) {
         produceState<ViewerText?>(null, current.file) {
-            value = if (kind == ComputerFileKind.MARKDOWN || kind == ComputerFileKind.HTML || kind == ComputerFileKind.TEXT) {
-                withContext(Dispatchers.IO) { readViewerText(current.file) }
+            value = if (kind == ComputerFileKind.MARKDOWN || (kind == ComputerFileKind.HTML && source) || kind == ComputerFileKind.TEXT) {
+                withContext(Dispatchers.IO) { readViewerText(current.file, kind == ComputerFileKind.HTML) }
             } else null
         }
     }
@@ -146,57 +175,218 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
             } else null
         }
     }
+    val isMarkdown = kind == ComputerFileKind.MARKDOWN
+    val isMarkdownPreview = isMarkdown && !source
+    val chromePaper = if (isMarkdownPreview) readerStyle.paper else ViewerPalette.paper
+    val chromeInk = if (isMarkdownPreview) readerStyle.ink else ViewerPalette.ink
+    val chromeMuted = if (isMarkdownPreview) readerStyle.muted else ViewerPalette.muted
+    val chromeAccent = if (isMarkdownPreview) readerStyle.accent else ViewerPalette.accent
+    val chromeDivider = if (isMarkdownPreview) readerStyle.divider else ViewerPalette.divider
+    val chromeInsetDp = 96
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    var headerHeightPx by remember(current.path) { androidx.compose.runtime.mutableIntStateOf(with(density) { chromeInsetDp.dp.roundToPx() }) }
+    val chromeProgress by animateFloatAsState(
+        targetValue = if (!isMarkdown || chromeVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "markdown-chrome",
+    )
     Dialog(onDismissRequest = vm::closeComputerFileView, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Surface(Modifier.fillMaxSize(), color = ViewerPalette.paper) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(38.dp).background(ViewerPalette.accent.copy(alpha = 0.10f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-                        Icon(when (kind) { ComputerFileKind.IMAGE -> Icons.Default.Image; ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; else -> Icons.Default.Description }, null, Modifier.size(20.dp), tint = ViewerPalette.accent)
+        Surface(Modifier.fillMaxSize(), color = chromePaper) {
+            if (isMarkdown) {
+                // Overlay layout: document size and scroll origin never change while the
+                // header slides away or returns, completely eliminating WebView/Compose jitter.
+                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().clipToBounds()) {
+                    val text = content
+                    when {
+                        text == null -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = chromeAccent)
+                        source -> SourceBody(text, topInset = chromeInsetDp.dp, onScrollDelta = onMarkdownScroll)
+                        images != null -> Surface(Modifier.fillMaxSize(), color = readerStyle.paper) {
+                            Box(Modifier.fillMaxSize()) {
+                                val markdown = preparedMarkdown
+                                if (markdown == null) CircularProgressIndicator(Modifier.align(Alignment.Center), color = readerStyle.accent)
+                                else if (readerTheme == MarkdownReaderTheme.WECHAT) WechatMarkdownWebView(
+                                    current, vm, markdown, Modifier.fillMaxSize(),
+                                    topInsetDp = chromeInsetDp,
+                                    onScrollDelta = onMarkdownScroll,
+                                )
+                                else KhLinkMarkdown(
+                                    markdown,
+                                    modifier = Modifier.fillMaxSize(),
+                                    reader = MarkdownReaderConfig(current, vm, readerStyle, images, topInsetDp = chromeInsetDp, onScrollDelta = onMarkdownScroll),
+                                )
+                                if (text.truncated && chromeProgress > 0.5f) {
+                                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(readerStyle.paper.copy(alpha = 0.94f)).padding(horizontal = 20.dp, vertical = 6.dp)) {
+                                        TruncatedNote(readerStyle.muted)
+                                    }
+                                }
+                            }
+                        }
+                        else -> SourceBody(text, topInset = chromeInsetDp.dp, onScrollDelta = onMarkdownScroll)
                     }
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(current.file.name, color = ViewerPalette.ink, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("手机上的副本 · ${imageSizeLabel(current.file.length())}", color = ViewerPalette.muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                    }
-                    IconButton({ vm.saveToDownloads(current.file) }, enabled = !saving) {
-                        if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = ViewerPalette.accent)
-                        else Icon(Icons.Default.Download, "保存到手机", tint = ViewerPalette.ink)
-                    }
-                    Box {
-                        IconButton({ actionsExpanded = true }) { Icon(Icons.Default.MoreVert, "更多文件操作", tint = ViewerPalette.ink) }
-                        DropdownMenu(expanded = actionsExpanded, onDismissRequest = { actionsExpanded = false }) {
-                            DropdownMenuItem(text = { Text("重新从电脑取回") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, onClick = {
-                                actionsExpanded = false
-                                vm.closeComputerFileView()
-                                vm.openComputerFile(current.path, current.threadId, force = true)
-                            })
-                            DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { Icon(Icons.Default.OpenInNew, null) }, onClick = {
-                                actionsExpanded = false
-                                vm.openWithOtherApp(current.file)
-                            })
+                    if (chromeProgress > 0.01f) {
+                        Column(
+                            Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .onSizeChanged { if (it.height > 0) headerHeightPx = it.height }
+                                .graphicsLayer {
+                                    translationY = -headerHeightPx * (1f - chromeProgress)
+                                    alpha = chromeProgress
+                                }
+                                .background(chromePaper),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        current.file.name,
+                                        color = chromeInk,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        imageSizeLabel(current.file.length()),
+                                        color = chromeMuted,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                    )
+                                }
+                                IconButton({ vm.saveToDownloads(current.file) }, Modifier.size(38.dp), enabled = !saving) {
+                                    if (saving) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = chromeAccent)
+                                    else Icon(Icons.Default.Download, "保存到手机", Modifier.size(20.dp), tint = chromeInk.copy(alpha = 0.78f))
+                                }
+                                Box {
+                                    IconButton({ actionsExpanded = true }, Modifier.size(38.dp)) {
+                                        Icon(Icons.Default.MoreVert, "更多文件操作", Modifier.size(20.dp), tint = chromeInk.copy(alpha = 0.78f))
+                                    }
+                                    DropdownMenu(expanded = actionsExpanded, onDismissRequest = { actionsExpanded = false }) {
+                                        DropdownMenuItem(text = { Text("重新从电脑取回") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, onClick = {
+                                            actionsExpanded = false
+                                            vm.closeComputerFileView()
+                                            vm.openComputerFile(current.path, current.threadId, force = true)
+                                        })
+                                        DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { Icon(Icons.Default.OpenInNew, null) }, onClick = {
+                                            actionsExpanded = false
+                                            vm.openWithOtherApp(current.file)
+                                        })
+                                    }
+                                }
+                                IconButton(vm::closeComputerFileView, Modifier.size(38.dp)) {
+                                    Icon(Icons.Default.Close, "关闭", Modifier.size(20.dp), tint = chromeInk.copy(alpha = 0.78f))
+                                }
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 18.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val trackBg = chromeInk.copy(alpha = 0.06f)
+                                val pillBg = if (isMarkdownPreview && readerTheme == MarkdownReaderTheme.NIGHT) Color(0xFF2B323D) else Color.White
+                                Row(
+                                    Modifier.clip(RoundedCornerShape(10.dp)).background(trackBg).padding(3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    listOf(false to "预览", true to "源码").forEach { (isSrc, label) ->
+                                        val selected = source == isSrc
+                                        Box(
+                                            Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .then(
+                                                    if (selected) Modifier.background(pillBg).border(0.75.dp, chromeDivider.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                                                    else Modifier
+                                                )
+                                                .clickable { source = isSrc; setChromeVisible(true) }
+                                                .padding(horizontal = 16.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                label,
+                                                color = if (selected) chromeInk else chromeMuted,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Row(
+                                    Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(chromeInk.copy(alpha = if (source) 0.03f else 0.055f))
+                                        .border(0.75.dp, chromeDivider.copy(alpha = if (source) 0.35f else 0.75f), RoundedCornerShape(10.dp))
+                                        .clickable(enabled = !source) { setChromeVisible(true); themePicker = true }
+                                        .semantics { contentDescription = "主题" }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier.size(8.dp).clip(CircleShape).background(
+                                            chromeAccent.copy(alpha = if (source) 0.35f else 1f),
+                                        ),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        readerTheme.title,
+                                        color = if (source) chromeMuted.copy(alpha = 0.55f) else chromeInk,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Spacer(Modifier.width(2.dp))
+                                    Icon(
+                                        Icons.Default.KeyboardArrowDown,
+                                        null,
+                                        Modifier.size(16.dp),
+                                        tint = chromeMuted.copy(alpha = if (source) 0.4f else 0.85f),
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = chromeDivider.copy(alpha = 0.65f), thickness = 0.5.dp)
                         }
                     }
-                    IconButton(vm::closeComputerFileView) { Icon(Icons.Default.Close, "关闭", tint = ViewerPalette.ink) }
                 }
-                if (kind == ComputerFileKind.MARKDOWN) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
+            } else Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                Column(Modifier.fillMaxWidth().background(chromePaper)) {
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val headerTint = if (kind == ComputerFileKind.SPREADSHEET) Color(0xFF1D6F42) else ViewerPalette.accent
+                        Box(Modifier.size(38.dp).background(headerTint.copy(alpha = 0.10f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                            Icon(when (kind) { ComputerFileKind.IMAGE -> Icons.Default.Image; ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; ComputerFileKind.SPREADSHEET -> Icons.Default.TableChart; else -> Icons.Default.Description }, null, Modifier.size(20.dp), tint = headerTint)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(current.file.name, color = ViewerPalette.ink, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("手机上的副本 · ${imageSizeLabel(current.file.length())}", color = ViewerPalette.muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                        IconButton({ vm.saveToDownloads(current.file) }, enabled = !saving) {
+                            if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = ViewerPalette.accent)
+                            else Icon(Icons.Default.Download, "保存到手机", tint = ViewerPalette.ink)
+                        }
+                        Box {
+                            IconButton({ actionsExpanded = true }) { Icon(Icons.Default.MoreVert, "更多文件操作", tint = ViewerPalette.ink) }
+                            DropdownMenu(expanded = actionsExpanded, onDismissRequest = { actionsExpanded = false }) {
+                                DropdownMenuItem(text = { Text("重新从电脑取回") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, onClick = {
+                                    actionsExpanded = false
+                                    vm.closeComputerFileView()
+                                    vm.openComputerFile(current.path, current.threadId, force = true)
+                                })
+                                DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { Icon(Icons.Default.OpenInNew, null) }, onClick = {
+                                    actionsExpanded = false
+                                    vm.openWithOtherApp(current.file)
+                                })
+                            }
+                        }
+                        IconButton(vm::closeComputerFileView) { Icon(Icons.Default.Close, "关闭", tint = ViewerPalette.ink) }
+                    }
+                    if (kind == ComputerFileKind.HTML) {
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                             SegmentedButton(!source, { source = false }, SegmentedButtonDefaults.itemShape(0, 2)) { Text("预览") }
                             SegmentedButton(source, { source = true }, SegmentedButtonDefaults.itemShape(1, 2)) { Text("源码") }
                         }
-                        TextButton(onClick = { themePicker = true }, enabled = !source) {
-                            Icon(Icons.Default.Palette, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("主题")
-                        }
                     }
-                } else if (kind == ComputerFileKind.HTML) {
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        SegmentedButton(!source, { source = false }, SegmentedButtonDefaults.itemShape(0, 2)) { Text("预览") }
-                        SegmentedButton(source, { source = true }, SegmentedButtonDefaults.itemShape(1, 2)) { Text("源码") }
-                    }
+                    HorizontalDivider(color = ViewerPalette.divider)
                 }
-                HorizontalDivider(color = ViewerPalette.divider)
                 Box(Modifier.fillMaxSize().weight(1f)) {
                     val text = content
                     when {
@@ -206,19 +396,10 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                         kind == ComputerFileKind.VIDEO -> VideoBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
                         kind == ComputerFileKind.AUDIO -> AudioBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
                         kind == ComputerFileKind.PDF -> PdfBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
-                        text == null -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = ViewerPalette.accent)
-                        source || kind == ComputerFileKind.TEXT -> SourceBody(text)
-                        kind == ComputerFileKind.MARKDOWN && images != null -> Surface(Modifier.fillMaxSize(), color = readerStyle.paper) {
-                            Column(Modifier.fillMaxSize()) {
-                                if (text.truncated) Box(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) { TruncatedNote(readerStyle.muted) }
-                                Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    val markdown = preparedMarkdown
-                                    if (markdown == null) CircularProgressIndicator(Modifier.align(Alignment.Center), color = readerStyle.accent)
-                                    else SelectionContainer { KhLinkMarkdown(markdown, modifier = Modifier.fillMaxSize(), reader = MarkdownReaderConfig(current, vm, readerStyle, images)) }
-                                }
-                            }
-                        }
-                        else -> HtmlBody(text.text)
+                        kind == ComputerFileKind.SPREADSHEET -> SpreadsheetBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
+                        kind == ComputerFileKind.HTML && !source -> HtmlFilePreview(current, vm::loadDocumentResource)
+                        text == null -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = chromeAccent)
+                        else -> SourceBody(text)
                     }
                 }
             }
@@ -238,8 +419,18 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                         }.padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(32.dp).background(colors.paper, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
-                            Text("文", color = colors.ink, fontFamily = colors.font, fontWeight = FontWeight.Bold)
+                        Box(
+                            Modifier.size(32.dp)
+                                .background(colors.paper, RoundedCornerShape(8.dp))
+                                .border(0.75.dp, colors.divider.copy(alpha = 0.8f), RoundedCornerShape(8.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (option == MarkdownReaderTheme.WECHAT) {
+                                Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).width(3.dp).height(16.dp).background(colors.accent, RoundedCornerShape(2.dp)))
+                                Text("文", color = colors.accent, fontFamily = colors.font, fontWeight = FontWeight.Bold)
+                            } else {
+                                Text("文", color = colors.ink, fontFamily = colors.font, fontWeight = FontWeight.Bold)
+                            }
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
@@ -258,68 +449,79 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
     )
 }
 
-private fun readViewerText(file: File): ViewerText {
-    val length = file.length()
+private fun readViewerText(file: File, html: Boolean): ViewerText = runCatching {
+    val length = file.length().coerceAtLeast(0L)
     val bytes = file.inputStream().use { input -> ByteArray(minOf(length, VIEWER_TEXT_LIMIT).toInt()).also { var read = 0; while (read < it.size) { val n = input.read(it, read, it.size - read); if (n < 0) break; read += n } } }
     // A UTF-8 byte-order mark would show up as a stray character.
     val start = if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) 3 else 0
-    return ViewerText(String(bytes, start, bytes.size - start, Charsets.UTF_8), length > VIEWER_TEXT_LIMIT)
-}
+    ViewerText(if (html) decodeHtmlSource(bytes) else String(bytes, start, bytes.size - start, Charsets.UTF_8), length > VIEWER_TEXT_LIMIT)
+}.getOrElse { ViewerText("无法读取文件内容：${it.message ?: "文件已失效"}", false) }
 
 @Composable
 private fun TruncatedNote(color: Color = ViewerPalette.muted) {
     Text("文件较大，这里只显示前 2 MB；完整内容可以保存到手机后查看。", color = color, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
 }
 
+/** Keep selected text mounted while its handles scroll out of view. Add new
+ * blocks as the reader approaches the end, including during selection drags. */
 @Composable
-private fun SourceBody(text: ViewerText) {
-    val lines = remember(text) { text.text.split('\n') }
-    SelectionContainer {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp)) {
-            if (text.truncated) item { TruncatedNote() }
-            itemsIndexed(lines) { index, line ->
-                Row {
-                    Text("${index + 1}", Modifier.width(40.dp).padding(end = 8.dp), color = ViewerPalette.muted, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                    Text(line.trimEnd('\r'), color = ViewerPalette.ink, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                }
+internal fun SelectableDocument(
+    modifier: Modifier,
+    count: Int,
+    batch: Int,
+    padding: androidx.compose.ui.unit.Dp,
+    topInset: androidx.compose.ui.unit.Dp = 0.dp,
+    onScrollDelta: ((scrollYDp: Float, dyDp: Float) -> Unit)? = null,
+    content: @Composable (Int, Int) -> Unit,
+) {
+    val scroll = rememberScrollState()
+    var visible by remember(count, batch) { androidx.compose.runtime.mutableIntStateOf(minOf(batch, count)) }
+    val densityObj = androidx.compose.ui.platform.LocalDensity.current
+    val threshold = with(densityObj) { 400.dp.roundToPx() }
+    androidx.compose.runtime.LaunchedEffect(visible, count, threshold) {
+        if (visible < count) {
+            androidx.compose.runtime.withFrameNanos { }
+            androidx.compose.runtime.snapshotFlow { scroll.maxValue - scroll.value }.first { it <= threshold }
+            visible = minOf(count, visible + batch)
+        }
+    }
+    if (onScrollDelta != null) {
+        val density = densityObj.density.coerceAtLeast(1f)
+        val latestOnScrollDelta by androidx.compose.runtime.rememberUpdatedState(onScrollDelta)
+        androidx.compose.runtime.LaunchedEffect(scroll, density) {
+            var last = scroll.value
+            androidx.compose.runtime.snapshotFlow { scroll.value }.collect { current ->
+                val dy = current - last
+                last = current
+                if (dy != 0 || current == 0) latestOnScrollDelta(current / density, dy / density)
             }
+        }
+    }
+    Column(modifier.verticalScroll(scroll).padding(start = padding, end = padding, top = padding + topInset, bottom = padding)) {
+        SelectionContainer {
+            Column { for (first in 0 until visible step batch) content(first, minOf(first + batch, visible)) }
         }
     }
 }
 
-/**
- * The page in a plain WebView: no access to the phone's files or to the
- * app, links out of the page open in the browser.
- */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun HtmlBody(html: String) {
-    AndroidView(
-        factory = { context ->
-            WebView(context).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        val url = request.url
-                        if (request.isForMainFrame && (url.scheme == "http" || url.scheme == "https")) {
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                        }
-                        return true
-                    }
+private fun SourceBody(
+    text: ViewerText,
+    topInset: androidx.compose.ui.unit.Dp = 0.dp,
+    onScrollDelta: ((scrollYDp: Float, dyDp: Float) -> Unit)? = null,
+) {
+    val lines = remember(text) { text.text.split('\n') }
+    Column(Modifier.fillMaxSize()) {
+        if (text.truncated && topInset == 0.dp) TruncatedNote()
+        SelectableDocument(Modifier.fillMaxSize(), lines.size, 48, 12.dp, topInset = topInset, onScrollDelta = onScrollDelta) { first, end ->
+            for (index in first until end) Row {
+                androidx.compose.foundation.text.selection.DisableSelection {
+                    Text("${index + 1}", Modifier.width(40.dp).padding(end = 8.dp), color = ViewerPalette.muted, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 }
+                Text(lines[index].trimEnd('\r'), color = ViewerPalette.ink, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
-        },
-        update = { web -> if (web.tag != html) { web.tag = html; web.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null) } },
-        onRelease = { it.destroy() },
-        modifier = Modifier.fillMaxSize(),
-    )
+        }
+    }
 }
 
 @Composable
@@ -366,30 +568,43 @@ private fun ImageBody(file: File, saving: Boolean, save: () -> Unit, openElsewhe
 
 @Composable
 private fun SvgBody(file: File, saving: Boolean, save: () -> Unit, openElsewhere: () -> Unit) {
-    val html = remember(file) {
-        runCatching {
-            val encoded = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
-            "<html><body style='margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100%'>" +
-                "<img style='max-width:100%;max-height:100%' src='data:image/svg+xml;base64,$encoded'></body></html>"
-        }.getOrNull()
+    var failed by remember(file) { mutableStateOf(false) }
+    val html by produceState<String?>(null, file) {
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                check(file.isFile && file.length() <= 5L * 1024L * 1024L) { "SVG 过大" }
+                val encoded = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                "<html><body style='margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100%'>" +
+                    "<img style='max-width:100%;max-height:100%' src='data:image/svg+xml;base64,$encoded'></body></html>"
+            }.getOrNull()
+        }
+        value = loaded
+        if (loaded == null) failed = true
     }
-    if (html == null) {
-        MediaErrorBody(file, "无法读取这张 SVG 图片。", saving, save, openElsewhere)
-    } else {
-        AndroidView(
-            factory = { context ->
-                WebView(context).apply {
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    settings.allowFileAccess = false
-                    settings.allowContentAccess = false
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-            onRelease = { it.destroy() },
-        )
+    val currentHtml = html
+    when {
+        currentHtml != null -> {
+            androidx.compose.runtime.key(file) {
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            setBackgroundColor(android.graphics.Color.BLACK)
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            loadDataWithBaseURL(null, currentHtml, "text/html", "UTF-8", null)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { it.destroy() },
+                )
+            }
+        }
+        failed -> MediaErrorBody(file, "无法读取这张 SVG 图片（文件损坏或超过 5 MB）。", saving, save, openElsewhere)
+        else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = ViewerPalette.accent)
+        }
     }
 }
 
@@ -431,7 +646,7 @@ internal fun VideoBody(file: File, saving: Boolean, save: () -> Unit, openElsewh
 @Composable
 internal fun MediaErrorBody(file: File, message: String, saving: Boolean, save: () -> Unit, openElsewhere: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(when (computerFileKind(file.name)) { ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; ComputerFileKind.PDF -> Icons.Default.Description; else -> Icons.Default.Image }, null, Modifier.size(48.dp), tint = ViewerPalette.muted)
+        Icon(when (computerFileKind(file.name)) { ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; ComputerFileKind.PDF -> Icons.Default.Description; ComputerFileKind.SPREADSHEET -> Icons.Default.TableChart; else -> Icons.Default.Image }, null, Modifier.size(48.dp), tint = ViewerPalette.muted)
         Spacer(Modifier.height(12.dp))
         Text(file.name, color = ViewerPalette.ink, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(imageSizeLabel(file.length()), color = ViewerPalette.muted, style = MaterialTheme.typography.bodySmall)
@@ -581,10 +796,238 @@ private fun FetchedFileRow(item: FetchedFile, vm: BridgeViewModel) {
     }
 }
 
+@Composable
+private fun SpreadsheetBody(file: File, saving: Boolean, save: () -> Unit, openElsewhere: () -> Unit) {
+    val excelAccent = Color(0xFF1D6F42)
+    val sheetBg = Color(0xFFFFFFFF)
+    val sheetInk = Color(0xFF1F2937)
+    val sheetGridLine = Color(0xFFE5E7EB)
+    val negativeRed = Color(0xFFC62828)
+
+    val loaded by produceState<Result<XlsxWorkbook>?>(null, file) {
+        value = withContext(Dispatchers.IO) { runCatching { parseXlsxWorkbook(file) } }
+    }
+    val result = loaded
+    if (result == null) {
+        Column(
+            Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CircularProgressIndicator(color = excelAccent)
+            Spacer(Modifier.height(10.dp))
+            Text("正在解析表格…", color = ViewerPalette.muted, style = MaterialTheme.typography.bodySmall)
+        }
+        return
+    }
+    val workbook = result.getOrElse { error ->
+        MediaErrorBody(
+            file,
+            "无法在 khLink 里预览这个表格（${error.message ?: "格式不受支持"}），可以保存到手机或用其他应用打开。",
+            saving,
+            save,
+            openElsewhere,
+        )
+        return
+    }
+    var activeSheetIndex by rememberSaveable(file.absolutePath) { mutableIntStateOf(0) }
+    val safeIndex = activeSheetIndex.coerceIn(0, (workbook.sheets.lastIndex).coerceAtLeast(0))
+    val sheet = workbook.sheets.getOrNull(safeIndex)
+
+    Column(Modifier.fillMaxSize().background(sheetBg)) {
+        if (workbook.sheets.size > 1) {
+            Surface(color = ViewerPalette.paper) {
+                Column {
+                    LazyRow(
+                        Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(workbook.sheets) { index, tab ->
+                            val selected = index == safeIndex
+                            val shape = RoundedCornerShape(8.dp)
+                            Box(
+                                Modifier
+                                    .clip(shape)
+                                    .background(if (selected) excelAccent.copy(alpha = 0.12f) else Color.Transparent)
+                                    .border(
+                                        width = if (selected) 1.dp else 0.75.dp,
+                                        color = if (selected) excelAccent.copy(alpha = 0.55f) else ViewerPalette.divider,
+                                        shape = shape,
+                                    )
+                                    .clickable { activeSheetIndex = index }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    tab.name,
+                                    color = if (selected) excelAccent else ViewerPalette.muted,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = ViewerPalette.divider, thickness = 0.5.dp)
+                }
+            }
+        }
+        if (sheet == null || sheet.rows.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("当前工作表没有可显示的数据。", color = ViewerPalette.muted, style = MaterialTheme.typography.bodyMedium)
+            }
+            return
+        }
+        if (sheet.truncatedRows || sheet.truncatedCols) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFF3F6F9))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    "表格较大，当前显示前 ${sheet.rows.size} 行 × ${sheet.colCount} 列；完整内容可保存到手机后查看。",
+                    color = Color(0xFF4B5563),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            HorizontalDivider(color = sheetGridLine, thickness = 0.5.dp)
+        }
+        androidx.compose.runtime.key(safeIndex) {
+            BoxWithConstraints(Modifier.fillMaxSize().weight(1f)) {
+                val viewportWidthDp = maxWidth
+                val (baseColWidths, colIsNumeric) = remember(sheet) {
+                    val colCount = sheet.colCount.coerceAtLeast(1)
+                    val measured = FloatArray(colCount) { 4.5f }
+                    val numCount = IntArray(colCount)
+                    val txtCount = IntArray(colCount)
+                    for (row in sheet.rows) {
+                        if (row.isSpacer) continue
+                        for (c in 0 until minOf(row.cells.size, colCount)) {
+                            val cell = row.cells[c]
+                            if (cell.hiddenByMerge || cell.colSpan > 1 || cell.text.isEmpty()) continue
+                            var units = 0f
+                            for (ch in cell.text) {
+                                units += if (ch.code > 0x7F) 1.72f else 0.98f
+                            }
+                            val effective = units.coerceAtMost(24f)
+                            if (effective > measured[c]) measured[c] = effective
+                            if (cell.isNumber) numCount[c]++ else if (!cell.isBold) txtCount[c]++
+                        }
+                    }
+                    val widths = (0 until colCount).map { c -> (measured[c] * 7.2f + 20f).coerceIn(56f, 196f) }
+                    val numeric = BooleanArray(colCount) { c -> numCount[c] >= 2 && numCount[c] > txtCount[c] }
+                    widths to numeric
+                }
+                val rawTotal = remember(baseColWidths) { baseColWidths.sum().coerceAtLeast(1f) }
+                val scale = if (rawTotal < viewportWidthDp.value) viewportWidthDp.value / rawTotal else 1f
+                val colWidthsDp = remember(baseColWidths, scale) { baseColWidths.map { (it * scale).dp } }
+                val totalWidthDp = remember(colWidthsDp) { colWidthsDp.fold(0.dp) { acc, w -> acc + w } }
+                val hScroll = rememberScrollState(0)
+
+                Box(Modifier.fillMaxSize().horizontalScroll(hScroll)) {
+                    LazyColumn(
+                        Modifier.width(totalWidthDp).fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                    ) {
+                        itemsIndexed(sheet.rows, key = { idx, row -> "${sheet.name}-${row.rowNumber}-$idx" }) { _, row ->
+                            if (row.isSpacer) {
+                                Spacer(
+                                    Modifier
+                                        .width(totalWidthDp)
+                                        .height(10.dp)
+                                        .background(sheetBg),
+                                )
+                            } else {
+                                SelectionContainer {
+                                    Row(Modifier.width(totalWidthDp).height(IntrinsicSize.Min)) {
+                                        var colIdx = 0
+                                        while (colIdx < row.cells.size && colIdx < colWidthsDp.size) {
+                                            val cell = row.cells[colIdx]
+                                            if (cell.hiddenByMerge) {
+                                                colIdx++
+                                                continue
+                                            }
+                                            val span = cell.colSpan.coerceIn(1, colWidthsDp.size - colIdx)
+                                            var spanWidth = 0.dp
+                                            for (k in 0 until span) spanWidth += colWidthsDp[colIdx + k]
+                                            val bgColor = cell.bgColorArgb?.let { Color(it) } ?: sheetBg
+                                            val darkBg = cell.bgColorArgb?.let { argb ->
+                                                val r = (argb ushr 16) and 0xFF
+                                                val g = (argb ushr 8) and 0xFF
+                                                val b = argb and 0xFF
+                                                (0.299 * r + 0.587 * g + 0.114 * b) < 128.0
+                                            } == true
+                                            val fgColor = when {
+                                                cell.isNegativeRed && !darkBg -> negativeRed
+                                                cell.textColorArgb != null -> Color(cell.textColorArgb)
+                                                darkBg -> Color.White
+                                                else -> sheetInk
+                                            }
+                                            val fontSize = ((cell.fontSizeSp ?: 10f) + 1.2f).coerceIn(11f, 16.5f).sp
+                                            val isBanner = span >= 3 && (cell.isBold || cell.bgColorArgb != null)
+                                            val alignRight = cell.alignRight || (!isBanner && span == 1 && cell.isBold && !cell.isNumber && colIsNumeric.getOrElse(colIdx) { false })
+                                            Box(
+                                                Modifier
+                                                    .width(spanWidth)
+                                                    .fillMaxHeight()
+                                                    .background(bgColor)
+                                                    .drawBehind {
+                                                        val stroke = 0.5.dp.toPx()
+                                                        val lineColor = if (darkBg) Color.White.copy(alpha = 0.16f) else sheetGridLine
+                                                        drawLine(
+                                                            color = lineColor,
+                                                            start = Offset(0f, size.height - stroke / 2f),
+                                                            end = Offset(size.width, size.height - stroke / 2f),
+                                                            strokeWidth = stroke,
+                                                        )
+                                                        if (!isBanner) {
+                                                            drawLine(
+                                                                color = lineColor,
+                                                                start = Offset(size.width - stroke / 2f, 0f),
+                                                                end = Offset(size.width - stroke / 2f, size.height),
+                                                                strokeWidth = stroke,
+                                                            )
+                                                        }
+                                                    }
+                                                    .padding(
+                                                        horizontal = if (isBanner) 10.dp else 7.dp,
+                                                        vertical = if (isBanner) 8.dp else 6.dp,
+                                                    ),
+                                                contentAlignment = if (alignRight) Alignment.CenterEnd else Alignment.CenterStart,
+                                            ) {
+                                                Text(
+                                                    text = cell.text,
+                                                    color = fgColor,
+                                                    fontSize = fontSize,
+                                                    lineHeight = (fontSize.value * 1.35f).sp,
+                                                    fontWeight = if (cell.isBold) FontWeight.SemiBold else FontWeight.Normal,
+                                                    style = if (cell.isNumber) MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum") else MaterialTheme.typography.bodySmall,
+                                                    textAlign = if (alignRight) TextAlign.End else TextAlign.Start,
+                                                    maxLines = if (isBanner) 4 else 5,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            colIdx += span
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun fetchedFileIcon(name: String) = when (name.substringAfterLast('.', "").lowercase()) {
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic" -> Icons.Default.Image
     "mp4", "mov", "mkv", "avi", "webm", "m4v" -> Icons.Default.Movie
     "mp3", "wav", "m4a", "flac", "aac", "ogg" -> Icons.Default.AudioFile
     "zip", "rar", "7z", "gz", "tgz", "tar" -> Icons.Default.FolderZip
+    "xlsx", "xlsm", "xls" -> Icons.Default.TableChart
     else -> if (computerFileKind(name) == ComputerFileKind.OTHER) Icons.Default.InsertDriveFile else Icons.Default.Description
 }

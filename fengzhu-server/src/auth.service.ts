@@ -36,9 +36,16 @@ export class AuthService implements OnModuleInit {
 
   challenge(): object {
     const auth = this.database.getAuth()!
+    const now = Date.now()
+    for (const [k, v] of this.challenges) if (v.expires < now) this.challenges.delete(k)
+    while (this.challenges.size >= 10_000) {
+      const oldest = this.challenges.keys().next().value
+      if (oldest === undefined) break
+      this.challenges.delete(oldest)
+    }
     const id = randomUUID()
     const nonce = randomBytes(32).toString('base64')
-    this.challenges.set(id, { nonce, expires: Date.now() + 5 * 60_000 })
+    this.challenges.set(id, { nonce, expires: now + 5 * 60_000 })
     return { challengeId: id, nonce, salt: auth.salt, iterations: auth.iterations, algorithm: 'PBKDF2-HMAC-SHA256' }
   }
 
@@ -83,13 +90,28 @@ export class AuthService implements OnModuleInit {
   }
 
   verifyAccess(token: string): AccessClaims {
-    const [body, signature] = token.split('.')
-    if (!body || !signature) throw new UnauthorizedException('Malformed token')
+    if (typeof token !== 'string') throw new UnauthorizedException('Malformed token')
+    const parts = token.split('.')
+    if (parts.length !== 2 || !parts[0] || !parts[1]) throw new UnauthorizedException('Malformed token')
+    const [body, signature] = parts
     const expected = b64(createHmac('sha256', this.signingKey).update(body).digest())
-    if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+    const sigBuf = Buffer.from(signature)
+    const expBuf = Buffer.from(expected)
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
       throw new UnauthorizedException('Invalid token')
     }
-    const claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as AccessClaims
+    let claims: AccessClaims & { version?: unknown }
+    try {
+      claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as AccessClaims & { version?: unknown }
+    } catch {
+      throw new UnauthorizedException('Malformed token')
+    }
+    if (!claims || typeof claims !== 'object' || claims.version !== undefined || claims.sub !== 'admin' ||
+      typeof claims.deviceId !== 'string' || !claims.deviceId ||
+      !['android', 'connector', 'desktop'].includes(claims.type) ||
+      typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) {
+      throw new UnauthorizedException('Malformed token')
+    }
     const device = this.database.getDevice(claims.deviceId)
     if (claims.exp < Date.now() || !device || device.revokedAt) throw new UnauthorizedException('Token expired or revoked')
     return claims

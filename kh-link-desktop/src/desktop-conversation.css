@@ -1,0 +1,68 @@
+body:not(.mobile-wb) .wb #wb-composer-input.wb-composer-input {
+  max-height: min(200px, 32vh);
+  box-sizing: border-box;
+  scrollbar-width: thin;
+}
+
+body:not(.mobile-wb) .wb .wb-member-window .wb-pane-input {
+  max-height: min(132px, 36cqh);
+  flex: none;
+}
+
+.wb .wb-user-rail {
+  position: absolute;
+  right: 8px;
+  bottom: calc(var(--reader-height, 0px) / 2);
+  transform: translateY(50%);
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  max-height: min(332px, calc(var(--reader-height, 0px) - 24px));
+  padding: 3px 4px;
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+}
+
+.wb .wb-user-rail[hidden] { display: none; }
+.wb .wb-user-rail button {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--wb-muted);
+  cursor: pointer;
+}
+
+.wb .wb-user-rail button::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .48;
+}
+
+.wb .wb-user-rail button:is(:hover, [aria-current="location"]) { color: var(--accent); }
+.wb .wb-user-rail button:is(:hover, [aria-current="location"])::after {
+  opacity: 1;
+  transform: scale(1.4);
+}
+
+.wb .wb-user-rail button:focus-visible { outline-offset: -1px; }
+.wb :is(#wb-stream, .wb-split-col-stream):has(+ .wb-latest-anchor-slot .wb-user-rail:not([hidden])) {
+  padding-inline-end: max(31px, 2vw);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .wb .wb-user-jump-hit .wb-msg-bubble { animation: wb-user-jump .75s ease-out; }
+  @keyframes wb-user-jump {
+    from { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+    to { box-shadow: 0 0 0 6px transparent; }
+  }
+}

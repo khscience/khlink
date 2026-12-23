@@ -212,6 +212,19 @@ test('a protocol completion cannot flash back to running when an older watcher r
   assert.equal(self.desktopStatuses.get('managed'), 'mobile_running');
 });
 
+test('a turn whose newest start record has no turn ID still shows running when it began after the last completion', () => {
+  const self = connector(); self.desktopStatuses.set('managed', 'completed'); self.desktopStatusAt = new Map();
+  self.rememberProtocolTerminalTurn('managed', 'finished-turn');
+  const endedAt = self.protocolTerminalTurnAt.get('managed');
+  // The user message that started the finished turn: still old.
+  const stale = { statusTurnId: null, turnStartTurnId: null, turnStartMarker: { at: endedAt - 5000, ordinal: 5 } };
+  assert.equal(self.publishRolloutStatus('managed', 'mobile_running', 'file', stale), false);
+  // A user message written after that turn ended: a new turn.
+  const fresh = { statusTurnId: null, turnStartTurnId: null, turnStartMarker: { at: endedAt + 2000, ordinal: 9 } };
+  assert.equal(self.publishRolloutStatus('managed', 'mobile_running', 'file', fresh), true);
+  assert.equal(self.desktopStatuses.get('managed'), 'mobile_running');
+});
+
 test('a lost native Desktop steer receipt remains durable and a replay never clicks Send twice', async () => {
   const self = connector(); self.desktopStatuses.set('desktop', 'desktop_running');
   let writes = 0;

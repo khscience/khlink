@@ -41,4 +41,12 @@ class UpdatePolicyTest {
     fun aNewReleasePromptsAutomaticallyAfterDeferringThePreviousOne() {
         assertTrue(shouldOfferUpdate(248, 246, 247, setOf(247)))
     }
+
+    @Test
+    fun autoDownloadSuppressesDownloadDialogUntilPackageIsReadyToInstall() {
+        assertFalse(shouldPromptUpdateImmediately(autoDownloadEnabled = true, manual = false, readyToInstall = false))
+        assertTrue(shouldPromptUpdateImmediately(autoDownloadEnabled = true, manual = false, readyToInstall = true))
+        assertTrue(shouldPromptUpdateImmediately(autoDownloadEnabled = true, manual = true, readyToInstall = false))
+        assertTrue(shouldPromptUpdateImmediately(autoDownloadEnabled = false, manual = false, readyToInstall = false))
+    }
 }

@@ -54,32 +54,44 @@ function estimatedReset(key, bracket, knownReset, now) {
   return next > now ? next : null;
 }
 
-function claudeUsageState({ sample, event, latestActivity = 0, refreshResultAt = 0, refreshUnavailableReason = null }, now = Date.now()) {
+function claudeUsageState({ sample, event, cached, latestActivity = 0, refreshResultAt = 0, refreshUnavailableReason = null }, now = Date.now()) {
   const validAt = (at) => Number.isFinite(at) && at > 0 && at <= now + CLOCK_SKEW_MS;
   // A CLI observation with no confirmed organisation is not evidence about
   // the Desktop account. Never mix another account's percentages/reset times.
-  if (!event?.org || (sample && sample.org !== event.org)) event = null;
+  if (!cached?.org || (sample && sample.org !== cached.org)) cached = null;
+  const org = sample?.org || cached?.org || event?.org || null;
+  if (!event?.org || event.org !== org || (sample && sample.org !== event.org)) event = null;
   const windowState = (key) => {
     const row = event?.[key];
     const eventAt = row?.observedAt ?? event?.at;
     const sampleAt = sample?.[`${key}ObservedAt`] ?? sample?.at;
+    const response = cached?.[key];
     const candidates = [
+      { used: fraction(response?.used), at: response?.at, source: 'official-desktop-cached-response' },
       { used: fraction(row?.utilization), at: eventAt, source: 'rate_limit_event' },
       { used: fraction(sample?.[key]), at: sampleAt, source: 'desktop_sample' },
     ].filter((item) => item.used !== null && validAt(item.at)).sort((a, b) => b.at - a.at);
     const observation = candidates[0];
     const at = observation?.at || 0;
-    const resetsAt = Number(row?.resetsAt) || null;
+    // Match reset evidence to the observed window. A drop in usage, or an
+    // explicit unused window in the official response, supersedes an old reset.
+    const resetRows = [
+      { at: response?.at, reset: response?.resetsAt, used: fraction(response?.used) },
+      { at: eventAt, reset: row?.resetsAt, used: fraction(row?.utilization) },
+    ].filter(r => validAt(r.at)).sort((a, b) => b.at - a.at);
+    const notStarted = observation?.source === 'official-desktop-cached-response' && observation.used === 0 && !response.resetsAt;
+    const resetsAt = !notStarted && resetRows.find(r => Number.isFinite(r.reset) && r.reset > 0 &&
+      (r.at >= at || r.used === null || r.used <= observation?.used || r.reset <= at))?.reset || null;
     // An explicit, same-account reset time is used as is. Percentages are
     // never manufactured after a reset; an estimated reset time (below) only
     // labels the window and does not make the figure fresh.
     const crossedReset = Boolean(resetsAt && at && at < resetsAt && now >= resetsAt);
     const stale = Boolean(at && (now - at > STALE_MS || crossedReset));
     const remaining = observation ? Math.round((1 - observation.used) * 100) : null;
-    const exactReset = resetsAt && resetsAt > now && resetsAt > at && validAt(eventAt) ? resetsAt : null;
+    const exactReset = resetsAt && resetsAt > now && resetsAt > at ? resetsAt : null;
     // No exact, current reset: estimate it from the desktop samples (shown as
     // approximate). The old exact reset may only confirm the weekly schedule.
-    const estimate = exactReset ? null : estimatedReset(key, sample?.[`${key}ResetBracket`], resetsAt, now);
+    const estimate = exactReset || notStarted ? null : estimatedReset(key, sample?.[`${key}ResetBracket`], resetsAt, now);
     return {
       remainingPercent: stale ? null : remaining,
       lastKnownRemainingPercent: stale ? remaining : null,
@@ -95,7 +107,6 @@ function claudeUsageState({ sample, event, latestActivity = 0, refreshResultAt =
   const fiveHour = windowState('fiveHour');
   const sevenDay = windowState('sevenDay');
   const observedAt = Math.max(fiveHour.observedAt || 0, sevenDay.observedAt || 0) || null;
-  const org = sample?.org || event?.org || null;
   const accountFingerprint = org ? accountIdentity('claude-usage', org) : null;
   return { fiveHour, sevenDay, observedAt, updatedAt: observedAt || 0,
     status: event?.status || null, refreshResultAt, refreshUnavailableReason, accountFingerprint };

@@ -16,6 +16,7 @@ const READ_CHUNK = 256 * 1024;
 const MAX_DETAIL_LINE = 64 * 1024 * 1024;
 const DETAIL_SCAN_TIMEOUT_MS = 30_000;
 const MAX_RECENT_DETAILS = 4096;
+const MAX_DISK_INDEX_FILES = 64;
 const DETAIL_CURSOR_TTL_MS = 30 * 60_000;
 const MAX_DETAIL_CURSORS = 64;
 const LARGE_DETAIL_FILE_BYTES = 512 * 1024 * 1024;
@@ -41,7 +42,7 @@ function detailFileIdentity(stat) {
 }
 
 class LightMode {
-  constructor(home, { io = fs.promises, now = Date.now, scanTimeoutMs = DETAIL_SCAN_TIMEOUT_MS, maxRecentDetails = MAX_RECENT_DETAILS, acceptsLegacyRow = null, threadTagFor = null, largeFileBytes = LARGE_DETAIL_FILE_BYTES, largeReadDelayMs = LARGE_DETAIL_READ_DELAY_MS } = {}) {
+  constructor(home, { io = fs.promises, now = Date.now, scanTimeoutMs = DETAIL_SCAN_TIMEOUT_MS, maxRecentDetails = MAX_RECENT_DETAILS, maxDiskIndexFiles = MAX_DISK_INDEX_FILES, acceptsLegacyRow = null, threadTagFor = null, largeFileBytes = LARGE_DETAIL_FILE_BYTES, largeReadDelayMs = LARGE_DETAIL_READ_DELAY_MS } = {}) {
     this.file = path.join(home, 'light-mode.json');
     this.dir = path.join(home, 'light-details');
     this.io = io;
@@ -62,6 +63,7 @@ class LightMode {
     this.detailCursors = new Map();
     this.detailReads = new Map();
     this.maxRecentDetails = Math.max(0, Math.min(MAX_RECENT_DETAILS, Number(maxRecentDetails) || 0));
+    this.maxDiskIndexFiles = Math.max(1, Math.min(MAX_DISK_INDEX_FILES, Number(maxDiskIndexFiles) || MAX_DISK_INDEX_FILES));
     try { const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')); this.on = saved.enabled === true; this.at = Number(saved.changedAt) || 0; } catch { this.on = false; this.at = 0; }
   }
 
@@ -222,13 +224,25 @@ class LightMode {
     }
   }
 
+  setDiskIndex(file, entry) {
+    this.diskIndex.delete(file);
+    this.diskIndex.set(file, entry);
+    while (this.diskIndex.size > this.maxDiskIndexFiles) {
+      const oldest = this.diskIndex.keys().next().value;
+      this.diskIndex.delete(oldest);
+    }
+  }
+
   // The last content digest saved for every row id in a detail file, read once
   // and trusted while the file is unchanged since (our own appends update it).
   async diskRows(file) {
     let signature = null;
     try { signature = detailFileSignature(await this.io.stat(file)); } catch { /* no file yet */ }
     const cached = this.diskIndex.get(file);
-    if (cached && cached.signature === signature) return cached.ids;
+    if (cached && cached.signature === signature) {
+      this.setDiskIndex(file, cached);
+      return cached.ids;
+    }
     const ids = new Map();
     if (signature) {
       const head = /^\{"id":("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)(?:,"h":"([A-Za-z0-9+/=_-]+)")?/;
@@ -242,7 +256,7 @@ class LightMode {
         }
       } catch { return null; } // unreadable now: just append as before
     }
-    this.diskIndex.set(file, { signature, ids });
+    this.setDiskIndex(file, { signature, ids });
     return ids;
   }
 
@@ -254,6 +268,7 @@ class LightMode {
     if (!signature) { this.diskIndex.delete(file); return; }
     if (contentHash) cached.ids.set(id, contentHash); else cached.ids.delete(id);
     cached.signature = signature;
+    this.setDiskIndex(file, cached);
   }
 
   details(threadId, ids) {

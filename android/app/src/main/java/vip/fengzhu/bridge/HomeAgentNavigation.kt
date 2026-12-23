@@ -1,5 +1,8 @@
 package vip.fengzhu.bridge
 
+// A navigation destination only. Agent presence, quotas and computer preferences use agent IDs.
+internal const val WORKBENCH_TAB = "workbench"
+
 val HOME_AGENT_IDS = listOf("codex", "dsh", "claude", "hermes", "pi", "antigravity")
 
 /** Up to four tabs, in the user's order. Codex/Claude/DSH/Hermes by default. */
@@ -70,9 +73,14 @@ fun threadsForHomeAgentTabs(
     }
 }
 
-/** Match the completed-but-unseen indication already shown in the chat layout. */
+/**
+ * The tab's "something new" dot: exactly the rows with the green finished dot
+ * (finished, not looked at, within [FINISHED_HIGHLIGHT_MS]). A conversation
+ * still running is not new yet, and old unread marks stay quiet: counting
+ * every unread row kept the Claude tab lit while its tasks ran (2026-11-28).
+ */
 fun homeTabHasUnread(thread: ThreadSummary, status: String, now: Long = System.currentTimeMillis()): Boolean =
-    !isWaitingThreadStatus(status) && (thread.unread || isFinishedUnseen(thread, status, now))
+    !thread.archived && isFinishedHighlight(thread, status, now)
 
 /** Resolve agent availability against the computer remembered by that agent. */
 fun homeAgentStatesByConnector(

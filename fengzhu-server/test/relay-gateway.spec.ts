@@ -63,4 +63,26 @@ describe('RelayGateway websocket routing', () => {
     expect(await closed).toBe(4401)
     expect(gateway.accountDeviceOnline('account-1', 'v2-device')).toBe(false)
   })
+
+  it('reaps unresponsive half-open sockets while keeping ponging sockets online', async () => {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('HTTP server did not bind a TCP port')
+    const live = new WebSocket(`ws://127.0.0.1:${address.port}/bridge/v2/ws`, { headers: { Authorization: 'Bearer test-token' } })
+    await new Promise<void>((resolve, reject) => { live.once('message', () => resolve()); live.once('error', reject) })
+    expect(gateway.accountDeviceOnline('account-1', 'v2-device')).toBe(true)
+
+    // First sweep marks isAlive=false and sends ping; live client auto-pongs.
+    expect(gateway.sweepHalfOpenSockets()).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(gateway.sweepHalfOpenSockets()).toBe(0)
+    expect(gateway.accountDeviceOnline('account-1', 'v2-device')).toBe(true)
+
+    // Simulate a half-open socket whose pong never arrives before the next sweep.
+    const internalSockets = (gateway as unknown as { accountSockets: Map<string, Map<string, Set<{ isAlive?: boolean }>>> }).accountSockets
+    for (const peer of internalSockets.get('account-1')?.get('v2-device') || []) peer.isAlive = false
+    const closed = new Promise<void>((resolve) => live.once('close', () => resolve()))
+    expect(gateway.sweepHalfOpenSockets()).toBe(1)
+    await closed
+    expect(gateway.accountDeviceOnline('account-1', 'v2-device')).toBe(false)
+  })
 })

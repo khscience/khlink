@@ -55,6 +55,29 @@ test('phone uses the same official observation and exact resets as the desktop, 
   assert.equal(phone.fiveHour.remainingPercent, 69); assert.equal(phone.sevenDay.remainingPercent, 95);
 });
 
+test('connector cache scan leaves the event loop free and reports only the selected organization', async () => {
+  const { backgroundUsageReader } = require('../src/backends/claude-cache-scan');
+  const f = fixture();
+  let ready;
+  const changed = () => new Promise(resolve => { ready = resolve; });
+  const reader = backgroundUsageReader(() => ready());
+  const read = alias => reader(path.join(f.root, 'profiles', alias, 'Cache', 'Cache_Data'), alias + '-org', null, Date.now(), {});
+  let report = changed();
+  assert.equal(read('primary'), null);
+  assert.equal(read('primary'), null);
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 1);
+  try {
+    await report;
+    assert.ok(ticks > 0);
+    assert.equal(read('primary').rate_limits.five_hour.used_percentage, 31);
+    report = changed();
+    assert.equal(read('secondary'), null);
+    await report;
+    assert.equal(read('secondary').rate_limits.five_hour.used_percentage, 80);
+  } finally { clearInterval(timer); }
+});
+
 test('an evicted Chromium usage body stays available to a new phone reader from the shared observation', () => {
   const f = fixture(), first = usageFor(f.config, 'primary', now);
   fs.unlinkSync(path.join(f.root, 'profiles/primary/Cache/Cache_Data/f_000001'));

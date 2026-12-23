@@ -1,0 +1,369 @@
+'use strict';
+
+const { createHash, randomInt, randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const { FILE_BLOB } = require('./crypto');
+
+function refuse(publicReason) {
+  throw Object.assign(new Error(publicReason), { publicReason });
+}
+
+// Single outstanding read. No actions are queued for replay and neither the
+// Windows helper nor the connector writes screen frames or text to disk.
+function startPanel(launch = spawn) {
+  const child = launch(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-STA', '-NoProfile', '-NonInteractive', '-File', path.resolve(__dirname, '../scripts/skydive-share.ps1')],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  let pending, buffer = '', closed = false, tag = 0;
+  const audio = new Map();
+  function close(ended) {
+    if (closed) return;
+    closed = true;
+    // Say goodbye first when the phone hung up, so the desktop can stop
+    // Skydive at once. A killed share only looks like a lost connection.
+    if (ended === true && child.stdin?.writable) {
+      child.stdin.end('{"op":"end"}\n');
+      const late = setTimeout(() => child.kill(), 2500);
+      child.once('exit', () => clearTimeout(late));
+    } else child.kill();
+    buffer = '';
+    pending?.reject(new Error('panel closed'));
+    pending = null;
+    for (const request of audio.values()) request.reject(new Error('panel closed'));
+    audio.clear();
+  }
+  const lost = () => close();
+  child.once('exit', lost);
+  child.once('error', lost);
+  child.stdin.on('error', lost);
+  child.stdout.on('error', lost);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    if (closed) return;
+    buffer += chunk;
+    try {
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        if (end > 395000) return close();
+        const result = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (result.tag) {
+          const task = audio.get(result.tag);
+          if (!task) return close();
+          audio.delete(result.tag);
+          task.resolve(result.ok === true && result.skipped ? 'skipped' : result.ok === true);
+        } else {
+          pending.resolve(result);
+          pending = null;
+        }
+      }
+      if (buffer.length > 395000) close();
+    } catch { close(); }
+  });
+  return {
+    close,
+    audio(command) {
+      // A slow native write must not prevent the matching close from
+      // reaching the pipe. Reserve one control slot even across streams.
+      if (closed) refuse('语音连接不可用');
+      if (command.op === 'voice' && audio.size >= 20) return Promise.resolve('skipped');
+      if (audio.size >= (command.op === 'voiceClose' ? 25 : 24)) refuse('语音连接不可用');
+      return new Promise((resolve, reject) => {
+        audio.set(++tag, { resolve, reject });
+        child.stdin.write(JSON.stringify({ ...command, tag }) + '\n');
+      });
+    },
+    read(command) {
+      if (pending || closed) refuse('共享窗口已关闭');
+      return new Promise((resolve, reject) => {
+        pending = { resolve, reject };
+        child.stdin.write(JSON.stringify(command) + '\n');
+      });
+    },
+  };
+}
+
+const mutations = new Set(['open', 'draft', 'fill', 'submit', 'stop', 'listen', 'cancelListen', 'retry', 'resume']);
+const voiceStates = new Set(['denied', 'panel', 'input', 'ready', 'busy', 'missing', 'error']);
+
+const AUDIO_START_MS = 6000;
+const AUDIO_IDLE_MS = 4000; // Below the phone's five-second acknowledgement timeout.
+const AUDIO_RESYNC_MS = 1200;
+// Spoken commands need every word more than the last half second. A relay
+// round trip of 250 ms regularly delivers half a second of speech at once.
+const AUDIO_LAG_MS = 1000;
+const AUDIO_BURST_MS = 1080;
+
+function stopAudio(s, reason) {
+  const a = s.audio;
+  if (!a) return;
+  clearTimeout(a.timer);
+  s.audio = null;
+  if (reason !== 'share-end') {
+    try { Promise.resolve(s.panel.audio({ op: 'voiceClose' })).catch(() => {}); } catch {}
+  }
+  // Never log PCM, device/stream IDs or user input. Summarize once, off the
+  // packet hot path, so a receiver stall can be told apart from uplink jitter.
+  try {
+    s.voiceReport({ reason, packets: a.n, written: a.written, gaps: a.gaps, maxGapMs: a.maxGap,
+      stale: a.stale, pressure: a.pressure, maxWriteMs: a.maxWrite });
+  } catch { /* A diagnostic sink cannot block revocation or shutdown. */ }
+}
+
+function staleVoice(a, n, gap, now, sentAt) {
+  // Use the cadence for unstamped senders and the relative transit time
+  // for account packets. Absolute clocks can differ between devices.
+  const offset = now - (n - 1) * 60;
+  a.origin = Math.min(a.origin ?? offset, offset);
+  const lag = offset - a.origin;
+  const transit = Number.isSafeInteger(sentAt) ? now - sentAt : undefined;
+  if (transit !== undefined) a.bestTransit = Math.min(a.bestTransit ?? transit, transit);
+  const delay = transit === undefined ? lag : transit - a.bestTransit;
+  if (n > 1 && gap >= AUDIO_RESYNC_MS) {
+    a.gaps++;
+    a.resync = true;
+    a.lateSince = null;
+  }
+  // A delayed first batch has no earlier sample, but voiceOpen supplies a
+  // baseline. Never rebase onto a stale queue draining at ordinary speed.
+  if (a.resync || a.lastFresh === undefined) {
+    if (delay > AUDIO_LAG_MS) return true;
+    a.resync = false;
+    a.origin = offset;
+  } else if (lag > AUDIO_LAG_MS) {
+    // Allow small clock drift and a change of route after paced arrivals.
+    a.lateSince ??= now;
+    if (now - a.lateSince < 120 || gap < 30 || gap > 100) return true;
+    a.origin = offset;
+  }
+  a.lateSince = null;
+  return false;
+}
+
+async function voice(s, op, stream, n, pcm, now, sentAt) {
+  if (typeof stream !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(stream))
+    refuse('无效的语音连接');
+  if (op === 'voiceClose') {
+    if (stream === s.audio?.stream) stopAudio(s, 'client-close');
+    return { stream };
+  }
+  // Audio is bound to the live lease, not the age of a screenshot. The
+  // native sink rechecks consent, the unlocked desktop and recipient on
+  // each write. Visual control still requires a fresh frame below.
+  if (s.voice !== 'ready' || !s.granted || !s.panel.audio)
+    refuse('电脑尚未准备好接收手机语音');
+  if (op === 'voiceOpen') {
+    s.streams ||= new Set();
+    if (n !== 0 || s.audio || s.streams.has(stream) || s.streams.size >= 300) refuse('请重新开启手机语音');
+    s.streams.add(stream);
+    s.audio = { stream, n: 0, opened: false, budget: AUDIO_BURST_MS, lateSince: null,
+      openedAt: now, bestTransit: Number.isSafeInteger(sentAt) ? now - sentAt : undefined,
+      written: 0, gaps: 0, maxGap: 0, stale: 0, pressure: 0, maxWrite: 0 };
+  }
+  const a = s.audio;
+  if (!a || a.stream !== stream) refuse('语音已断开');
+  let skip = false;
+  let timeout = AUDIO_START_MS;
+  if (op === 'voice') {
+    if (!a.opened || n !== a.n + 1 || typeof pcm !== 'string' || pcm.length !== 2560 ||
+        !/^[A-Za-z0-9+/]+$/.test(pcm)) refuse('语音包无效或顺序已变化');
+    const gap = now - a.last;
+    if (n > 1) a.maxGap = Math.max(a.maxGap, gap);
+    const deadline = a.lastFresh === undefined ? a.openedAt + AUDIO_START_MS : a.lastFresh + AUDIO_IDLE_MS;
+    if (now >= deadline) {
+      stopAudio(s, 'idle');
+      refuse('语音数据持续中断，已关闭麦克风，请重新开启');
+    }
+    // Old packets still need acknowledgements but cannot keep the stream alive.
+    skip = staleVoice(a, n, gap, now, sentAt);
+    if (skip) {
+      a.stale++;
+      timeout = deadline - now;
+    } else {
+      a.lastFresh = now;
+      timeout = AUDIO_IDLE_MS;
+    }
+    // Limit bursts independently of clock rebasing. Never queue a retry.
+    a.budget = Math.min(AUDIO_BURST_MS, a.budget + Math.max(0, gap));
+    if (!skip && a.budget < 60) { skip = true; a.pressure++; }
+    if (!skip) a.budget -= 60;
+    a.n = n;
+  }
+  a.last = now;
+  clearTimeout(a.timer);
+  a.timer = setTimeout(() => { if (s.audio === a) stopAudio(s, 'idle'); }, timeout).unref();
+  try {
+    if (skip) return { stream, n, skipped: true };
+    const started = performance.now();
+    const ok = await s.panel.audio({ op, pcm: op === 'voice' ? pcm : undefined });
+    if (!ok || s.audio !== a) throw new Error();
+    a.opened = true;
+    if (op === 'voice') {
+      a.maxWrite = Math.max(a.maxWrite, Math.round(performance.now() - started));
+      if (ok === 'skipped') {
+        a.pressure++;
+        // A skip is a transport receipt, not a write. A stalled Windows
+        // sink must not leave the phone transmitting into silence forever.
+        a.blockedSince ??= now;
+        if (now - a.blockedSince >= AUDIO_IDLE_MS) {
+          stopAudio(s, 'sink-stalled');
+          throw new Error('audio sink stalled');
+        }
+      } else {
+        a.blockedSince = null;
+        a.written++;
+      }
+    }
+    return ok === 'skipped' ? { stream, n, skipped: true } : { stream, n };
+  } catch {
+    if (s.audio === a) stopAudio(s, 'sink-error');
+    refuse('电脑语音输入已中断，请核对 Skydive 和虚拟麦克风');
+  }
+}
+class SkydiveShare {
+  constructor({ start = startPanel, now = Date.now,
+    voiceReport = stats => console.log('[fengzhu-connect] skydive voice ' + JSON.stringify(stats)) } = {}) {
+    this.start = start;
+    this.now = now;
+    this.voiceReport = voiceReport;
+    this.lastBegin = -Infinity;
+    this.attempt = 0;
+  }
+
+  close(ended = false) {
+    const old = this.active;
+    this.active = null;
+    if (!old) return;
+    clearTimeout(old.timeout);
+    stopAudio(old, 'share-end');
+    old.panel.close(ended);
+  }
+
+  async handle({ op, attempt, lease, seq, frame, text, preview, base, stream, n, pcm, listen, sentAt, retryToken, maxEdge, piece }, identity) {
+    const time = this.now();
+    if (op === 'begin') {
+      if (this.active) refuse('已有共享请求，请先断开');
+      if (!Number.isSafeInteger(attempt) || attempt <= this.attempt || time - this.lastBegin < 3000) refuse('请稍后重新申请共享');
+      this.lastBegin = time;
+      this.attempt = attempt;
+      const code = String(randomInt(100000, 1000000));
+      this.active = { panel: this.start(), code, lease: randomUUID(), seq: 0, consentUntil: time + 60000, lastAt: time,
+        account: !!identity, regions: preview === 2, voiceReport: this.voiceReport };
+      lease = this.active.lease;
+      seq = 0;
+    }
+    const s = this.active;
+    if (!s || lease !== s.lease) refuse('请重新申请共享');
+    if (op === 'end') { this.close(true); return { state: 'closed' }; }
+    if ((!s.granted && time >= s.consentUntil) || time - s.lastAt >= 10000) { this.close(); refuse('共享已过期'); }
+    if (op === 'voiceOpen' || op === 'voice' || op === 'voiceClose') return voice(s, op, stream, n, pcm, time, sentAt);
+    if (s.busy || !Number.isSafeInteger(seq) || (op !== 'begin' && seq !== s.seq + 1)) refuse('操作已失效，请重新连接');
+    const isPiece = op === 'piece';
+    if (isPiece && (!s.granted || !s.nextPiece || frame !== s.frame || piece !== s.nextPiece))
+      refuse('画面分段已过期');
+    if (!isPiece && s.nextPiece) refuse('请先收完本帧');
+    const panelAction = op === 'retry' || op === 'resume';
+    let refreshOnly = false;
+    if (mutations.has(op)) {
+      if (!s.frame || frame !== s.frame || !s.allowed.includes(op)) refuse('当前画面不支持此操作');
+      if (panelAction && (!s.account || !s.retryToken || retryToken !== s.retryToken)) refreshOnly = true;
+      // A local draft never interacts with a remote control. Only native
+      // operations require a recent visual target as well as a live lease.
+      if (op !== 'draft' && op !== 'cancelListen' && time - s.frameAt > 2500) {
+        if (op !== 'listen' && !panelAction) refuse('画面已过期，未执行操作');
+        // Consume this sequence as a read only. A rejection would put the
+        // phone one request ahead and tear down an otherwise healthy share.
+        refreshOnly = true;
+      }
+      if (['draft', 'fill', 'submit'].includes(op) &&
+          (typeof text !== 'string' || !text.trim() || text.length > 1200 || /[\u0000-\u0009\u000b-\u001f\u007f]/.test(text))) refuse('请检查输入，最多 1200 字');
+    } else if (op !== 'begin' && op !== 'frame' && !isPiece) refuse('不支持此操作');
+    const edge = [960, 1280, 1920].includes(maxEdge) || (s.regions && [2560, 3840].includes(maxEdge))
+      ? maxEdge : undefined;
+    const delta = Boolean(s.regions && edge === s.edge && s.frame && base === s.frame && time - s.fullAt < 30000);
+    if (!isPiece) s.frame = null;
+    s.seq = seq;
+    s.busy = true;
+    s.lastAt = time;
+    clearTimeout(s.timeout);
+    s.timeout = setTimeout(() => { if (this.active === s) this.close(); }, 10000).unref();
+    try {
+      if (isPiece) {
+        // A piece can only finish the current authorized image, never repeat
+        // the operation on the first request or advance its control deadline.
+        const part = await s.panel.read({ op, piece, code: s.code });
+        if (s !== this.active || this.now() - time >= 10000 || part.state !== 'sharing' ||
+            part.piece !== piece || !part.jpeg || part.jpeg.length > 360000)
+          refuse('电脑已停止传输画面');
+        s.nextPiece = piece + 1 < s.parts ? piece + 1 : 0;
+        return { state: 'sharing', lease, frame, piece, binaryJpeg: true, [FILE_BLOB]: Buffer.from(part.jpeg, 'base64') };
+      }
+      const result = await s.panel.read({ op: refreshOnly ? 'frame' : op, code: s.code, regions: s.regions, delta,
+        maxEdge: edge, retryToken: panelAction && !refreshOnly ? s.retryToken : undefined,
+        listen: s.account && op === 'frame' && seq === 1 && !s.granted && listen === true,
+        identity: op === 'begin' ? identity : undefined,
+        text: ['draft', 'fill', 'submit'].includes(op) ? text : undefined });
+      if (s !== this.active || (!s.granted && this.now() >= s.consentUntil) || this.now() - time >= 10000) refuse('共享已结束');
+      if (result.state === 'consentChanged' && s.account && !s.granted)
+        refuse('电脑上的手机授权已更新，请重新连接当前电脑');
+      if (result.state === 'pending' && !s.granted) {
+        const pending = { state: 'pending', code: s.code, lease };
+        if (result.canRemember) pending.canRemember = true;
+        if (result.resuming) pending.resuming = true;
+        return pending;
+      }
+      if (result.state !== 'sharing' || (!delta && (result.patch || result.unchanged)) ||
+          (!result.unchanged && (!result.jpeg || result.jpeg.length > 360000))) refuse('电脑未授权、已锁屏或共享已结束');
+      s.granted = true;
+      s.frame = randomUUID();
+      s.frameAt = time;
+      s.voice = voiceStates.has(result.voice) ? result.voice : undefined;
+      if (s.voice !== 'ready') stopAudio(s, 'input-lost');
+      s.edge = edge;
+      const canResume = result.allowed?.includes('resume') && Number.isInteger(result.pausedQuota) &&
+        result.pausedQuota >= 1 && result.pausedQuota <= 100;
+      const offered = result.allowed?.filter(name => name === 'retry' || name === 'resume') ?? [];
+      s.retryToken = s.account && result.voice === 'input' && offered.length === 1 &&
+        (offered[0] === 'retry' || canResume) &&
+        typeof result.retryToken === 'string' && /^[0-9a-f]{32}$/.test(result.retryToken) &&
+        (!panelAction || refreshOnly || result.retryToken !== s.retryToken) ? result.retryToken : undefined;
+      s.allowed = [...mutations].filter(name => result.allowed?.includes(name) &&
+        (!['retry', 'resume'].includes(name) || s.retryToken) && (!s.retryToken || name !== 'listen') &&
+        (s.account || (name !== 'listen' && name !== 'cancelListen')));
+      let pixels;
+      if (s.regions) {
+        // Bind deltas to the exact acknowledged frame. Use the existing
+        // encrypted attachment path to avoid nesting Base64 in JSON.
+        if (result.unchanged) pixels = { unchanged: true, base };
+        else {
+          pixels = { binaryJpeg: true, [FILE_BLOB]: Buffer.from(result.jpeg, 'base64') };
+          if (result.parts > 1) {
+            if (!Number.isInteger(result.parts) || result.parts > 6 || ![2560, 3840].includes(edge) ||
+                result.jpeg.length !== 360000) refuse('画面分段无效');
+            pixels.parts = s.parts = result.parts;
+            s.nextPiece = 1;
+          }
+          if (result.patch) Object.assign(pixels, { patch: result.patch, base });
+          else s.fullAt = time;
+        }
+      } else {
+        const digest = createHash('sha256').update(result.jpeg).digest('hex');
+        const unchanged = digest === s.digest && time - s.fullAt < 5000;
+        if (!unchanged) { s.fullAt = time; s.digest = digest; }
+        pixels = unchanged ? { unchanged: true } : { jpeg: result.jpeg };
+      }
+      return { state: 'sharing', lease, frame: s.frame, ...pixels, allowed: s.allowed,
+        voice: s.voice,
+        listen: ['starting', 'permission', 'confirm', 'route', 'manual', 'restricted'].includes(result.listen) ? result.listen : undefined,
+        helperMissing: s.account && result.listen === 'restricted' && result.helperMissing === true ? true : undefined,
+        status: result.status, region: result.region || undefined, receipt: refreshOnly ? 'changed' : result.receipt,
+        retryToken: s.retryToken, pausedQuota: s.retryToken && canResume ? result.pausedQuota : undefined,
+        targetToken: result.targetToken || undefined };
+    } catch (error) {
+      if (s === this.active) this.close();
+      throw error;
+    } finally { s.busy = false; }
+  }
+}
+module.exports = { SkydiveShare, startPanel };

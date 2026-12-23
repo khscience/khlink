@@ -96,3 +96,15 @@ test('a DSH restart on another port is followed, and a non-DSH answer drops the 
   await client.sessionList();
   assert.equal(client.online, true);
 });
+
+test('a newer DSH host reports the last usable history cursor as a cut limit', async () => {
+  const cursors = [];
+  const client = { call: async (_, args) => {
+    cursors.push(args.request.throughSeq);
+    if (cursors.length === 1) throw new Error('session history cut 28165 exceeds 206');
+    return { records: ['tail'] };
+  } };
+  const page = await DshClient.prototype.sessionPage.call(client, 'fixture', 28165);
+  assert.deepEqual(page.records, ['tail']);
+  assert.deepEqual(cursors, [28165, 206]);
+});

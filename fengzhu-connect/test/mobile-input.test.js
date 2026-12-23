@@ -82,11 +82,30 @@ test('resolved or cross-thread input cannot answer a stale or different RPC', ()
   const client = new CodexClient({}), connector = Object.create(Connector.prototype), events = [];
   connector.codex = client; connector.emit = (...args) => events.push(args); connector.log = () => {};
   client.onMessage({ id: 42, method: 'item/tool/requestUserInput', params: { threadId: 'first' } });
-  connector.resolveApproval({ rpcId: '42', threadId: 'second', semanticAnswer: { answers: {} } });
+  assert.equal(connector.resolveApproval({ rpcId: '42', threadId: 'second', semanticAnswer: { answers: {} } }), false);
   assert.equal(events.at(-1)[2].accepted, false);
   assert.equal(client.serverRequests.size, 1);
   client.onMessage({ method: 'serverRequest/resolved', params: { requestId: 42 } });
   assert.equal(client.serverRequests.size, 0);
-  connector.resolveApproval({ rpcId: '42', threadId: 'first', semanticAnswer: { answers: {} } });
+  assert.equal(connector.resolveApproval({ rpcId: '42', threadId: 'first', semanticAnswer: { answers: {} } }), false);
   assert.equal(events.at(-1)[2].expired, true);
+});
+
+test('workbench RPC answers reach Codex with the question IDs and values intact', () => {
+  const connector = Object.create(Connector.prototype), sent = [], statuses = [];
+  connector.threadBackendId = () => 'codex'; connector.emit = () => {}; connector.log = () => {};
+  connector.publishThreadStatus = (...args) => statuses.push(args);
+  connector.codex = {
+    serverRequests: new Map([['42', { id: 42, method: 'item/tool/requestUserInput', params: {
+      threadId: 'first', questions: [{ id: 'place', question: '去哪？', multiple: true }, { id: 'note', question: '备注？' }],
+    } }]]),
+    respond: (...args) => sent.push(args),
+  };
+  assert.equal(connector.resolveApproval({ rpcId: '42', threadId: 'first', answers: { place: { answers: ['park'] } } }), false);
+  assert.equal(connector.resolveApproval({ rpcId: '42', threadId: 'first', answers: { place: { answers: ['park'] }, note: { answers: ['下午'] }, extra: { answers: ['x'] } } }), false);
+  assert.equal(sent.length, 0);
+  const answers = { place: { answers: ['park', 'museum'] }, note: { answers: ['下午'] } };
+  assert.equal(connector.resolveApproval({ rpcId: '42', threadId: 'first', answers }), true);
+  assert.deepEqual(sent, [[42, { answers }]]);
+  assert.deepEqual(statuses, [['first', 'mobile_running']]);
 });

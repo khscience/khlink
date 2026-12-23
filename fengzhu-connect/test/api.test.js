@@ -151,3 +151,18 @@ test('a relay that cannot be reached for a minute is reported as an upload issue
   await api.request('/x', { auth: false });
   assert.equal(api.uploadIssue(since + 61_000), null);
 });
+
+test('history PUT stats count every attempt on the wire, per conversation', () => {
+  const { HistoryPutStats } = require('../src/api');
+  const lines = []; let now = 0;
+  const stats = new HistoryPutStats((line) => lines.push(line), () => now);
+  stats.add('/api/v2/history/threads/local_abcdef0123456789/items', 1048576, 0, false);
+  stats.add('/api/v2/history/threads/local_abcdef0123456789/items', 1048576, 1, true);
+  stats.add('/api/v2/history/threads', 1000, 0, true);
+  assert.equal(lines.length, 0);
+  now = 3_600_000;
+  stats.add('/api/v2/history/threads/x/items', 0, 0, true);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /2\.00 MB in 4 requests \(1 retries, 1 failed\)/);
+  assert.match(lines[0], /items local_abcdef0123 2\.00 MB \(2\)/);
+});

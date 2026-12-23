@@ -7,8 +7,10 @@ import android.util.Base64
 import android.util.Log
 import com.goterl.lazysodium.LazySodiumAndroid
 import com.goterl.lazysodium.SodiumAndroid
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -30,8 +32,21 @@ private val LEGACY_BRIDGE_SERVERS = configList(BuildConfig.LEGACY_BRIDGE_SERVERS
 private val TRUSTED_BRIDGE_SERVERS = configList(BuildConfig.TRUSTED_BRIDGE_SERVERS)
 
 /** Relay hosts the app accepts from a QR code or login; any https relay when the build names none. */
-internal fun isTrustedBridgeServer(value: String, trusted: List<String> = TRUSTED_BRIDGE_SERVERS): Boolean =
-    if (trusted.isEmpty()) value.startsWith("https://") else trusted.any(value::startsWith)
+internal fun isTrustedBridgeServer(value: String, trusted: List<String> = TRUSTED_BRIDGE_SERVERS): Boolean {
+    val url = value.trim().toHttpUrlOrNull() ?: return false
+    if (url.scheme != "https") return false
+    if (url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+    if (trusted.isEmpty()) return true
+    val path = url.encodedPath.trimEnd('/')
+    return trusted.any { entry ->
+        val allowed = entry.trim().toHttpUrlOrNull() ?: return@any false
+        if (allowed.scheme != "https") return@any false
+        if (allowed.username.isNotEmpty() || allowed.password.isNotEmpty()) return@any false
+        if (!url.host.equals(allowed.host, ignoreCase = true) || url.port != allowed.port) return@any false
+        val prefix = allowed.encodedPath.trimEnd('/')
+        prefix.isEmpty() || path == prefix || path.startsWith("$prefix/")
+    }
+}
 
 internal fun normalizeBridgeServer(value: String, default: String = DEFAULT_BRIDGE_SERVER,
     legacy: Set<String> = LEGACY_BRIDGE_SERVERS): String {
@@ -63,6 +78,152 @@ internal fun isRetryableKeystoreOperationFailure(error: Throwable): Boolean =
 // self-hosted relay's password login (v1) never does.
 internal fun restoredProtocolVersion(stored: Int?, accountId: String?): Int =
     stored?.takeIf { it == 1 || it == 2 } ?: if (accountId.isNullOrBlank()) 1 else 2
+
+internal const val PENDING_KHSCI_LOGIN_TTL_MS = 15 * 60_000L
+
+internal data class PendingKhsciLogin(
+    val server: String,
+    val state: String,
+    val codeVerifier: String,
+    val redirectUri: String,
+    val createdAt: Long,
+)
+
+internal fun encodePendingKhsciLogin(login: PendingKhsciLogin): String = JSONObject()
+    .put("server", login.server)
+    .put("state", login.state)
+    .put("codeVerifier", login.codeVerifier)
+    .put("redirectUri", login.redirectUri)
+    .put("createdAt", login.createdAt)
+    .toString()
+
+internal fun decodePendingKhsciLogin(
+    raw: String,
+    now: Long = System.currentTimeMillis(),
+    ttlMs: Long = PENDING_KHSCI_LOGIN_TTL_MS,
+): PendingKhsciLogin? {
+    val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    val server = json.optString("server").trim()
+    val state = json.optString("state").trim()
+    val codeVerifier = json.optString("codeVerifier").trim()
+    val redirectUri = json.optString("redirectUri").trim().ifBlank { "khlink://oauth/callback" }
+    val createdAt = json.optLong("createdAt", 0L)
+    if (server.isEmpty() || state.isEmpty() || codeVerifier.isEmpty() || createdAt <= 0L) return null
+    val age = now - createdAt
+    if (age < -60_000L || age > ttlMs) return null
+    return PendingKhsciLogin(server, state, codeVerifier, redirectUri, createdAt)
+}
+
+internal fun unwrapOrRegenerateDeviceKey(
+    stored: String?,
+    unwrap: (String) -> ByteArray,
+    clearCorrupt: () -> Unit,
+    generateAndSave: () -> ByteArray,
+    expectedSize: Int = 32,
+): ByteArray {
+    if (stored != null) {
+        val restored = try {
+            unwrap(stored).takeIf { it.size == expectedSize } ?: run {
+                clearCorrupt()
+                null
+            }
+        } catch (_: GeneralSecurityException) {
+            clearCorrupt()
+            null
+        } catch (_: IllegalArgumentException) {
+            clearCorrupt()
+            null
+        }
+        if (restored != null) return restored
+    }
+    return generateAndSave()
+}
+
+internal data class MutedThreadEntry(val muted: Boolean, val changedAt: Long)
+
+internal const val MAX_MUTED_THREAD_ENTRIES = 500
+internal const val UNMUTE_TOMBSTONE_TTL_MS = 30L * 24L * 60L * 60L * 1000L
+
+internal fun pruneMutedThreadEntries(
+    entries: Map<String, MutedThreadEntry>,
+    now: Long = System.currentTimeMillis(),
+): Map<String, MutedThreadEntry> {
+    val filtered = entries.entries.filter { (id, entry) ->
+        id.isNotBlank() && (entry.muted || (now - entry.changedAt) < UNMUTE_TOMBSTONE_TTL_MS)
+    }
+    return filtered.sortedWith(
+        compareByDescending<Map.Entry<String, MutedThreadEntry>> { it.value.muted }
+            .thenByDescending { it.value.changedAt }
+    ).take(MAX_MUTED_THREAD_ENTRIES).associate { it.key to it.value }
+}
+
+internal fun parseMutedThreadEntriesJson(
+    raw: String?,
+    now: Long = System.currentTimeMillis(),
+): Map<String, MutedThreadEntry> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+    val entriesObj = root.optJSONObject("entries") ?: root
+    val out = LinkedHashMap<String, MutedThreadEntry>()
+    entriesObj.keys().forEach { key ->
+        val id = key.trim()
+        if (id.isEmpty()) return@forEach
+        val value = entriesObj.optJSONObject(key) ?: return@forEach
+        out[id] = MutedThreadEntry(value.optBoolean("muted", false), value.optLong("changedAt", 0L).coerceAtLeast(0L))
+    }
+    return pruneMutedThreadEntries(out, now)
+}
+
+internal fun encodeMutedThreadEntriesJson(
+    entries: Map<String, MutedThreadEntry>,
+    now: Long = System.currentTimeMillis(),
+): String {
+    val pruned = pruneMutedThreadEntries(entries, now)
+    val map = JSONObject()
+    pruned.forEach { (id, entry) ->
+        map.put(id, JSONObject().put("muted", entry.muted).put("changedAt", entry.changedAt))
+    }
+    return JSONObject().put("version", 1).put("entries", map).toString()
+}
+
+internal data class MutedMergeResult(
+    val merged: Map<String, MutedThreadEntry>,
+    val newlyMuted: Set<String>,
+    val toPushBack: List<Pair<String, MutedThreadEntry>>,
+    val changed: Boolean,
+)
+
+/** Last-write-wins merge between phone and connector muted-thread entries. */
+internal fun mergeMutedThreadEntries(
+    local: Map<String, MutedThreadEntry>,
+    remote: Map<String, MutedThreadEntry>,
+    now: Long = System.currentTimeMillis(),
+): MutedMergeResult {
+    val merged = LinkedHashMap(local)
+    val newlyMuted = LinkedHashSet<String>()
+    val toPushBack = mutableListOf<Pair<String, MutedThreadEntry>>()
+    var changed = false
+    val allIds = LinkedHashSet<String>().apply { addAll(local.keys); addAll(remote.keys) }
+    for (id in allIds) {
+        val loc = local[id]
+        val rem = remote[id]
+        when {
+            rem != null && (loc == null || rem.changedAt > loc.changedAt) -> {
+                merged[id] = rem
+                if (loc == null || loc.muted != rem.muted || loc.changedAt != rem.changedAt) changed = true
+                if (rem.muted && loc?.muted != true) newlyMuted += id
+            }
+            loc != null && (rem == null || loc.changedAt > rem.changedAt) -> {
+                if (rem == null) {
+                    if (loc.muted) toPushBack += id to loc
+                } else if (loc.muted != rem.muted) {
+                    toPushBack += id to loc
+                }
+            }
+        }
+    }
+    return MutedMergeResult(pruneMutedThreadEntries(merged, now), newlyMuted, toPushBack, changed)
+}
 
 class CryptoStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("secure", Context.MODE_PRIVATE)
@@ -140,33 +301,66 @@ class CryptoStore(private val context: Context) {
         cachedDevicePrivateKey?.let { return it }
         return synchronized(keystoreLock) {
             cachedDevicePrivateKey?.let { return@synchronized it }
-            val privateKey = prefs.getString("v2_device_private", null)
-                ?.let(::unprotectLocalLocked)
-                ?: ByteArray(32).also(SecureRandom()::nextBytes).also {
-                    prefs.edit().putString("v2_device_private", protectLocalLocked(it)).apply()
-                }
+            val privateKey = unwrapOrRegenerateDeviceKey(
+                stored = prefs.getString("v2_device_private", null),
+                unwrap = ::unprotectLocalLocked,
+                clearCorrupt = {
+                    Log.w(LOG_TAG, "Unable to unwrap stored device private key; clearing and regenerating")
+                    prefs.edit().remove("v2_device_private").apply()
+                },
+                generateAndSave = {
+                    ByteArray(32).also(SecureRandom()::nextBytes).also {
+                        prefs.edit().putString("v2_device_private", protectLocalLocked(it)).apply()
+                    }
+                },
+            )
             cachedDevicePrivateKey = privateKey
             privateKey
         }
     }
 
+    internal fun savePendingKhsciLogin(login: PendingKhsciLogin) {
+        val protected = protectLocal(encodePendingKhsciLogin(login).toByteArray(StandardCharsets.UTF_8))
+        prefs.edit().putString("pending_khsci_login", protected).apply()
+    }
+
+    internal fun loadPendingKhsciLogin(now: Long = System.currentTimeMillis()): PendingKhsciLogin? {
+        val stored = prefs.getString("pending_khsci_login", null) ?: return null
+        val raw = runCatching { String(unprotectLocal(stored), StandardCharsets.UTF_8) }.getOrElse {
+            Log.w(LOG_TAG, "Unable to unwrap pending khsci login; clearing", it)
+            clearPendingKhsciLogin()
+            return null
+        }
+        val decoded = decodePendingKhsciLogin(raw, now)
+        if (decoded == null) clearPendingKhsciLogin()
+        return decoded
+    }
+
+    internal fun clearPendingKhsciLogin() {
+        prefs.edit().remove("pending_khsci_login").apply()
+    }
+
     fun unwrapPairingEnvelope(pairingId: String, envelopeValue: String): ByteArray {
         val envelope = JSONObject(envelopeValue)
         check(envelope.optInt("version") == 2) { "不支持的配对密钥版本" }
+        val desktopPublicKey = unb64(envelope.getString("desktopPublicKey"))
+        check(desktopPublicKey.size == 32) { "设备公钥无效" }
         val shared = ByteArray(32)
-        check(sodium.cryptoScalarMult(shared, devicePrivateKey(), unb64(envelope.getString("desktopPublicKey")))) { "设备密钥协商失败" }
+        check(sodium.cryptoScalarMult(shared, devicePrivateKey(), desktopPublicKey)) { "设备密钥协商失败" }
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update("KH Link pairing v2".toByteArray(StandardCharsets.UTF_8))
         digest.update(shared)
         digest.update(pairingId.toByteArray(StandardCharsets.UTF_8))
         val key = digest.digest()
         val ciphertext = unb64(envelope.getString("ciphertext"))
+        val nonce = unb64(envelope.getString("nonce"))
+        check(ciphertext.size >= 16 && nonce.size == 24) { "配对密钥格式无效" }
         val output = ByteArray(ciphertext.size - 16)
         val aad = "kh-link-pairing-v2|$pairingId|${deviceId()}".toByteArray(StandardCharsets.UTF_8)
         val outputLength = LongArray(1)
         val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
             output, outputLength, null, ciphertext, ciphertext.size.toLong(), aad, aad.size.toLong(),
-            unb64(envelope.getString("nonce")), key,
+            nonce, key,
         )
         check(ok) { "配对密钥验证失败" }
         return output
@@ -177,20 +371,24 @@ class CryptoStore(private val context: Context) {
     fun unwrapDeviceKeyEnvelope(accountId: String, deviceId: String, envelopeValue: String): ByteArray {
         val envelope = JSONObject(envelopeValue)
         check(envelope.optInt("version") == 3) { "不支持的密钥信封版本" }
+        val senderPublicKey = unb64(envelope.getString("senderPublicKey"))
+        check(senderPublicKey.size == 32) { "设备公钥无效" }
         val shared = ByteArray(32)
-        check(sodium.cryptoScalarMult(shared, devicePrivateKey(), unb64(envelope.getString("senderPublicKey")))) { "设备密钥协商失败" }
+        check(sodium.cryptoScalarMult(shared, devicePrivateKey(), senderPublicKey)) { "设备密钥协商失败" }
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update("KH Link device-key v3".toByteArray(StandardCharsets.UTF_8))
         digest.update(shared)
         digest.update(deviceId.toByteArray(StandardCharsets.UTF_8))
         val key = digest.digest()
         val ciphertext = unb64(envelope.getString("ciphertext"))
+        val nonce = unb64(envelope.getString("nonce"))
+        check(ciphertext.size >= 16 && nonce.size == 24) { "密钥信封格式无效" }
         val output = ByteArray(ciphertext.size - 16)
         val aad = "kh-link-device-key-v3|$accountId|$deviceId".toByteArray(StandardCharsets.UTF_8)
         val outputLength = LongArray(1)
         val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
             output, outputLength, null, ciphertext, ciphertext.size.toLong(), aad, aad.size.toLong(),
-            unb64(envelope.getString("nonce")), key,
+            nonce, key,
         )
         check(ok) { "密钥信封验证失败" }
         return output
@@ -201,6 +399,7 @@ class CryptoStore(private val context: Context) {
     }
 
     internal fun encryptWithKey(key: ByteArray, kind: String, threadId: String?, id: String, value: JSONObject): Pair<String, String> {
+        check(key.size == 32) { "Invalid encryption key" }
         val nonce = ByteArray(24).also(SecureRandom()::nextBytes)
         val plain = value.toString().toByteArray(StandardCharsets.UTF_8)
         val aad = "v1|$kind|${threadId.orEmpty()}|$id".toByteArray(StandardCharsets.UTF_8)
@@ -216,10 +415,13 @@ class CryptoStore(private val context: Context) {
         JSONObject().put("key", b64(requireNotNull(accountKey()))))
 
     fun unwrapAccountKey(passwordKey: ByteArray, envelope: JSONObject): ByteArray {
-        val cipher = unb64(envelope.getString("ciphertext")); val output = ByteArray(cipher.size - 16)
+        val cipher = unb64(envelope.getString("ciphertext"))
+        val nonce = unb64(envelope.getString("nonce"))
+        check(passwordKey.size == 32 && cipher.size >= 16 && nonce.size == 24) { "密码或密钥信封无效" }
+        val output = ByteArray(cipher.size - 16)
         val aad = "v1|account.envelope||master".toByteArray(StandardCharsets.UTF_8); val length = LongArray(1)
         val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(output, length, null, cipher, cipher.size.toLong(), aad,
-            aad.size.toLong(), unb64(envelope.getString("nonce")), passwordKey)
+            aad.size.toLong(), nonce, passwordKey)
         check(ok) { "密码或密钥信封无效" }
         return unb64(JSONObject(String(output, StandardCharsets.UTF_8)).getString("key"))
     }
@@ -230,22 +432,29 @@ class CryptoStore(private val context: Context) {
 
     internal fun decryptWithKey(key: ByteArray, kind: String, threadId: String?, id: String, nonce: String, ciphertext: String): JSONObject {
         val cipher = unb64(ciphertext)
+        val nonceBytes = unb64(nonce)
+        check(key.size == 32 && cipher.size >= 16 && nonceBytes.size == 24) { "Authentication failed" }
         val output = ByteArray(cipher.size - 16)
         val aad = "v1|$kind|${threadId.orEmpty()}|$id".toByteArray(StandardCharsets.UTF_8)
         val outputLength = LongArray(1)
         val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(output, outputLength, null, cipher, cipher.size.toLong(), aad,
-            aad.size.toLong(), unb64(nonce), key)
+            aad.size.toLong(), nonceBytes, key)
         check(ok) { "Authentication failed" }
         return JSONObject(String(output, StandardCharsets.UTF_8))
     }
 
     /** A file chunk sent beside a frame's JSON as raw bytes, sealed with the frame id (see the connector's encryptBlob). */
-    fun decryptBlob(id: String, nonce: String, blob: String): ByteArray {
+    fun decryptBlob(id: String, nonce: String, blob: String): ByteArray =
+        decryptBlobWithKey(requireNotNull(accountKey()), id, nonce, blob)
+
+    internal fun decryptBlobWithKey(key: ByteArray, id: String, nonce: String, blob: String): ByteArray {
         val cipher = unb64(blob)
+        val nonceBytes = unb64(nonce)
+        check(key.size == 32 && cipher.size >= 16 && nonceBytes.size == 24) { "Authentication failed" }
         val output = ByteArray(cipher.size - 16)
         val aad = "v1|file.blob|$id".toByteArray(StandardCharsets.UTF_8)
         val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(output, LongArray(1), null, cipher, cipher.size.toLong(), aad,
-            aad.size.toLong(), unb64(nonce), requireNotNull(accountKey()))
+            aad.size.toLong(), nonceBytes, key)
         check(ok) { "Authentication failed" }
         return output
     }
@@ -316,19 +525,27 @@ class CryptoStore(private val context: Context) {
     }
     fun directPcName(): String? = prefs.getString("direct_pc_name", null)
     fun hasCloudSessionBackup(): Boolean = prefs.contains("cloud_session_backup")
-    fun restoreCloudSession(): Boolean {
-        val stored = prefs.getString("cloud_session_backup", null) ?: return false
-        val backup = JSONObject(String(unprotectLocal(stored)))
-        val version = restoredProtocolVersion(if (backup.has("protocol_version")) backup.optInt("protocol_version") else null,
-            if (backup.isNull("account_id")) null else backup.optString("account_id"))
+    fun restoreCloudSession(): Boolean = synchronized(keystoreLock) {
+        val stored = prefs.getString("cloud_session_backup", null) ?: return@synchronized false
+        val backup = runCatching {
+            JSONObject(String(unprotectLocalLocked(stored), StandardCharsets.UTF_8))
+        }.getOrElse { error ->
+            Log.w(LOG_TAG, "Unable to unwrap cloud session backup; clearing", error)
+            prefs.edit().remove("cloud_session_backup").commit()
+            return@synchronized false
+        }
+        val version = restoredProtocolVersion(
+            if (backup.has("protocol_version")) backup.optInt("protocol_version") else null,
+            if (backup.isNull("account_id")) null else backup.optString("account_id"),
+        )
         val edit = prefs.edit().putBoolean("direct_mode", false).putInt("protocol_version", version).remove("direct_resume")
         listOf("server", "account_id", "device_id", "access", "refresh", "account_key").forEach { name ->
             if (backup.isNull(name)) edit.remove(name) else edit.putString(name, backup.getString(name))
         }
         edit.putLong("expires", backup.optLong("expires")).putLong("event_sequence", backup.optLong("event_sequence"))
-            .remove("cloud_session_backup").apply()
+            .remove("cloud_session_backup").commit()
         cachedAccountKey = null
-        return true
+        true
     }
     fun server(): String {
         val stored = prefs.getString("server", DEFAULT_BRIDGE_SERVER)
@@ -396,6 +613,24 @@ class CryptoStore(private val context: Context) {
     /** Sessions archived on this phone only (agents whose computer side has no archive). */
     fun phoneArchivedIds(): Set<String> = prefs.getStringSet("phone_archived:${accountId() ?: "v1"}", emptySet())?.toSet().orEmpty()
     fun savePhoneArchivedIds(ids: Set<String>) { prefs.edit().putStringSet("phone_archived:${accountId() ?: "v1"}", ids).apply() }
+    /** Per-computer/tab manual conversation order created by drag-reordering on this phone. */
+    fun customThreadOrders(): Map<String, CustomThreadOrder> =
+        parseCustomThreadOrdersJson(prefs.getString("thread_custom_orders:${accountId() ?: "v1"}", null))
+    fun saveCustomThreadOrders(orders: Map<String, CustomThreadOrder>) {
+        val key = "thread_custom_orders:${accountId() ?: "v1"}"
+        if (orders.isEmpty()) prefs.edit().remove(key).apply()
+        else prefs.edit().putString(key, encodeCustomThreadOrdersJson(orders)).apply()
+    }
+    /** Conversations whose update reminders are muted on this account (LWW synced with connectors). */
+    internal fun mutedThreadEntries(): Map<String, MutedThreadEntry> =
+        parseMutedThreadEntriesJson(prefs.getString("muted_threads:${accountId() ?: "v1"}", null))
+    fun mutedThreadIds(): Set<String> = mutedThreadEntries().filterValues { it.muted }.keys
+    internal fun saveMutedThreadEntries(entries: Map<String, MutedThreadEntry>) {
+        val key = "muted_threads:${accountId() ?: "v1"}"
+        val pruned = pruneMutedThreadEntries(entries)
+        if (pruned.isEmpty()) prefs.edit().remove(key).apply()
+        else prefs.edit().putString(key, encodeMutedThreadEntriesJson(pruned)).apply()
+    }
     /** The computer each agent tab looks at: a pick on one tab does not move the others. */
     fun agentConnectorId(agent: String): String? = prefs.getString("selected_connector_id:${accountId() ?: "v1"}:agent:$agent", null)
     fun saveAgentConnectorId(agent: String, value: String) {
@@ -486,6 +721,7 @@ class CryptoStore(private val context: Context) {
                 .remove("direct_mode")
                 .remove("direct_resume")
                 .remove("cloud_session_backup")
+                .remove("pending_khsci_login")
                 .apply()
         }
     }

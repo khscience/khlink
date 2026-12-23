@@ -10,7 +10,9 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 
 const DEFAULT_BASE = 'http://127.0.0.1:8504/api';
-const PI_WEB_HOME = 'G:\\Apps\\pi-web';
+// Where PI WEB is installed: the owner's Windows setup with its own launcher,
+// or on a Mac a local npm install whose `pi-web` CLI runs it as LaunchAgents.
+const PI_WEB_HOME = process.platform === 'win32' ? 'G:\\Apps\\pi-web' : path.join(require('node:os').homedir(), 'Apps', 'pi-web');
 
 class PiWebClient {
   constructor(options = {}) {
@@ -63,10 +65,18 @@ class PiWebClient {
   }
 
   // PI WEB's own supervisor, without opening a browser window.
+  // Without that launcher (a Mac), `pi-web start` starts the services its
+  // `pi-web install` set up.
   start() {
     const launcher = path.join(this.home, 'launcher.mjs');
-    if (!fs.existsSync(launcher)) throw new Error('没有找到 PI WEB 启动器');
-    const child = spawn(process.execPath, [launcher, '--background'], { cwd: this.home, detached: true, stdio: 'ignore', windowsHide: true });
+    if (fs.existsSync(launcher)) {
+      const child = spawn(process.execPath, [launcher, '--background'], { cwd: this.home, detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      return;
+    }
+    const cli = path.join(this.home, 'node_modules', '@jmfederico', 'pi-web', 'dist', 'cli.js');
+    if (process.platform === 'win32' || !fs.existsSync(cli)) throw new Error('没有找到 PI WEB 启动器');
+    const child = spawn(process.execPath, [cli, 'start'], { cwd: this.home, detached: true, stdio: 'ignore' });
     child.unref();
   }
 

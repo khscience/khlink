@@ -75,23 +75,85 @@ test('diagnostics still opens when usage is unavailable', async () => {
   assert.equal(a.elements.get('diagnostic-version').textContent, 'v0.2.132 · running');
 });
 
-test('desktop updates use verified downloads instead of the external-link allowlist', async () => {
-  const download = deferred();
+test('desktop updates auto-download and launch in-place overwrite instead of opening external links', async () => {
+  const apply = deferred();
   const a = app({
-    connector_update_check: async () => ({ bundled: false, desktop: { available: true, latest: '0.1.28', url: 'https://github.com/example/installer.exe' } }),
-    desktop_update_download: () => download.promise,
+    connector_update_check: async () => ({ bundled: false, desktop: { available: true, current: '0.3.0', latest: '0.3.1', url: 'https://github.com/example/installer.exe' } }),
+    desktop_update_apply: () => apply.promise,
   });
   await a.run('checkUpdates()');
+  assert.equal(a.elements.get('update-label').textContent, '桌面端有更新 · 0.3.0 → 0.3.1');
+  assert.equal(a.elements.get('update-button').textContent, '更新');
   const pending = a.run('runUpdate()');
   await tick();
-  assert.equal(a.elements.get('update-label').textContent, '正在下载并校验桌面安装包…');
+  assert.equal(a.elements.get('update-label').textContent, '正在下载并校验桌面端更新…');
+  a.run('handleDesktopUpdateProgress({ stage: "downloading", percent: 64 })');
+  assert.equal(a.elements.get('update-label').textContent, '正在下载桌面端更新… 64%');
+  a.run('handleDesktopUpdateProgress({ stage: "launching", percent: 100 })');
+  assert.equal(a.elements.get('update-label').textContent, '校验通过，正在启动自动覆盖安装…');
   await a.run('runUpdate()');
-  assert.equal(a.calls.filter((name) => name === 'desktop_update_download').length, 1);
+  assert.equal(a.calls.filter((name) => name === 'desktop_update_apply').length, 1);
   assert.equal(a.calls.includes('open_external'), false);
-  download.resolve({ fileName: 'khLink-Setup-0.1.28.exe' });
+  apply.resolve({ started: true, version: '0.3.1', fileName: 'khLink-Setup-0.3.1.exe' });
   await pending;
-  assert.match(a.elements.get('toast').textContent, /安装包已下载/);
+  assert.match(a.elements.get('toast').textContent, /自动覆盖安装/);
+  assert.equal(a.elements.get('update-button').disabled, true);
+});
+
+test('failed desktop auto-update re-enables the update button for retry', async () => {
+  const a = app({
+    connector_update_check: async () => ({ bundled: false, desktop: { available: true, current: '0.3.0', latest: '0.3.1', url: 'https://github.com/example/installer.exe' } }),
+    desktop_update_apply: async () => { throw new Error('下载中断'); },
+  });
+  await a.run('checkUpdates()');
+  await a.run('runUpdate()');
+  assert.match(a.elements.get('toast').textContent, /下载中断/);
   assert.equal(a.elements.get('update-button').disabled, false);
+});
+
+test('when both desktop and bundled engine have updates, one unified installer update runs instead of two separate prompts', async () => {
+  const a = app({
+    connector_update_check: async () => ({
+      bundled: true, installed: '0.3.40', latest: '0.3.41', available: true, notes: '引擎热加载优化',
+      desktop: { available: true, current: '0.3.25', latest: '0.3.26', url: 'https://github.com/example/setup.exe', notes: '桌面端一体化升级' },
+    }),
+    desktop_update_apply: async () => ({ started: true, version: '0.3.26' }),
+  });
+  await a.run('checkUpdates()');
+  assert.match(a.elements.get('update-label').textContent, /khLink 有完整更新 · 0\.3\.25 → 0\.3\.26（含内置引擎 0\.3\.41）/);
+  const notes = a.elements.get('update-notes').children.map((c) => c.textContent);
+  assert.deepEqual(notes, ['桌面端一体化升级', '引擎热加载优化']);
+  await a.run('runUpdate()');
+  assert.equal(a.calls.filter((name) => name === 'desktop_update_apply').length, 1);
+  assert.equal(a.calls.includes('connector_update_apply'), false);
+});
+
+test('bundled engine-only update applies as an in-app hotfix without reinstalling desktop', async () => {
+  const a = app({
+    connector_update_check: async () => ({
+      bundled: true, installed: '0.3.40', latest: '0.3.41', available: true, notes: '修复后台同步',
+      desktop: { available: false, current: '0.3.26', latest: '0.3.26', url: 'https://github.com/example/setup.exe' },
+    }),
+    connector_update_apply: async () => ({ updated: true, installed: '0.3.41' }),
+  });
+  await a.run('checkUpdates()');
+  assert.equal(a.elements.get('update-label').textContent, 'khLink 内置引擎有热更新 · 0.3.40 → 0.3.41');
+  await a.run('runUpdate()');
+  assert.equal(a.calls.filter((name) => name === 'connector_update_apply').length, 1);
+  assert.equal(a.calls.includes('desktop_update_apply'), false);
+  assert.match(a.elements.get('toast').textContent, /内置引擎已热更新到 0\.3\.41/);
+});
+
+test('desktop notification toggle syncs both controls and persists via set_notifications', async () => {
+  let saved = true;
+  const a = app({ set_notifications: ({ enabled }) => { saved = enabled; return saved; } }, state({ desktopNotifications: true }));
+  await a.run('load()');
+  assert.equal(a.elements.get('notifications-toggle').checked, true);
+  assert.equal(a.elements.get('sheet-notifications-toggle').checked, true);
+  await a.run('setNotifications(false)');
+  assert.equal(saved, false);
+  assert.equal(a.elements.get('notifications-toggle').checked, false);
+  assert.equal(a.elements.get('sheet-notifications-toggle').checked, false);
 });
 
 test('manual update check replaces a stale offer and does not start overlapping checks', async () => {
@@ -345,4 +407,24 @@ test('closing a connected QR dialog keeps the phone connected', async () => {
   const a = app({ direct_status: () => ({ mode: 'direct', status: 'connected', connected: true, phoneName: '测试手机' }) }, directState(true));
   await a.run('load()'); await a.run('openDirect()'); await a.run('closeDirect()');
   assert.equal(a.calls.includes('direct_cancel'), false);
+});
+
+test('connector polling pauses while window is hidden in tray and resumes immediately on return', async () => {
+  const intervals = [];
+  const a = app({}, state({ authenticated: true }));
+  a.context.setInterval = (cb, ms) => { intervals.push({ cb, ms }); return intervals.length; };
+  await a.run('startConnectorPolling()');
+  await tick();
+  const initialCount = a.calls.filter((name) => name === 'get_state').length;
+  assert.equal(initialCount, 1);
+  const pollEntry = intervals.find((x) => x.ms === 4_000);
+  assert.ok(pollEntry);
+
+  a.context.document.hidden = true;
+  await pollEntry.cb();
+  assert.equal(a.calls.filter((name) => name === 'get_state').length, 1);
+
+  a.context.document.hidden = false;
+  await a.run('pollConnectorNow()');
+  assert.equal(a.calls.filter((name) => name === 'get_state').length, 2);
 });

@@ -104,6 +104,12 @@ private const val LATEST_CACHE_ROWS = "SELECT * FROM cached_items WHERE threadId
 interface CacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putThreads(items: List<CachedThread>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putItems(items: List<CachedItem>)
+
+    @Transaction
+    suspend fun replaceHistoryPage(items: List<CachedItem>) {
+        for (row in items) deleteItemsAtOrder(row.threadId, row.itemOrder, row.id)
+        putItems(items)
+    }
     @Query("SELECT * FROM cached_threads ORDER BY updatedAt DESC") suspend fun threads(): List<CachedThread>
     // A single encrypted history item can be much larger than Android's
     // CursorWindow. Keep oversized rows out of the offline cache read; the

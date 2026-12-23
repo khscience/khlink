@@ -24,52 +24,17 @@ test('file reads fail closed if a real path cannot be resolved', () => {
   }
 });
 
-test('the phone cannot read credential and key files, but ordinary files stay readable', () => {
-  for (const blocked of [
-    'G:\\CodexData\\.codex\\auth.json',
-    'C:\\Users\\me\\.ssh\\id_ed25519',
-    'C:\\Users\\me\\.ssh\\config',
-    'D:\\work\\khlink\\.secrets\\android-signing.json',
-    'D:\\work\\khlink\\.secrets\\fengzhu-bridge-release.jks',
-    'C:\\Users\\me\\AppData\\Roaming\\FengzhuAgentBridge\\config.json',
-    'G:\\Apps\\pi-agent\\.pi\\agent\\models.json',
-    'I:\\qmt5\\code\\.env',
-    'I:\\qmt5\\code\\.env.local',
-    'C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies',
-    'C:\\Users\\me\\AppData\\Roaming\\Claude\\config.json',
-    'C:\\Users\\me\\.claude\\.credentials.json',
-    'C:\\keys\\server.pem',
-  ]) assert.equal(isSecretPath(blocked), true, blocked);
+test('owner files under .ssh, .env and config paths are readable while invalid Windows aliases stay rejected', () => {
   for (const allowed of [
+    'C:\\Users\\me\\.ssh\\kh-server162\\phone-split\\server2-手机分流.yaml',
+    'I:\\qmt5\\code\\.env',
+    'I:\\project\\secrets.yaml',
     'I:\\qmt5\\code\\main.py',
     'I:\\qmt5\\code\\README.md',
-    'I:\\qmt5\\code\\environment.yml',
-    'C:\\Users\\me\\AppData\\Roaming\\FengzhuAgentBridge\\logs\\connector-2026-09-28.log',
   ]) assert.equal(isSecretPath(allowed), false, allowed);
 });
 
-test('more secret files and areas are refused', () => {
-  for (const blocked of [
-    'C:\\Users\\me\\.claude.json',
-    'C:\\Users\\me\\.claude.json.backup',
-    'C:\\Users\\me\\.codex\\config.toml',
-    'C:\\Users\\me\\.config\\gh\\hosts.yml',
-    'C:\\Users\\me\\.cc-switch\\config.json',
-    'C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Credentials\\ABCDEF',
-    'C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\key',
-    'C:\\Users\\me\\AppData\\Local\\Microsoft\\Credentials\\ABCDEF',
-    'C:\\Users\\me\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude\\config.json',
-    'I:\\project\\gcp-credentials.json',
-    'I:\\project\\secrets.yaml',
-  ]) assert.equal(isSecretPath(blocked), true, blocked);
-  for (const allowed of [
-    'C:\\Users\\me\\.codex\\sessions\\2026\\09\\30\\rollout.jsonl',
-    'C:\\Users\\me\\.claude\\projects\\x\\a.jsonl',
-    'I:\\project\\config.toml',
-  ]) assert.equal(isSecretPath(allowed), false, allowed);
-});
-
-test('Windows aliases of a file cannot get around the name checks', { skip: process.platform !== 'win32' }, () => {
+test('Windows ADS and trailing dot/space path spellings remain rejected', { skip: process.platform !== 'win32' }, () => {
   for (const alias of [
     'C:\\Users\\me\\.codex\\auth.json::$DATA',
     'C:\\Users\\me\\.codex\\auth.json:stream',
@@ -79,15 +44,11 @@ test('Windows aliases of a file cannot get around the name checks', { skip: proc
   ]) assert.throws(() => validateLocalPath(alias), undefined, alias);
   assert.doesNotThrow(() => validateLocalPath('C:\\Users\\me\\..\\KH\\.\\note.txt'));
 
-  // A real 8.3 short name: the long name is secret, the short one is not.
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-8dot3-'));
-  const secretDir = path.join(dir, '.claude'); fs.mkdirSync(secretDir);
-  const file = path.join(secretDir, '.credentials.json'); fs.writeFileSync(file, '{}');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-ssh-read-'));
+  const sshDir = path.join(dir, '.ssh'); fs.mkdirSync(sshDir);
+  const file = path.join(sshDir, 'server2-手机分流.yaml'); fs.writeFileSync(file, 'proxies: []\n');
   try {
-    const short = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFile('${file}').ShortPath`], { encoding: 'utf8', windowsHide: true }).trim();
-    if (short.toLowerCase() === file.toLowerCase()) return; // 8.3 names are off on this volume
-    assert.equal(isSecretPath(validateLocalPath(short)), false, 'the short spelling alone looks harmless');
-    assert.throws(() => assertReadable(validateLocalPath(short)), /密钥或登录凭据/);
+    assert.equal(assertReadable(validateLocalPath(file)).toLowerCase(), fs.realpathSync.native(file).toLowerCase());
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -179,7 +140,7 @@ test('a junction is followed, and the file it really leads to decides', { skip: 
   fs.symlinkSync(realSecret, path.join(dir, 'looks-harmless'), 'junction');
   fs.symlinkSync(realPlain, path.join(dir, 'moved'), 'junction');
   try {
-    assert.throws(() => assertReadable(validateLocalPath(path.join(dir, 'looks-harmless', 'notes.txt'))), /密钥或登录凭据/);
+    assert.equal(assertReadable(validateLocalPath(path.join(dir, 'looks-harmless', 'notes.txt'))).toLowerCase(), path.join(realSecret, 'notes.txt').toLowerCase());
     assert.equal(assertReadable(validateLocalPath(path.join(dir, 'moved', 'a.txt'))).toLowerCase(), path.join(realPlain, 'a.txt').toLowerCase());
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -54,7 +54,9 @@ export class V2AuthService {
     const [body, signature] = token.split('.')
     if (!body || !signature) throw new UnauthorizedException('Malformed token')
     const expected = b64(createHmac('sha256', signingKey()).update(body).digest())
-    if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+    const sigBuf = Buffer.from(signature)
+    const expBuf = Buffer.from(expected)
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
       throw new UnauthorizedException('Invalid token')
     }
     let claims: AccountAccessClaims

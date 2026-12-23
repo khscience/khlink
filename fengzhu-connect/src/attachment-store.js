@@ -18,7 +18,10 @@ class AttachmentStore {
       const value = JSON.parse(unprotect(fs.readFileSync(this.file, 'utf8')));
       return Array.isArray(value) ? value : [];
     } catch (error) {
-      throw new Error(`Cannot read protected attachment registry: ${error.message}`);
+      const quarantined = `${this.file}.corrupt-${Date.now()}`;
+      try { fs.renameSync(this.file, quarantined); } catch {}
+      console.error(`[fengzhu-connect] quarantined corrupt attachment registry ${path.basename(this.file)}: ${error.message}`);
+      return [];
     }
   }
 

@@ -8,6 +8,8 @@ const ASSET_NAMES = {
   android: entry => `khLink-android-${entry.versionName}.apk`,
   windowsConnector: entry => `khLink-connector-${entry.version}.tgz`,
   windowsDesktop: entry => `khLink-windows-${entry.version}-x64-setup.exe`,
+  macApp: entry => `khLink-mac-${entry.version}-app.zip`,
+  macInstaller: entry => `khLink-mac-${entry.version}.dmg`,
 };
 
 function validatePart(value, pattern, name) {
@@ -49,12 +51,26 @@ function planManifest(input, { repo, tag, fileSize, publishedTags = null }) {
       assets.push({ local, asset, size });
     } else {
       // A release may update just one component. Keep working public URLs
-      // for unchanged components; discard links to the former private repo.
+      // for unchanged components; discard links to the former private repo
+      // and any stale draft/unpublished release tags.
       const github = `https://github.com/${repo}/releases/download/`;
       const cdn = CDN_HOSTS.map(host => `https://${host}/gh/${repo}@`);
       const prior = Array.isArray(entry.urls) ? entry.urls : [];
-      entry.urls = [...new Set([...prior.filter(url => typeof url === 'string' &&
-        (url.startsWith(github) || cdn.some(prefix => url.startsWith(prefix)))), relay.href])];
+      const isPublishedPrior = url => {
+        if (typeof url !== 'string') return false;
+        if (url.startsWith(github)) {
+          const urlTag = url.slice(github.length).split('/')[0];
+          return Boolean(urlTag) && (!publishedTags || publishedTags.has(urlTag));
+        }
+        const matchedCdn = cdn.find(prefix => url.startsWith(prefix));
+        if (matchedCdn) {
+          const ref = url.slice(matchedCdn.length).split('/')[0];
+          const urlTag = ref.endsWith('-dist') ? ref.slice(0, -'-dist'.length) : ref;
+          return Boolean(urlTag) && (!publishedTags || publishedTags.has(urlTag));
+        }
+        return false;
+      };
+      entry.urls = [...new Set([...prior.filter(isPublishedPrior), relay.href])];
     }
   }
   return { manifest, assets };
@@ -62,7 +78,8 @@ function planManifest(input, { repo, tag, fileSize, publishedTags = null }) {
 
 function verifyReleaseAssets(response, stage, fs, crypto) {
   const uploaded = new Map((response.assets || []).map(asset => [asset.name, asset.digest]));
-  const required = fs.readdirSync(stage).filter(name => /^khLink-.*\.(apk|exe|tgz)$/.test(name))
+  // A Mac-only release has just its .dmg and .zip (2026-11-29: refused as empty).
+  const required = fs.readdirSync(stage).filter(name => /^khLink-.*\.(apk|exe|tgz|dmg|zip)$/.test(name))
     .concat(['update-manifest.json', 'update-manifest.sig', 'SHA256SUMS.txt']);
   if (!required.some(name => /^khLink-/.test(name))) throw new Error('No release package to verify');
   for (const name of required) {

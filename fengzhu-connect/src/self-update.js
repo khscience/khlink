@@ -49,8 +49,8 @@ async function fetchBytes(url, { timeoutMs = 20_000, limit = MAX_PACKAGE, fetchF
   return bytes;
 }
 
-/** Every source's verified manifest; the newest connector wins, so a CDN lagging behind loses. */
-async function fetchManifest({ sources = SOURCES, publicKey = UPDATE_PUBLIC_KEY, fetchFn = fetch } = {}) {
+/** Every source's verified manifest; the newest `key` entry wins, so a CDN lagging behind loses. */
+async function fetchManifest({ sources = SOURCES, publicKey = UPDATE_PUBLIC_KEY, fetchFn = fetch, key = 'windowsConnector' } = {}) {
   const results = await Promise.allSettled(sources.map(async (base) => {
     const [manifest, signature] = await Promise.all([
       fetchBytes(`${base}/update-manifest.json`, { fetchFn, limit: 4 * 1024 * 1024 }),
@@ -60,7 +60,7 @@ async function fetchManifest({ sources = SOURCES, publicKey = UPDATE_PUBLIC_KEY,
   }));
   const manifests = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   if (!manifests.length) throw new Error(`更新清单读取失败：${results.find((r) => r.status === 'rejected')?.reason?.message || ''}`);
-  return manifests.reduce((best, next) => (newer(next.windowsConnector?.version, best.windowsConnector?.version) ? next : best));
+  return manifests.reduce((best, next) => (newer(next[key]?.version, best[key]?.version) ? next : best));
 }
 
 /** A manifest entry's download sources: `urls` first, the single `url` as fallback, https only. */
@@ -69,13 +69,13 @@ function downloadUrls(entry) {
   return [...new Set(list.filter((url) => typeof url === 'string').map((url) => url.trim()).filter((url) => url.startsWith('https://')))];
 }
 
-async function fetchVerified(urls, sha256, { fetchFn = fetch } = {}) {
-  let last = '连接器安装包没有下载地址';
+async function fetchVerified(urls, sha256, { fetchFn = fetch, what = '连接器安装包' } = {}) {
+  let last = `${what}没有下载地址`;
   for (const url of urls) {
     try {
       const bytes = await fetchBytes(url, { fetchFn, timeoutMs: 300_000 });
       if (crypto.createHash('sha256').update(bytes).digest('hex') === String(sha256).toLowerCase()) return bytes;
-      last = '连接器安装包校验失败，已丢弃';
+      last = `${what}校验失败，已丢弃`;
     } catch (error) { last = error.message; }
   }
   throw new Error(last);
@@ -123,9 +123,61 @@ async function stageUpdate({ appDir, workDir, statusFile, fetchFn = fetch, sourc
   return { available: true, installed, version, staged, depsChanged };
 }
 
+const MAC_APP_ID = 'vip.fengzhu.khlink';
+
+function plistValue(appPath, key, run = execFileSync) {
+  try { return run('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', path.join(appPath, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim(); } catch { return ''; }
+}
+
+/** `designated => …` of a signed app: the new app must carry the same one, or macOS forgets its Accessibility permission. */
+function designatedRequirement(appPath, run = execFileSync) {
+  let text = '';
+  try { text = run('/usr/bin/codesign', ['-d', '-r-', appPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (error) { text = String(error.stdout || '') + String(error.stderr || ''); }
+  const line = String(text).split(/\r?\n/).find((l) => l.startsWith('designated => '));
+  return line ? line.slice('designated => '.length).trim() : '';
+}
+
+/**
+ * Download and unpack a newer khLink menu bar app (`macApp`, a zip of
+ * khLink.app) next to the installed one. Same result shape as stageUpdate;
+ * `staged` is the new khLink.app. The swap is done by khlink-macos.sh.
+ */
+async function stageMacApp({ appPath, workDir, fetchFn = fetch, sources = SOURCES, publicKey = UPDATE_PUBLIC_KEY, unzip = unzipApp, run = execFileSync }) {
+  const installed = plistValue(appPath, 'CFBundleShortVersionString', run);
+  if (!installed || plistValue(appPath, 'CFBundleIdentifier', run) !== MAC_APP_ID) throw new Error(`找不到已安装的 khLink 应用：${appPath}`);
+  const manifest = await fetchManifest({ sources, publicKey, fetchFn, key: 'macApp' });
+  const entry = manifest.macApp || {};
+  const version = String(entry.version || '');
+  if (!version) return { available: false, installed, latest: null };
+  if (!/^\d+(\.\d+){1,3}$/.test(version) || !/^[0-9a-f]{64}$/i.test(String(entry.sha256 || ''))) throw new Error('更新清单里没有有效的 khLink 应用版本');
+  if (!newer(version, installed)) return { available: false, installed, latest: version };
+  fs.mkdirSync(workDir, { recursive: true });
+  const bytes = await fetchVerified(downloadUrls(entry), entry.sha256, { fetchFn, what: 'khLink 应用更新包' });
+  const archive = path.join(workDir, `khLink-mac-${version}-app.zip`);
+  const into = path.join(workDir, `staged-app-${version}`);
+  fs.rmSync(into, { recursive: true, force: true });
+  fs.writeFileSync(archive, bytes);
+  try { unzip(archive, into); } finally { fs.rmSync(archive, { force: true }); }
+  const staged = path.join(into, 'khLink.app');
+  const reject = (message) => { fs.rmSync(into, { recursive: true, force: true }); throw new Error(message); };
+  if (plistValue(staged, 'CFBundleIdentifier', run) !== MAC_APP_ID || plistValue(staged, 'CFBundleShortVersionString', run) !== version) reject('khLink 应用更新包内容不完整');
+  try { run('/usr/bin/codesign', ['--verify', '--strict', staged], { stdio: 'ignore' }); } catch { reject('khLink 应用更新包签名无效'); }
+  const before = designatedRequirement(appPath, run);
+  const after = designatedRequirement(staged, run);
+  // An ad hoc signature pins one build (cdhash): an app signed that way can
+  // only be replaced by the signed release, which is what fixes it.
+  if (!after || after.includes('cdhash') || (before && !before.includes('cdhash') && before !== after)) reject('khLink 应用更新包的签名与已安装的不一致，已拒绝');
+  return { available: true, installed, version, staged };
+}
+
+function unzipApp(archive, into) {
+  fs.mkdirSync(into, { recursive: true });
+  execFileSync('/usr/bin/ditto', ['-x', '-k', archive, into], { stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
 function extractTgz(archive, into) {
   fs.mkdirSync(into, { recursive: true });
   execFileSync('tar', ['-xzf', archive, '-C', into, '--strip-components=1'], { stdio: ['ignore', 'ignore', 'pipe'] });
 }
 
-module.exports = { newer, verifyManifest, fetchManifest, downloadUrls, restartBlocker, stageUpdate, SOURCES };
+module.exports = { newer, verifyManifest, fetchManifest, downloadUrls, restartBlocker, stageUpdate, stageMacApp, designatedRequirement, SOURCES };

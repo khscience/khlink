@@ -79,7 +79,17 @@ test('the hook keeps only the quota and runs the previous status line', () => {
     assert.equal(run.stdout, input);
     const saved = JSON.parse(fs.readFileSync(statusline.snapshotFile, 'utf8'));
     assert.deepEqual(Object.keys(saved).sort(), ['at', 'fiveHour', 'sevenDay']);
-    assert.deepEqual(saved.fiveHour, { used: 23.5, resetsAt: 1738425600 });
+    assert.deepEqual(saved.fiveHour, { used: 23.5, resetsAt: 1738425600, observedAt: saved.at });
+    spawnSync(process.execPath, [HOOK, statusline.snapshotFile], { input });
+    assert.deepEqual(statusline.snapshot(), saved, 'redrawing the terminal does not renew quota');
+    spawnSync(process.execPath, [HOOK, statusline.snapshotFile], { input: input.replace('41.2', '42.2') });
+    const changed = statusline.snapshot();
+    assert.equal(changed.fiveHour.observedAt, saved.at);
+    assert.ok(changed.sevenDay.observedAt > saved.at);
+    const shortOnly = JSON.parse(input);
+    delete shortOnly.rate_limits.seven_day;
+    spawnSync(process.execPath, [HOOK, statusline.snapshotFile], { input: JSON.stringify(shortOnly) });
+    assert.deepEqual(statusline.snapshot(), changed, 'a redraw of only the older window cannot roll back the snapshot');
     const week = rateLimitInfo(saved).unifiedWindows.seven_day;
     assert.ok(Math.abs(week.utilization - 0.412) < 1e-9);
     assert.equal(week.resetsAt, 1738857600);

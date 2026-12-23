@@ -63,6 +63,41 @@ class ComputerFileLinkTest {
     }
 
     @Test
+    fun chatFoldersRemainTextInInlineCodeMarkdownAndSinglePathBlocks() {
+        val folders = listOf(
+            "J:\\", "J:\\khData", "D:\\project\\.git", "I:\\releases\\3.4.2", "D:/project/reports.md/",
+            "C:/apps/MyApp.app", "I:/source/MyApp.xcodeproj", "I:/source/MyApp.xcworkspace", "I:/source/notes.md/..",
+        )
+        for (folder in folders) {
+            val span = "`$folder`"
+            val block = "```\n$folder\n```"
+            assertFalse(folder, isChatFileTarget(folder))
+            assertEquals(folder, span, linkifyComputerPaths(span))
+            assertEquals(folder, block, linkifyLocalFileLinks(block))
+            assertEquals(folder, "目录", linkifyLocalFileLinks("[目录](<$folder>)"))
+        }
+        assertEquals("输出", linkifyLocalFileLinks("[输出](file:///J:/reports.md%2F)"))
+        assertEquals("分支 `claude/release.v2`", linkifyComputerPaths("分支 `claude/release.v2`"))
+        assertEquals("源码", linkifyLocalFileLinks("[源码](../src/)"))
+        val example = "`[目录](J:/khData)`"
+        assertEquals("$example 和 目录", linkifyLocalFileLinks("$example 和 [目录](J:/khData)"))
+        val session = "[会话](#local_11111111-1111-1111-1111-111111111111)"
+        assertEquals(session, linkifyLocalFileLinks(session))
+    }
+
+    @Test
+    fun chatFilesKeepDownloadActionsIncludingNamedFilesWithoutSuffixes() {
+        for (file in listOf("report.md", "khLink.apk", "data.7z", "README", "Dockerfile", ".gitignore", ".env.local")) {
+            val path = "J:\\khData\\$file"
+            assertTrue(path, isChatFileTarget(path))
+            assertEquals(path, computerPathFromLink(target(linkifyComputerPaths("`$path`")), ""))
+            assertEquals(path, computerPathFromLink(target(linkifyLocalFileLinks("[产物](<$path>)")), ""))
+            assertEquals(path, computerPathFromLink(target(linkifyLocalFileLinks("```\n$path\n```")), ""))
+        }
+        assertEquals("I:\\a.md", computerPathFromLink(target(linkifyComputerPaths("`I:/a.md#L12`")), ""))
+    }
+
+    @Test
     fun chineseBoldNextToPunctuationGetsAHairSpace() {
         val h = "\u200A"
         assertEquals("**GPT 已经发布，但取决于客户端。**${h}我这边", fixCjkEmphasis("**GPT 已经发布，但取决于客户端。**我这边"))

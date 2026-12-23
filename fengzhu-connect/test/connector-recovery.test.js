@@ -326,6 +326,46 @@ test('thread.settings.read keeps cached fields only when rollout data is absent'
   assert.equal(result.model, 'gpt-5.6-sol');
 });
 
+test('settings choices remain scoped to their task until a newer desktop record arrives', async () => {
+  const connector = Object.create(Connector.prototype);
+  connector.threadState = new Map([
+    ['task-1', { model: 'model-a', effort: 'low' }],
+    ['task-2', { model: 'model-b', effort: 'medium' }],
+  ]);
+  const records = new Map([
+    ['task-1', { model: 'model-a', effort: 'low', settingsObservedAt: 100 }],
+    ['task-2', { model: 'model-b', effort: 'medium', settingsObservedAt: 100 }],
+  ]);
+  connector.readThreadSettings = id => records.get(id);
+  connector.codex = { request: async () => ({}) };
+  connector.emit = () => {};
+
+  await connector.executeCommand({ action: 'settings.set', args: {
+    threadId: 'task-1', settings: { model: 'model-c', effort: 'high' },
+  } });
+  const read = id => connector.executeCommand({ action: 'thread.settings.read', args: { threadId: id } });
+  assert.deepEqual([ (await read('task-1')).model, (await read('task-1')).effort ], ['model-c', 'high']);
+  assert.deepEqual([ (await read('task-2')).model, (await read('task-2')).effort ], ['model-b', 'medium']);
+
+  records.set('task-1', { model: 'model-d', effort: 'max', settingsObservedAt: Date.now() + 1000 });
+  assert.deepEqual([ (await read('task-1')).model, (await read('task-1')).effort ], ['model-d', 'max']);
+});
+
+test('a queued next-turn setting is visible for its own task while the old turn remains in history', async () => {
+  const connector = Object.create(Connector.prototype);
+  connector.threadState = new Map([
+    ['task-1', { model: 'model-a', effort: 'low', pendingDesktopSettings: { effort: 'high' } }],
+    ['task-2', { model: 'model-b', effort: 'medium' }],
+  ]);
+  connector.readThreadSettings = id => id === 'task-1'
+    ? { model: 'model-a', effort: 'low', settingsObservedAt: 100 }
+    : { model: 'model-b', effort: 'medium', settingsObservedAt: 100 };
+  const first = await connector.executeCommand({ action: 'thread.settings.read', args: { threadId: 'task-1' } });
+  const second = await connector.executeCommand({ action: 'thread.settings.read', args: { threadId: 'task-2' } });
+  assert.deepEqual([first.model, first.effort], ['model-a', 'high']);
+  assert.deepEqual([second.model, second.effort], ['model-b', 'medium']);
+});
+
 test('refuses to control a queued item through another task id', async () => {
   const connector = Object.create(Connector.prototype);
   connector.followups = memoryFollowups(); connector.emit = () => {}; connector.log = () => {};
@@ -350,6 +390,31 @@ test('mirrors only the exact Desktop task queue into the mobile snapshot', async
   assert.equal(item.origin, 'desktop');
   assert.equal(item.state, 'desktop_queued');
   assert.equal(item.text, 'desktop queued');
+});
+
+test('background Codex conversations never probe a native window or accept a scan returning after a mode switch', async () => {
+  const connector = Object.create(Connector.prototype);
+  const modes = new Map();
+  connector.workbenchApi = { effectiveDriverMode: (_, __, id) => modes.get(id) || 'background' };
+  connector.followups = memoryFollowups();
+  connector.desktopQueueItems = new Map([['old', { id: 'old', threadId: 'a', text: '电脑草稿' }]]);
+  connector.emit = () => {};
+  const scans = [];
+  const threads = [{id:'a',title:'甲'}, {id:'b',title:'乙'}, {id:'c',title:'同名'}, {id:'d',title:'同名'}];
+  connector.desktopAdapter = { listQueued: async list => {
+    scans.push(list.map(t=>t.id));
+    modes.set('b','background');
+    return { activeTitle:'乙', items:[{text:'上一次窗口扫描'}], effectiveCollaborationMode:'plan' };
+  } };
+  await connector.syncNativeDesktopQueues(threads);
+  assert.deepEqual(scans, []);
+  assert.deepEqual(connector.allFollowupItems('a'), []);
+  modes.set('b','foreground');
+  modes.set('c','foreground');
+  await connector.syncNativeDesktopQueues(threads);
+  assert.deepEqual(scans, [['b']]);
+  assert.equal(connector.threadState.has('b'), false);
+  assert.deepEqual(connector.allFollowupItems('b'), []);
 });
 
 test('syncs the selected Desktop collaboration mode back to the phone state', async () => {

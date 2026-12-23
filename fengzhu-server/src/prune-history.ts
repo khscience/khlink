@@ -37,7 +37,7 @@ function main(): void {
   database.onModuleInit()
   try {
     const removing = database.measureAccountThreads(accountId, remove)
-    const trimming = database.measureAccountThreads(accountId, trim)
+    const trimming = database.measureAccountThreads(accountId, trim, { includeEvents: false })
     const eventsBefore = eventsDays === null ? null : Date.now() - eventsDays * 86_400_000
     const oldEvents = eventsBefore === null ? null : database.measureAccountEventsBefore(eventsBefore)
     console.log(`account ${accountId}`)

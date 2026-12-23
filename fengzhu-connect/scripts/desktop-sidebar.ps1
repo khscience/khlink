@@ -21,11 +21,13 @@
 # Output: one JSON line {ok, reason?, state?}.
 param(
   [ValidateSet('codex', 'claude')][string]$App = 'codex',
-  [ValidateSet('pin', 'unpin', 'rename', 'archive', 'unarchive')][string]$Action = 'pin',
+  [ValidateSet('pin', 'unpin', 'rename', 'archive', 'unarchive', 'reorder_pin')][string]$Action = 'pin',
   [string]$SessionId = '',
   [switch]$ViaToolbar,
   [Parameter(Mandatory = $true)][string]$TitleFile,
   [string]$NameFile = '',
+  [string]$TargetTitleFile = '',
+  [ValidateSet('before', 'after')][string]$Position = 'before',
   [string]$ThreadId = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -33,6 +35,12 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class KhSidebar {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+  [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public HARDWAREINPUT hi; }
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public INPUTUNION u; }
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
@@ -42,8 +50,33 @@ public static class KhSidebar {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] inputs, int cbSize);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public static void EnableDpiAware() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+  public static void SendMouse(int x, int y, uint flags) {
+    int vLeft = GetSystemMetrics(76);
+    int vTop = GetSystemMetrics(77);
+    int vWidth = Math.Max(1, GetSystemMetrics(78));
+    int vHeight = Math.Max(1, GetSystemMetrics(79));
+    int absX = (int)Math.Round((x - vLeft) * 65535.0 / Math.Max(1, vWidth - 1));
+    int absY = (int)Math.Round((y - vTop) * 65535.0 / Math.Max(1, vHeight - 1));
+    INPUT[] inp = new INPUT[1];
+    inp[0].type = 0; // INPUT_MOUSE
+    inp[0].u.mi.dx = absX;
+    inp[0].u.mi.dy = absY;
+    inp[0].u.mi.dwFlags = flags | 0x8000u | 0x4000u; // ABSOLUTE | VIRTUALDESK
+    SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+  }
 }
 '@
+if ($Action -eq 'reorder_pin') { try { [KhSidebar]::EnableDpiAware() } catch {} }
 function Out-Result($ok, $reason, $state = $null) {
   if ($script:inOperation) { $script:result = @{ok=$ok;reason=$reason;state=$state}; throw 'KH_SIDEBAR_RESULT' }
   [Console]::Out.WriteLine((@{ ok = $ok; reason = $reason; state = $state } | ConvertTo-Json -Compress)); exit 0
@@ -54,14 +87,16 @@ $CT = [System.Windows.Automation.ControlType]
 $norm = { param($s) ([string]$s -replace '\s+', ' ').Trim() }
 $title = & $norm ([IO.File]::ReadAllText($TitleFile, [Text.Encoding]::UTF8))
 $newName = if ($NameFile) { & $norm ([IO.File]::ReadAllText($NameFile, [Text.Encoding]::UTF8)) } else { '' }
+$targetTitle = if ($TargetTitleFile) { & $norm ([IO.File]::ReadAllText($TargetTitleFile, [Text.Encoding]::UTF8)) } else { '' }
 if (-not $title) { Out-Result $false 'bad_title' }
 if ($Action -eq 'rename' -and -not $newName) { Out-Result $false 'bad_choice' }
+if ($Action -eq 'reorder_pin' -and (-not $targetTitle -or $targetTitle -eq $title)) { Out-Result $false 'bad_choice' }
 if ($App -eq 'codex' -and $Action -in @('archive', 'unarchive')) { Out-Result $false 'bad_choice' }
 if ($App -eq 'codex' -and $Action -eq 'rename' -and $ThreadId -notmatch '^[0-9a-f-]{36}$') { Out-Result $false 'bad_choice' }
 
 function Get-Window {
-  $windows = if ($App -eq 'codex') { @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like '*\OpenAI.Codex_*' }) }
-  else { @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like '*\WindowsApps\*' }) }
+  $windows = if ($App -eq 'codex') { @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.Path -like '*\OpenAI.Codex_*' -or $_.Path -like '*\OpenAI.CodexBeta_*') }) }
+  else { @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.Path -like '*\WindowsApps\*' -or $_.Path -like '*\AnthropicClaude\app-*\claude.exe') }) }
   if ($windows.Count -gt 1) { Out-Result $false 'ambiguous_title' }
   if ($windows.Count -eq 1) { return $windows[0] }
 }
@@ -136,6 +171,78 @@ function Finish($ok, $reason, $state = $null) {
 }
 $root = $UIA::FromHandle($h)
 
+function Valid-VisibleRect($el, $winRect) {
+  if (-not $el) { return $null }
+  $r = $el.Current.BoundingRectangle
+  if ($r.IsEmpty -or $r.Width -lt 10 -or $r.Height -lt 10) { return $null }
+  if ($el.Current.IsOffscreen) { return $null }
+  if (-not $winRect.IsEmpty) {
+    $cx = $r.Left + $r.Width * 0.5
+    $cy = $r.Top + $r.Height * 0.5
+    if ($cx -lt $winRect.Left -or $cx -gt $winRect.Right -or $cy -lt $winRect.Top -or $cy -gt $winRect.Bottom) { return $null }
+  }
+  return $r
+}
+function Ensure-DragRects($srcEl, $dstEl) {
+  $winRect = $root.Current.BoundingRectangle
+  $sr = Valid-VisibleRect $srcEl $winRect
+  $dr = Valid-VisibleRect $dstEl $winRect
+  if (-not $sr) { try { $srcEl.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView(); Start-Sleep -Milliseconds 150 } catch {} }
+  if (-not $dr) { try { $dstEl.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView(); Start-Sleep -Milliseconds 150 } catch {} }
+  $sr = Valid-VisibleRect $srcEl $winRect
+  $dr = Valid-VisibleRect $dstEl $winRect
+  if (-not $sr -or -not $dr) { return $null }
+  return @{ src = $sr; dst = $dr }
+}
+function Drag-Row($srcRect, $dstRect, $pos) {
+  if ([KhSidebar]::GetForegroundWindow() -ne $h) { return 'window_not_foreground' }
+  $savedPt = New-Object KhSidebar+POINT
+  $savedOk = [KhSidebar]::GetCursorPos([ref]$savedPt)
+  $srcX = [int][Math]::Round($srcRect.Left + $srcRect.Width * 0.35)
+  $srcY = [int][Math]::Round($srcRect.Top + $srcRect.Height * 0.50)
+  $dstX = [int][Math]::Round($dstRect.Left + $dstRect.Width * 0.35)
+  $dstY = if ($pos -eq 'before') { [int][Math]::Round($dstRect.Top + [Math]::Max(3, $dstRect.Height * 0.22)) } else { [int][Math]::Round($dstRect.Top + [Math]::Min($dstRect.Height - 3, $dstRect.Height * 0.78)) }
+  $dir = if ($dstY -ge $srcY) { 1 } else { -1 }
+  $down = $false
+  $lastX = $srcX; $lastY = $srcY
+  try {
+    [KhSidebar]::SendMouse($srcX, $srcY, 0x0001)
+    Start-Sleep -Milliseconds 90
+    if ([KhSidebar]::GetForegroundWindow() -ne $h) { return 'window_not_foreground' }
+    [KhSidebar]::SendMouse($srcX, $srcY, 0x0002)
+    $down = $true
+    Start-Sleep -Milliseconds 90
+    # Cross drag-start threshold (~8-10px) so both pointer-event and HTML5 DnD engage cleanly.
+    $startY = $srcY + ($dir * 10)
+    [KhSidebar]::SendMouse($srcX, $startY, 0x0001)
+    $lastX = $srcX; $lastY = $startY
+    Start-Sleep -Milliseconds 80
+    $steps = 18
+    for ($i = 1; $i -le $steps; $i++) {
+      if (($i % 4 -eq 0) -and [KhSidebar]::GetForegroundWindow() -ne $h) { return 'window_not_foreground' }
+      $t = $i / [double]$steps
+      $x = [int][Math]::Round($srcX + ($dstX - $srcX) * $t)
+      $y = [int][Math]::Round($startY + ($dstY - $startY) * $t)
+      [KhSidebar]::SendMouse($x, $y, 0x0001)
+      $lastX = $x; $lastY = $y
+      Start-Sleep -Milliseconds 18
+    }
+    # Small hover nudge at target so Chromium updates the drop indicator before release.
+    [KhSidebar]::SendMouse($dstX, $dstY + ($dir * 2), 0x0001)
+    Start-Sleep -Milliseconds 50
+    [KhSidebar]::SendMouse($dstX, $dstY, 0x0001)
+    $lastX = $dstX; $lastY = $dstY
+    Start-Sleep -Milliseconds 140
+    [KhSidebar]::SendMouse($dstX, $dstY, 0x0004)
+    $down = $false
+    Start-Sleep -Milliseconds 180
+    return $null
+  } finally {
+    if ($down) { [KhSidebar]::SendMouse($lastX, $lastY, 0x0004) }
+    if ($savedOk) { [KhSidebar]::SetCursorPos($savedPt.X, $savedPt.Y) | Out-Null }
+  }
+}
+
 # ---- Codex: each sidebar row carries its own pin / unpin button ---------------
 function Set-NewName($edit) {
   $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
@@ -190,6 +297,47 @@ if ($App -eq 'codex' -and $Action -eq 'rename') {
 if ($App -eq 'codex') {
   $pinNames = @('置顶聊天', '置顶任务', 'Pin chat', 'Pin task', 'Pin')
   $unpinNames = @('取消置顶聊天', '取消置顶任务', 'Unpin chat', 'Unpin task', 'Unpin')
+  if ($Action -eq 'reorder_pin') {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    function Codex-PinnedCandidates($wanted) {
+      $all = @(Find-All $root $CT::ListItem | Where-Object { (& $norm $_.Current.Name) -eq $wanted })
+      $pinned = @($all | Where-Object {
+        $btns = @(Find-All $_ $CT::Button)
+        @($btns | Where-Object { $unpinNames -contains $_.Current.Name }).Count -gt 0
+      })
+      if ($pinned.Count) { return $pinned }
+      return $all
+    }
+    $srcCand = @(Codex-PinnedCandidates $title)
+    $dstCand = @(Codex-PinnedCandidates $targetTitle)
+    if (-not $srcCand.Count -or -not $dstCand.Count) { Finish $false 'row_not_found' }
+    # Pinned section is at the top of the sidebar; pick the topmost pair sharing the same list parent.
+    $pairs = @()
+    foreach ($s in $srcCand) {
+      $sp = $walker.GetParent($s)
+      if (-not $sp) { continue }
+      $spId = ($sp.GetRuntimeId() -join ':')
+      foreach ($d in $dstCand) {
+        $dp = $walker.GetParent($d)
+        if (-not $dp) { continue }
+        if (($dp.GetRuntimeId() -join ':') -eq $spId) {
+          $sr = $s.Current.BoundingRectangle; $dr = $d.Current.BoundingRectangle
+          $topScore = if (-not $sr.IsEmpty -and -not $dr.IsEmpty) { [Math]::Min($sr.Top, $dr.Top) } else { 1e9 }
+          $pairs += @{ src = $s; dst = $d; parentId = $spId; top = $topScore }
+        }
+      }
+    }
+    if (-not $pairs.Count) { Finish $false 'row_not_found' }
+    $bestParent = ($pairs | Sort-Object { $_.top } | Select-Object -First 1).parentId
+    $sameParent = @($pairs | Where-Object { $_.parentId -eq $bestParent })
+    if ($sameParent.Count -gt 1) { Finish $false 'ambiguous_title' }
+    $rects = Ensure-DragRects $sameParent[0].src $sameParent[0].dst
+    if (-not $rects) { Finish $false 'drag_failed' }
+    $dragErr = Drag-Row $rects.src $rects.dst $Position
+    if ($dragErr) { Finish $false $dragErr }
+    $script:actionInvoked = $true
+    Finish $true $null 'done'
+  }
   $rows = @(Find-All $root $CT::ListItem | Where-Object { (& $norm $_.Current.Name) -eq $title })
   if (-not $rows.Count) { Finish $false 'row_not_found' }
   $buttons = @(); foreach ($row in $rows) { $buttons += @(Find-All $row $CT::Button) }
@@ -203,6 +351,47 @@ if ($App -eq 'codex') {
     if (-not $unpin) { if ($pin) { Finish $true $null 'already' }; Finish $false 'button_not_found' }
     Invoke-Element $unpin; $script:actionInvoked = $true
   }
+  Finish $true $null 'done'
+}
+
+if ($App -eq 'claude' -and $Action -eq 'reorder_pin') {
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $headings = ConvertFrom-Json '["Pinned","\u7f6e\u9876","\u5df2\u7f6e\u9876","\u7f6e\u9802","\u5df2\u7f6e\u9802","\u5df2\u91d8\u9078"]'
+  $nameConds = [System.Windows.Automation.Condition[]]@($headings | ForEach-Object {
+    [System.Windows.Automation.PropertyCondition]::new($UIA::NameProperty, [string]$_)
+  })
+  $headerCond = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $CT::Text)),
+    (New-Object System.Windows.Automation.OrCondition(,$nameConds))
+  )
+  $pinnedHeaders = @($root.FindAll($TS::Descendants, $headerCond) | Where-Object {
+    $p = $walker.GetParent($_)
+    $p -and $p.Current.ClassName -match '\bdf-nav-scroll-box\b'
+  })
+  if ($pinnedHeaders.Count -ne 1) { Finish $false 'row_not_found' }
+  $pinButtons = New-Object 'System.Collections.Generic.List[object]'
+  $btnCond = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $CT::Button)
+  for ($row = $walker.GetNextSibling($pinnedHeaders[0]); $row; $row = $walker.GetNextSibling($row)) {
+    if ($row.Current.ControlType -eq $CT::Text) { break }
+    $btns = if ($row.Current.ControlType -eq $CT::Button) { @($row) } else { @($row.FindAll($TS::Descendants, $btnCond)) }
+    foreach ($b in $btns) {
+      if ($b.Current.ClassName -like '*df-row-indent*' -and $b.Current.Name) { $pinButtons.Add($b) }
+    }
+  }
+  function Match-ClaudePinnedButton($wanted) {
+    $exact = @($pinButtons | Where-Object { (& $norm $_.Current.Name) -eq $wanted })
+    if ($exact.Count) { return $exact }
+    return @($pinButtons | Where-Object { (& $norm $_.Current.Name).StartsWith("$wanted ", [System.StringComparison]::Ordinal) })
+  }
+  $srcMatches = @(Match-ClaudePinnedButton $title)
+  $dstMatches = @(Match-ClaudePinnedButton $targetTitle)
+  if (-not $srcMatches.Count -or -not $dstMatches.Count) { Finish $false 'row_not_found' }
+  if ($srcMatches.Count -gt 1 -or $dstMatches.Count -gt 1) { Finish $false 'ambiguous_title' }
+  $rects = Ensure-DragRects $srcMatches[0] $dstMatches[0]
+  if (-not $rects) { Finish $false 'drag_failed' }
+  $dragErr = Drag-Row $rects.src $rects.dst $Position
+  if ($dragErr) { Finish $false $dragErr }
+  $script:actionInvoked = $true
   Finish $true $null 'done'
 }
 

@@ -53,8 +53,9 @@ export class DownloadMetricsService implements OnModuleInit, OnModuleDestroy {
       try { const count = readSync(fd, bytes, 0, bytes.length, this.position); this.position += count; this.pending += bytes.subarray(0, count).toString('utf8') } finally { closeSync(fd) }
       const lines = this.pending.split('\n'); this.pending = lines.pop() || ''
       if (this.pending.length > 65536) this.pending = ''
-      for (const line of lines) try { const event = downloadEvent(JSON.parse(line), packages); if (event) this.database.recordAdminDownload(event) } catch { /* Invalid or unrelated log line. */ }
-      this.database.saveDownloadCursor(file, { inode: this.inode, position: this.position, pending: this.pending })
+      const events: Array<{ requestId: string; version: string; platform: string; source: string; ip: string; at: number }> = []
+      for (const line of lines) try { const event = downloadEvent(JSON.parse(line), packages); if (event) events.push(event) } catch { /* Invalid or unrelated log line. */ }
+      this.database.recordAdminDownloads(events, { file, state: { inode: this.inode, position: this.position, pending: this.pending } })
     } catch { /* Missing log or unpublished files must not break the relay. */ }
   }
 }

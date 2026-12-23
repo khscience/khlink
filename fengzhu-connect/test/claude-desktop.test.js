@@ -60,6 +60,46 @@ test('desktop sessions: account folder, fields, permission mapping and sidebar p
   assert.equal(store.focusedSessionId(), 'local_00000000-0000-4000-8000-000000000002');
 });
 
+test('desktop pin sync uses the displayed section when the disk order is missing and retains it across a restart', async () => {
+  const { ClaudeSidebarPins } = require('../src/backends/claude-desktop-pins');
+  const { store, root } = desktopFixture();
+  fs.unlinkSync(path.join(root, 'Local Storage', 'leveldb', '000003.log'));
+  let labels = ['01 编辑器 Started by Claude from another session', '临时', '00 总纲'];
+  let reads = 0;
+  const probe = new ClaudeSidebarPins(async () => { reads++; return labels; });
+  const byOrder = list => list.filter(s => s.pinned).sort((a, b) => a.pinOrder - b.pinOrder).map(s => s.title);
+  const previous = new Map();
+  async function scan(reader, source, now) {
+    const sessions = store.listSessions();
+    // An unrelated incomplete session file can keep the global scan flag false.
+    await reader.apply(sessions, previous, source, false, now);
+    return sessions;
+  }
+  const first = await scan(probe, 'account-A', 100);
+  assert.deepEqual(byOrder(first), ['01 编辑器', '00 总纲']);
+  for (const s of first) previous.set('mobile-' + s.desktopId, s);
+  labels = ['00 总纲', '01 编辑器'];
+  assert.deepEqual(byOrder(await scan(probe, 'account-A', 200)), byOrder(first));
+  assert.equal(reads, 1);
+  assert.deepEqual(byOrder(await scan(probe, 'account-A', 31_000)), ['00 总纲', '01 编辑器']);
+  assert.equal(reads, 2);
+  const hidden = new ClaudeSidebarPins(async () => null);
+  assert.deepEqual(byOrder(await scan(hidden, 'account-A', 40_000)), byOrder(first));
+  const switched = await scan(hidden, 'account-B', 40_001);
+  assert.deepEqual(byOrder(switched), ['00 总纲', '01 编辑器']);
+  assert.ok(switched.every(s => !s.pinOrderSource));
+});
+
+test('duplicate titles, missing pins and unrecognized rows in a partial scan cannot replace a known sidebar order', () => {
+  const { sidebarPinOrder } = require('../src/backends/claude-desktop-pins');
+  const sessions = [{ title: 'A', desktopId: 'a', pinned: true }, { title: 'B', desktopId: 'b', pinned: true }];
+  assert.equal(sidebarPinOrder(['B'], sessions, true), null);
+  assert.equal(sidebarPinOrder(['B', 'A', 'B'], sessions, true), null);
+  assert.equal(sidebarPinOrder(['B', 'A'], [...sessions, { title: 'B', desktopId: 'child' }], true), null);
+  assert.equal(sidebarPinOrder(['B', 'new session', 'A'], sessions, false), null);
+  assert.deepEqual(sidebarPinOrder(['B', 'new session', 'A'], sessions, true), ['b', 'a']);
+});
+
 test('transcript → items: user/assistant/thinking/tools, internal turns hidden, incremental and stable', () => {
   const { store, transcript } = desktopFixture();
   fs.writeFileSync(transcript,
@@ -1469,6 +1509,9 @@ test('partial and reset-only rate events cannot refresh another percentage', () 
   assert.equal(state.sevenDay.remainingPercent, 2);
   connector.onClaudeRateLimit({ unifiedWindows: { seven_day: { utilization: 0.5 } } }, at + 1);
   assert.equal(connector.claudeUsageState(at + 41 * 60_000).sevenDay.remainingPercent, 2, 'older events are discarded');
+  connector.onClaudeRateLimit({ rateLimitType: 'five_hour', utilization: 0.31, resetsAt: reset / 1000 }, at + 42 * 60_000);
+  assert.equal(connector.claudeUsageState(at + 42 * 60_000).fiveHour.remainingPercent, 69);
+  assert.equal(connector.claudeUsageState(at + 42 * 60_000).sevenDay.remainingPercent, 2);
 });
 
 test('a blocked quota refresh reports completion without spawning a model request', async () => {

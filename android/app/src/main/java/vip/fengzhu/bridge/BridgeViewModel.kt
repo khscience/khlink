@@ -37,6 +37,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val repository = (application as FengzhuApplication).repository
     val connection = repository.connection
     val threads = repository.threads
+    val threadsLoaded = repository.threadsLoaded
     val executionStatuses = repository.liveStatuses
     val stoppingThreads = repository.stoppingThreads
     val stopConfirmedThreads = repository.stopConfirmedThreads
@@ -50,10 +51,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val agentOpenStatesByConnector = repository.agentOpenStatesByConnector
     val agentInstalledByConnector = repository.agentInstalledByConnector
     val computerSystemByConnector = repository.computerSystemByConnector
+    internal val connectorCompatibility = repository.connectorCompatibility
     private val _visibleAgents = MutableStateFlow(repository.visibleAgents())
     val visibleAgents: StateFlow<Set<String>> = _visibleAgents
     private val _agentOrder = MutableStateFlow(repository.visibleAgentOrder())
     val agentOrder: StateFlow<List<String>> = _agentOrder
+    val customThreadOrders: StateFlow<Map<String, CustomThreadOrder>> = repository.customThreadOrders
     val queuedInstructions = repository.queuedInstructions
     val items = repository.items
     val historyLoadState = repository.historyLoadState
@@ -87,14 +90,21 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val agentUsage = repository.agentUsage
     fun loadAgentUsage(backend: String) = repository.loadAgentUsage(backend)
     fun dismissAgentUsage() = repository.dismissAgentUsage()
+    val tokenDashboard = repository.tokenDashboard
+    fun loadTokenDashboard(range: TokenDashboardRange = TokenDashboardRange.TODAY, refresh: Boolean = false) =
+        repository.loadTokenDashboard(range, refresh)
     val tokenDisplayUnit = repository.tokenDisplayUnit
     fun saveTokenDisplayUnit(unit: TokenDisplayUnit) = repository.saveTokenDisplayUnit(unit)
     val lightMode = repository.lightMode
     fun saveLightMode(enabled: Boolean) = repository.saveLightMode(enabled)
+    val mutedThreadIds: StateFlow<Set<String>> = repository.mutedThreadIds
+    fun setThreadMuted(threadId: String, muted: Boolean) = repository.setThreadMuted(threadId, muted)
     val showPcLoad = repository.showPcLoad
+    val hideGroupedThreads = repository.hideGroupedThreads
     val autoDownloadUpdates = repository.autoDownloadUpdates
     fun saveAutoDownloadUpdates(enabled: Boolean) = repository.saveAutoDownloadUpdates(enabled)
     fun saveShowPcLoad(enabled: Boolean) = repository.saveShowPcLoad(enabled)
+    fun saveHideGroupedThreads(enabled: Boolean) = repository.saveHideGroupedThreads(enabled)
     val lightDetails = repository.lightDetails
     val lightFetching = repository.lightFetching
     val lightProgress = repository.lightProgress
@@ -165,7 +175,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             if (restored) startService()
             _authReady.value = true
         }
-        if (!repository.directMode()) {
+        if (!BuildConfig.DEMO && !repository.directMode()) {
             checkForUpdate()
             viewModelScope.launch {
                 while (true) {
@@ -262,6 +272,18 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun logout() {
         repository.logout()
+        _computerFileView.value = null
+        _computerFile.value = null
+        clearBackgroundFileTasks()
+        _fetchedFiles.value = emptyList()
+        _codexAnswerDrafts.value = emptyMap()
+        _threadModes.value = emptyMap()
+        _answered.value = emptyMap()
+        _answering.value = emptySet()
+        _skipping.value = emptySet()
+        _pendingNewTask.value = null
+        _webVideo.value = null
+        synchronized(requestedInlineVideos) { requestedInlineVideos.clear() }
         _authenticated.value = false
         getApplication<Application>().stopService(Intent(getApplication(), BridgeService::class.java))
     }
@@ -282,6 +304,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         _visibleAgents.value = repository.visibleAgents()
         _agentOrder.value = repository.visibleAgentOrder()
     }
+    fun saveCustomThreadOrder(connectorId: String?, tab: String, ids: List<String>) =
+        repository.saveCustomThreadOrder(connectorId, tab, ids)
+    fun clearCustomThreadOrder(connectorId: String?, tab: String) =
+        repository.clearCustomThreadOrder(connectorId, tab)
+    fun forgetCustomThreadOrderForThread(connectorId: String?, tab: String, threadId: String) =
+        repository.forgetCustomThreadOrderForThread(connectorId, tab, threadId)
+    fun forgetCustomThreadOrderForThreads(connectorId: String?, tab: String, threadIds: Collection<String>) =
+        repository.forgetCustomThreadOrderForThreads(connectorId, tab, threadIds)
     fun clearLastViewedThreadId() = repository.clearLastViewedThreadId()
     fun finishOnboarding() { repository.finishOnboarding(); _onboardingPending.value = false }
     fun restartOnboarding() { repository.restartOnboarding(); _onboardingPending.value = true }
@@ -300,10 +330,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private val _pendingNewTask = kotlinx.coroutines.flow.MutableStateFlow<PendingNewTask?>(null)
     /** A task the phone asked the computer to create and is waiting for. */
     val pendingNewTask: kotlinx.coroutines.flow.StateFlow<PendingNewTask?> = _pendingNewTask
-    fun newTask(cwd: String, prompt: String, mode: String, collaborationMode: String = "default", backend: String = "codex", model: String = "", effort: String = "") = viewModelScope.launch {
-        val pending = PendingNewTask(backend, cwd, prompt, System.currentTimeMillis())
+    fun newTask(cwd: String, prompt: String, mode: String, collaborationMode: String = "default", backend: String = "codex", model: String = "", effort: String = "", projectId: String = "") = viewModelScope.launch {
+        val displayCwd = if (backend == "antigravity" && cwd.isBlank()) "不绑定项目（临时对话）" else cwd
+        val pending = PendingNewTask(backend, displayCwd, prompt, System.currentTimeMillis())
         _pendingNewTask.value = pending
-        runCatching { repository.createTask(cwd, prompt, mode, collaborationMode, backend, model, effort) }
+        runCatching { repository.createTask(cwd, prompt, mode, collaborationMode, backend, model, effort, projectId) }
             // Blank: the computer asks to trust the folder first; its dialog takes over.
             .onSuccess { id -> if (id.isBlank() && _pendingNewTask.value == pending) _pendingNewTask.value = null }
             .onFailure { failure ->
@@ -329,8 +360,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun currentThreadId(): String? = repository.currentThreadId()
     internal suspend fun preloadHistoryPreviews(keys: List<HistoryPreviewKey>) = repository.preloadHistoryPreviews(keys)
     private var historyOpenJob: Job? = null
+    private var olderHistoryJob: Job? = null
     fun open(threadId: String) {
         historyOpenJob?.cancel()
+        olderHistoryJob?.cancel()
         repository.watchThread(threadId)
         repository.markThreadRead(threadId)
         historyOpenJob = viewModelScope.launch {
@@ -345,16 +378,26 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun closeTask() {
         historyOpenJob?.cancel()
+        olderHistoryJob?.cancel()
         historyOpenJob = null
         repository.markActiveThreadRead()
         repository.watchThread(null)
     }
     fun markAllThreadsRead() = repository.markAllThreadsRead()
-    fun older(threadId: String) = viewModelScope.launch {
+    fun older(threadId: String) {
+        if (olderHistoryJob?.isActive == true) return
         val state = historyLoadState.value
-        if (state.loading || (!state.hasMore && state.error == null)) return@launch
-        val before = items.value.firstOrNull()?.order
-        runCatching { repository.loadThread(threadId, before) }.onFailure { reportFailure(it, "更早内容加载失败") }
+        if (state.threadId != threadId || state.loading || (!state.hasMore && state.error == null)) return
+        val before = state.beforeOrder(items.value) ?: return
+        olderHistoryJob = viewModelScope.launch {
+            try {
+                repository.loadOlderThread(threadId, before)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                reportFailure(error, "更早内容加载失败")
+            }
+        }
     }
     fun send(threadId: String, title: String, text: String, attachments: List<AttachmentUpload> = emptyList()): Boolean = runCatching {
         repository.sendInstruction(threadId, title, text, attachments)
@@ -362,21 +405,83 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun queue(threadId: String, title: String, text: String, attachments: List<AttachmentUpload> = emptyList()): Boolean = runCatching {
         repository.queueInstruction(threadId, title, text, attachments)
     }.onFailure { error(it.message ?: "加入待发送失败") }.isSuccess
-    fun removeQueued(threadId: String, instructionId: String) = repository.removeQueuedInstruction(threadId, instructionId)
-    fun steerQueued(threadId: String, instructionId: String) = repository.steerQueuedInstruction(threadId, instructionId)
-    fun steerQueuedAll(threadId: String, instructionIds: List<String>) = repository.steerQueuedInstructions(threadId, instructionIds)
+    val retryingQueuedIds = repository.retryingQueuedIds
+    fun removeQueued(threadId: String, instructionId: String) {
+        runCatching { repository.removeQueuedInstruction(threadId, instructionId) }
+            .onFailure { error(it.message ?: "取消待发送失败") }
+    }
+    fun shellRunner(threadId: String, cwd: String?): ShellRunner = ShellRunner(
+        threadId = threadId,
+        cwd = cwd,
+        computerName = repository.computerNameForThread(threadId),
+        status = { parseShellStatus(repository.shellCommand("shell.status", threadId, JSONObject().put("ask", true))) },
+        check = { command, language ->
+            val result = repository.shellCommand("shell.check", threadId, JSONObject().put("command", command).put("shell", language ?: ""))
+            val list = result.optJSONArray("dangers")
+            (0 until (list?.length() ?: 0)).map { list!!.optString(it) }
+        },
+        run = { requestId, command, language, confirmDanger ->
+            parseShellRun(repository.shellCommand("shell.run", threadId, JSONObject().put("requestId", requestId).put("command", command)
+                .put("shell", language ?: "").put("cwd", cwd ?: "").put("issuedAt", System.currentTimeMillis()).put("confirmDanger", confirmDanger)))
+        },
+        poll = { runId, offset -> parseShellRun(repository.shellCommand("shell.poll", threadId, JSONObject().put("runId", runId).put("offset", offset))) },
+        cancel = { runId -> parseShellRun(repository.shellCommand("shell.cancel", threadId, JSONObject().put("runId", runId))) },
+    )
+
+    fun retryQueued(
+        threadId: String,
+        title: String,
+        instruction: QueuedInstruction,
+        preferQueue: Boolean,
+        onDispatched: () -> Unit = {},
+        replaceDesktopDraft: Boolean = false,
+    ) = viewModelScope.launch {
+        runCatching { repository.retryQueuedInstruction(threadId, title, instruction, preferQueue, replaceDesktopDraft) }
+            .onSuccess { sent -> if (sent) onDispatched() }
+            .onFailure { reportFailure(it, "重新发送失败") }
+    }
+    fun steerQueued(threadId: String, instructionId: String) {
+        runCatching { repository.steerQueuedInstruction(threadId, instructionId) }
+            .onFailure { error(it.message ?: "立即发送失败") }
+    }
+    fun steerQueuedAll(threadId: String, instructionIds: List<String>) {
+        runCatching { repository.steerQueuedInstructions(threadId, instructionIds) }
+            .onFailure { error(it.message ?: "全部立即发送失败") }
+    }
     fun steer(threadId: String, title: String, text: String, attachments: List<AttachmentUpload> = emptyList()): Boolean = runCatching {
         repository.steerInstruction(threadId, title, text, attachments)
     }.onFailure { error(it.message ?: "调整方向失败") }.isSuccess
-    val codexQuestion = repository.codexQuestion
-    fun dismissCodexQuestion() = repository.dismissCodexQuestion()
     private val _codexAnswerDrafts = MutableStateFlow<Map<String, Map<String, String>>>(emptyMap())
     val codexAnswerDrafts: StateFlow<Map<String, Map<String, String>>> = _codexAnswerDrafts
     fun setCodexAnswerDraft(threadId: String, questionId: String, value: String) {
         _codexAnswerDrafts.value = _codexAnswerDrafts.value + (threadId to (_codexAnswerDrafts.value[threadId].orEmpty() + (questionId to value)))
     }
+    val skippedQuestionRevision = repository.skippedQuestionRevision
+    fun skippedQuestionIds(threadId: String) = repository.skippedQuestionIds(threadId)
+    private val _skipping = MutableStateFlow<Set<String>>(emptySet())
+    val skipping: StateFlow<Set<String>> = _skipping
+
+    fun submitQuestionSkips(thread: ThreadSummary, questions: List<CodexQuestion>, decisions: Map<String, String>) {
+        val ids = questions.map { it.id }.toSet()
+        if (ids.any { it in _skipping.value } || questions.any { it.id !in decisions }) return
+        _skipping.value += ids
+        viewModelScope.launch {
+            try {
+                repository.submitQuestionSkips(thread.id, questions, decisions)
+                _codexAnswerDrafts.value += thread.id to (_codexAnswerDrafts.value[thread.id].orEmpty() - ids)
+            } catch (e: Exception) {
+                error(e.message ?: "跳过失败，请检查电脑")
+            } finally {
+                _skipping.value -= ids
+            }
+        }
+    }
     fun answerCodexQuestions(thread: ThreadSummary, questions: List<CodexQuestion>): Boolean {
         val drafts = _codexAnswerDrafts.value[thread.id].orEmpty()
+        if (questions.any { drafts[it.id] == "" }) {
+            submitQuestionSkips(thread, questions, drafts)
+            return true
+        }
         val submitted = submitCodexQuestionAnswers(questions, drafts, repository.queuedInstructions.value[thread.id].orEmpty()) {
             steer(thread.id, thread.title, it)
         }
@@ -389,7 +494,6 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         submitCodexQuestionAnswer(question, answer, repository.queuedInstructions.value[thread.id].orEmpty()) {
             steer(thread.id, thread.title, it)
         }
-    fun openCodexQuestion(threadId: String) = repository.openCodexQuestion(threadId)
     private val _answering = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
     /** Threads whose desktop prompt is being answered from the phone right now. */
     val answering: kotlinx.coroutines.flow.StateFlow<Set<String>> = _answering
@@ -400,6 +504,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val answered: kotlinx.coroutines.flow.StateFlow<Map<String, String>> = _answered
     fun forgetAnswered(threadId: String) { _answered.value = _answered.value - threadId }
     fun answerOnDesktop(threadId: String, requestId: String, choice: String? = null, answers: List<QuestionAnswer>? = null, feedback: String? = null) = viewModelScope.launch {
+        if (threadId in _answering.value || _answered.value[threadId] == requestId) return@launch
         _answering.value = _answering.value + threadId
         _answered.value = _answered.value + (threadId to requestId)
         runCatching { repository.answerDesktopPrompt(threadId, requestId, choice, answers, feedback) }
@@ -438,6 +543,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun rollback(threadId: String) = action("thread.rollback", threadId)
     fun rename(threadId: String, name: String) = runCatching { repository.command("thread.rename", threadId, JSONObject().put("threadId", threadId).put("name", name)) }.onFailure { error(it.message ?: "重命名失败") }
     fun pin(threadId: String, pinned: Boolean) = runCatching { repository.command("thread.pin", threadId, JSONObject().put("threadId", threadId).put("pinned", pinned)) }.onFailure { error(it.message ?: if (pinned) "置顶失败" else "取消置顶失败") }
+    fun reorderPinnedThreads(connectorId: String?, tab: String, move: PinReorderMove) =
+        runCatching { repository.reorderPinnedThreads(connectorId, tab, move) }
+            .onFailure { repository.showMessage("仅保存了手机端顺序：${it.message ?: "电脑端未连接"}") }
     fun pinSelection(changes: List<Pair<String, Boolean>>) {
         changes.forEach { (threadId, pinned) ->
             runCatching { repository.command("thread.pin", threadId, JSONObject().put("threadId", threadId).put("pinned", pinned)) }
@@ -449,12 +557,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun archiveThreads(items: List<ThreadSummary>, archived: Boolean) = viewModelScope.launch {
         if (items.isEmpty()) return@launch
         val verb = if (archived) "归档" else "取消归档"
-        repository.showMessage("正在${verb} ${items.size} 个会话…")
+        repository.showToast("正在${verb} ${items.size} 个会话…")
         val failed = runCatching { repository.archiveThreads(items, archived) }.getOrElse { listOf(it.message ?: "操作失败") }
-        repository.showMessage(if (failed.isEmpty()) "已${verb} ${items.size} 个会话" else "${failed.size} 个没能${verb}：${failed.take(3).joinToString("、")}")
+        if (failed.isEmpty()) repository.showToast("已${verb} ${items.size} 个会话")
+        else repository.showMessage("${failed.size} 个没能${verb}：${failed.take(3).joinToString("、")}")
     }
     fun archive(threadId: String, archived: Boolean, title: String = "") = runCatching { repository.command("thread.archive", threadId, JSONObject().put("threadId", threadId).put("archived", archived).put("title", title)) }.onFailure { error(it.message ?: "操作失败") }
-    internal fun settings(threadId: String, title: String, changes: CodexSettingsChanges) {
+    internal fun settings(threadId: String, title: String, changes: CodexSettingsChanges, driverMode: String? = null) {
         if (changes.isEmpty()) return
         val value = JSONObject()
         changes.permissionMode?.let { value.put("permissionMode", it) }
@@ -467,19 +576,26 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         changes.serviceTier?.let { value.put("serviceTier", it) }
         // Back to standard speed from fast: the connector turns a null tier into Codex's "default".
         if (changes.clearTier) value.put("serviceTier", JSONObject.NULL)
-        runCatching { repository.switchSettings(threadId, JSONObject().put("threadId", threadId).put("title", title).put("settings", value)) }.onFailure { error(it.message ?: "设置失败") }
+        val args = JSONObject().put("threadId", threadId).put("title", title).put("settings", value)
+        driverMode?.let { args.put("driverMode", it) }
+        runCatching { repository.switchSettings(threadId, args) }.onFailure { error(it.message ?: "设置失败") }
             .onSuccess { changes.permissionMode?.let { _threadModes.value = _threadModes.value + (threadId to it) } }
     }
     // Claude Code: model / effort are always sent; "" means the CLI default.
-    fun claudeSettings(threadId: String, title: String, model: String, effort: String, permissionMode: String) {
+    fun claudeSettings(threadId: String, title: String, model: String, effort: String, permissionMode: String, driverMode: String? = null) {
         val value = JSONObject().put("permissionMode", permissionMode).put("model", model).put("effort", effort)
-        runCatching { repository.switchSettings(threadId, JSONObject().put("threadId", threadId).put("title", title).put("settings", value)) }.onFailure { error(it.message ?: "设置失败") }
+        val args = JSONObject().put("threadId", threadId).put("title", title).put("settings", value)
+        driverMode?.let { args.put("driverMode", it) }
+        runCatching { repository.switchSettings(threadId, args) }.onFailure { error(it.message ?: "设置失败") }
             .onSuccess { _threadModes.value = _threadModes.value + (threadId to permissionMode) }
     }
     suspend fun newTaskModels(backend: String) = repository.newTaskModels(backend)
+    suspend fun antigravityProjects() = repository.antigravityProjects()
+    suspend fun antigravityNewTaskModels(refresh: Boolean = false) = repository.antigravityNewTaskModels(refresh)
 
     suspend fun piModels(threadId: String): PiModelChoice = repository.piModels(threadId)
     suspend fun loadClaudeImage(threadId: String, ref: HistoryImageRef): HistoryImage = repository.loadClaudeImage(threadId, ref)
+    suspend fun diskCachedImage(threadId: String, ref: HistoryImageRef): HistoryImage? = repository.diskCachedImage(threadId, ref)
 
     // A computer file (text, image, video …) a reply links to, fetched only
     // after the user confirms, then opened with the phone's app for it.
@@ -487,6 +603,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val computerFile: StateFlow<ComputerFileLoad?> = _computerFile
     private var computerFileJob: Job? = null
     private var computerFileGeneration = 0L
+    private val _backgroundFileTasks = MutableStateFlow<List<BackgroundComputerFileTask>>(emptyList())
+    internal val backgroundFileTasks: StateFlow<List<BackgroundComputerFileTask>> = _backgroundFileTasks
+    private val backgroundFileJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     internal val computerFileTransfers = repository.computerFileTransfers
     internal fun computerFileTransferKey(path: String, threadId: String?): String? = repository.computerFileTransferKey(path, threadId)
     private val requestedInlineVideos = LinkedHashSet<String>()
@@ -510,7 +629,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun askComputerFile(path: String, threadId: String? = currentThreadId()) {
-        if (computerFileTransferKey(path, threadId)?.let { it in computerFileTransfers.value } == true) {
+        val transferKey = computerFileTransferKey(path, threadId)
+        if (transferKey != null && _backgroundFileTasks.value.any { it.key == transferKey }) {
+            activateBackgroundFileTask(transferKey)
+            return
+        }
+        // Tapping the link again while its 省流量 copy comes over in the background shows that progress.
+        if (transferKey != null && _backgroundFileTasks.value.any { it.key == backgroundPreviewKey(transferKey) }) {
+            activateBackgroundFileTask(backgroundPreviewKey(transferKey))
+            return
+        }
+        if (transferKey?.let { it in computerFileTransfers.value } == true) {
             openComputerFile(path, threadId)
             return
         }
@@ -536,6 +665,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openComputerFile(path: String, threadId: String? = currentThreadId(), force: Boolean = false) {
+        computerFileTransferKey(path, threadId)?.let { key ->
+            backgroundFileJobs.remove(key)?.cancel()
+            _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+        }
         val generation = ++computerFileGeneration
         computerFileJob?.cancel()
         _computerFile.value = ComputerFileLoad(path, confirmed = true, threadId = threadId, force = force)
@@ -581,8 +714,160 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     /** Hide the dialog; the repository continues the user's file transfer. */
     fun dismissComputerFile() { ++computerFileGeneration; computerFileJob?.cancel(); _computerFile.value = null }
 
+    /**
+     * Fold the active file download into the corner circular progress bubble.
+     * Multiple files can run concurrently; each gets its own background observer
+     * attached to the shared repository transfer.
+     */
+    fun minimizeComputerFileToBackground() {
+        val load = _computerFile.value
+        if (load == null || !load.confirmed || load.error != null) {
+            dismissComputerFile()
+            return
+        }
+        val base = computerFileTransferKey(load.path, load.threadId) ?: load.path
+        val key = if (load.preview) backgroundPreviewKey(base) else base
+        val title = load.threadId?.let { id -> threads.value.firstOrNull { it.id == id }?.title }
+        val initial = BackgroundComputerFileTask(
+            key = key,
+            path = load.path,
+            name = computerFileName(load.path),
+            threadId = load.threadId,
+            threadTitle = title,
+            force = load.force,
+            preview = load.preview,
+            preparing = load.preparing,
+            received = load.received,
+            total = load.total,
+            bytesPerSecond = load.bytesPerSecond,
+            status = BackgroundFileTaskStatus.DOWNLOADING,
+        )
+        _backgroundFileTasks.value = upsertBackgroundFileTask(_backgroundFileTasks.value, initial)
+        backgroundFileJobs.remove(key)?.cancel()
+        val job = viewModelScope.launch {
+            var baseline = -1L
+            var startedAt = 0L
+            val onProgress: (Long, Long) -> Unit = { received, total ->
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (baseline < 0L) {
+                    baseline = received
+                    startedAt = now
+                }
+                val elapsed = now - startedAt
+                val newBytes = (received - baseline).coerceAtLeast(0L)
+                val speed = if (elapsed >= 1_000L) newBytes * 1_000L / elapsed else 0L
+                _backgroundFileTasks.value = updateBackgroundFileProgress(
+                    _backgroundFileTasks.value,
+                    key = key,
+                    received = received,
+                    total = total,
+                    bytesPerSecond = speed,
+                )
+            }
+            runCatching {
+                if (load.preview) {
+                    // The 720p copy: keep asking the computer until it is made, then fetch it.
+                    loadPlayableComputerVideo(load.path, load.threadId,
+                        preparing = { fraction -> _backgroundFileTasks.value = updateBackgroundFilePreparing(_backgroundFileTasks.value, key, fraction) },
+                        progress = onProgress)
+                } else {
+                    // force = false attaches to the already-running SharedFileTransfers task
+                    // (or returns immediately from cache if it completed just as the user clicked).
+                    repository.fetchComputerFile(load.path, load.threadId, force = false, progress = onProgress)
+                }
+            }.onSuccess { file ->
+                _backgroundFileTasks.value = completeBackgroundFileTask(_backgroundFileTasks.value, key, file)
+                refreshFetchedFiles()
+                repository.showToast("「${initial.name}」已取回，点屏幕边上的绿色圆圈打开")
+            }.onFailure { failure ->
+                if (failure !is kotlinx.coroutines.CancellationException) {
+                    _backgroundFileTasks.value = failBackgroundFileTask(
+                        _backgroundFileTasks.value,
+                        key,
+                        failure.message ?: "取回失败",
+                    )
+                }
+            }
+        }
+        backgroundFileJobs[key] = job
+        job.invokeOnCompletion { backgroundFileJobs.remove(key, job) }
+        dismissComputerFile()
+    }
+
+    /** Re-open a background file task: show live progress if downloading, open the file if completed, or show error+retry if failed. */
+    internal fun activateBackgroundFileTask(key: String) {
+        val task = _backgroundFileTasks.value.firstOrNull { it.key == key } ?: return
+        when (task.status) {
+            BackgroundFileTaskStatus.COMPLETED -> {
+                backgroundFileJobs.remove(key)?.cancel()
+                _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+                val localFile = task.file?.takeIf { it.isFile }
+                if (localFile != null) {
+                    _computerFile.value = null
+                    _computerFileView.value = ComputerFileView(task.path, localFile, task.threadId)
+                } else if (task.preview) {
+                    openComputerVideoPreview(task.path, task.threadId)
+                } else {
+                    openComputerFile(task.path, task.threadId, force = false)
+                }
+            }
+            BackgroundFileTaskStatus.FAILED -> {
+                backgroundFileJobs.remove(key)?.cancel()
+                _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+                ++computerFileGeneration
+                computerFileJob?.cancel()
+                _computerFile.value = ComputerFileLoad(
+                    path = task.path,
+                    confirmed = true,
+                    received = task.received,
+                    total = task.total,
+                    error = task.error ?: "取回失败",
+                    threadId = task.threadId,
+                    force = task.force,
+                    preview = task.preview,
+                )
+            }
+            BackgroundFileTaskStatus.DOWNLOADING -> {
+                backgroundFileJobs.remove(key)?.cancel()
+                _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+                if (task.preview) openComputerVideoPreview(task.path, task.threadId)
+                else openComputerFile(task.path, task.threadId, force = false)
+            }
+        }
+    }
+
+    private val activePreviewPaths = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Cancel an active background download or dismiss a completed/failed corner entry. */
+    internal fun dismissOrCancelBackgroundFileTask(key: String) {
+        val task = _backgroundFileTasks.value.firstOrNull { it.key == key }
+        backgroundFileJobs.remove(key)?.cancel()
+        val baseKey = task?.let { computerFileTransferKey(it.path, it.threadId) } ?: key
+        val previewPath = resolveCancelPreviewPath(activePreviewPaths, baseKey, preview = task?.preview != false)
+        if (task?.status == BackgroundFileTaskStatus.DOWNLOADING) {
+            repository.cancelComputerFileTransfer(previewPath ?: task.path, task.threadId)
+        }
+        _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+    }
+
+    private fun clearBackgroundFileTasks() {
+        backgroundFileJobs.values.forEach { it.cancel() }
+        backgroundFileJobs.clear()
+        activePreviewPaths.clear()
+        _backgroundFileTasks.value = emptyList()
+    }
+
     fun cancelComputerFile() {
-        _computerFile.value?.let { repository.cancelComputerFileTransfer(it.path, it.threadId) }
+        _computerFile.value?.let {
+            val key = computerFileTransferKey(it.path, it.threadId)
+            val previewPath = resolveCancelPreviewPath(activePreviewPaths, key, preview = it.preview)
+            repository.cancelComputerFileTransfer(previewPath ?: it.path, it.threadId)
+            key?.let { k ->
+                val bgKey = backgroundTaskKeyForTransfer(k, it.preview)
+                backgroundFileJobs.remove(bgKey)?.cancel()
+                _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, bgKey)
+            }
+        }
         dismissComputerFile()
     }
 
@@ -593,11 +878,92 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         return file
     }
 
+    /**
+     * What to play for a video on the computer: the original if it is already
+     * on the phone, else the computer's 720p copy (made on request, a tenth of
+     * the size), else the original. Watching 1080p renders whole cost 2.4 GB
+     * and 4.8 GB on 2026-11-23/24.
+     */
+    internal suspend fun loadPlayableComputerVideo(path: String, threadId: String? = currentThreadId(),
+        preparing: (Float) -> Unit = {}, progress: (Long, Long) -> Unit = { _, _ -> }): java.io.File {
+        withContext(Dispatchers.IO) { repository.cachedComputerFile(path, threadId) }?.let { return it }
+        val key = computerFileTransferKey(path, threadId)
+        val previewPath = waitForVideoPreview(path, threadId, preparing)
+        val targetPath = previewPath ?: path
+        if (key != null && previewPath != null) activePreviewPaths[key] = previewPath
+        val file = try {
+            withContext(Dispatchers.IO) { repository.fetchComputerFile(targetPath, threadId, progress = progress) }
+        } finally {
+            if (key != null) activePreviewPaths.remove(key, previewPath)
+        }
+        refreshFetchedFiles()
+        return file
+    }
+
+    /**
+     * The copy's path, or null when the computer says to fetch the original
+     * (small file, no saving, conversion failed, or a connector without
+     * previews). A slow answer or a dropped line is asked again, never taken
+     * as "fetch the original": on 2026-11-25 one 20-second timeout while the
+     * computer was busy converting sent a whole 83 MB render instead.
+     */
+    private suspend fun waitForVideoPreview(path: String, threadId: String?, preparing: (Float) -> Unit): String? {
+        val deadline = android.os.SystemClock.elapsedRealtime() + VIDEO_PREVIEW_WAIT_MS
+        var failures = 0
+        while (true) {
+            val reply = try { repository.videoPreviewStatus(path, threadId) }
+            catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (error: Exception) {
+                if (videoPreviewFailureMeansOriginal(error)) {
+                    android.util.Log.i("KhLink", "computer offers no video preview, fetching the original: ${error.message}")
+                    return null
+                }
+                failures += 1
+                if (failures >= VIDEO_PREVIEW_MAX_TRANSIENT_FAILURES || android.os.SystemClock.elapsedRealtime() > deadline) throw error
+                kotlinx.coroutines.delay(3_000)
+                continue
+            }
+            failures = 0
+            when (reply) {
+                is VideoPreviewReply.Ready -> return reply.path
+                VideoPreviewReply.Original -> return null
+                is VideoPreviewReply.Pending -> {
+                    preparing(reply.progress)
+                    check(android.os.SystemClock.elapsedRealtime() <= deadline) { "电脑压缩视频太久了，可以稍后再试，或选「下载并打开」" }
+                    kotlinx.coroutines.delay(1_500)
+                }
+            }
+        }
+    }
+
+    /** The 省流量播放 choice in the open-file dialog: play the small copy in the viewer. */
+    fun openComputerVideoPreview(path: String, threadId: String? = currentThreadId()) {
+        computerFileTransferKey(path, threadId)?.let { backgroundPreviewKey(it) }?.let { key ->
+            backgroundFileJobs.remove(key)?.cancel()
+            _backgroundFileTasks.value = removeBackgroundFileTask(_backgroundFileTasks.value, key)
+        }
+        val generation = ++computerFileGeneration
+        computerFileJob?.cancel()
+        _computerFile.value = ComputerFileLoad(path, confirmed = true, threadId = threadId, preview = true, preparing = 0f)
+        computerFileJob = viewModelScope.launch {
+            runCatching {
+                loadPlayableComputerVideo(path, threadId,
+                    preparing = { fraction -> if (generation == computerFileGeneration) _computerFile.value = ComputerFileLoad(path, true, threadId = threadId, preview = true, preparing = fraction) },
+                    progress = { received, total -> if (generation == computerFileGeneration) _computerFile.value = ComputerFileLoad(path, true, received, total, threadId = threadId, preview = true) })
+            }.onSuccess { file ->
+                if (generation == computerFileGeneration) { _computerFile.value = null; _computerFileView.value = ComputerFileView(path, file, threadId) }
+            }.onFailure { failure ->
+                if (generation == computerFileGeneration)
+                    _computerFile.value = ComputerFileLoad(path, true, error = if (failure is kotlinx.coroutines.CancellationException) "取回已取消" else failure.message ?: "打开失败", threadId = threadId, preview = true)
+            }
+        }
+    }
+
     internal suspend fun cachedInlineComputerFile(path: String, threadId: String?): java.io.File? =
         withContext(Dispatchers.IO) { repository.cachedComputerFile(path, threadId) }
 
-    internal suspend fun loadMarkdownImage(document: java.io.File, path: String, threadId: String?): java.io.File =
-        withContext(Dispatchers.IO) { repository.fetchMarkdownImage(document, path, threadId) }
+    internal suspend fun loadDocumentResource(document: java.io.File, path: String, threadId: String?): java.io.File =
+        withContext(Dispatchers.IO) { repository.fetchDocumentResource(document, path, threadId) }
 
     // A fetched computer file shown inside the app (Markdown, HTML, text …).
     private val _computerFileView = MutableStateFlow<ComputerFileView?>(null)
@@ -624,7 +990,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         _savingFile.value = true
         viewModelScope.launch {
             runCatching { repository.saveToDownloads(file) }
-                .onSuccess { repository.showMessage("已保存到 $it") }
+                .onSuccess { repository.showToast("已保存到 $it") }
                 .onFailure { error(it.message ?: "保存失败") }
             _savingFile.value = false
         }
@@ -638,7 +1004,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun downloadWebVideo(url: String) {
         _webVideo.value = null
         runCatching { repository.downloadWebFile(url) }
-            .onSuccess { repository.showMessage("开始下载，完成后在 $it") }
+            .onSuccess { repository.showToast("开始下载，完成后在 $it") }
             .onFailure { error(it.message ?: "下载失败") }
     }
     fun cachedClaudeImage(threadId: String, ref: String): HistoryImage? = repository.cachedClaudeImage(threadId, ref)
@@ -657,6 +1023,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun backendCapabilities(threadId: String? = null) { runCatching { repository.command("backends.capabilities", threadId) } }
     val claudeUsage = repository.claudeUsage
     val dshUsage = repository.dshUsage
+    val antigravityUsage = repository.antigravityUsage
     val dshCatalog = repository.dshCatalog
     val hermesCatalog = repository.hermesCatalog
     val antigravityCatalog = repository.antigravityCatalog
@@ -668,11 +1035,18 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshClaudeUsage() { runCatching { repository.command("claude.usage.refresh") } }
     fun setClaudeStatusline(enabled: Boolean) { runCatching { repository.command("claude.statusline.set", args = org.json.JSONObject().put("enabled", enabled)) } }
     fun dshUsage() { runCatching { repository.command("dsh.usage") } }
+    fun antigravityUsage() { runCatching { repository.command("antigravity.usage") } }
+    fun refreshAntigravityUsage() { runCatching { repository.command("antigravity.usage.refresh") } }
     fun loadDshSettings(threadId: String) {
         runCatching { repository.command("thread.settings.read", threadId, JSONObject().put("threadId", threadId)) }
     }
     fun loadDshPending(threadId: String) = repository.loadDshPending(threadId)
     fun answerDsh(threadId: String, option: String) = repository.answerDsh(threadId, option)
+    val modelRoute: StateFlow<ModelRouteState> = repository.modelRoute
+    fun readModelRoute(threadId: String) { viewModelScope.launch { repository.readModelRoute(threadId) } }
+    fun checkModelRoute(threadId: String, model: String?, effort: String?) {
+        viewModelScope.launch { repository.checkModelRoute(threadId, model, effort) }
+    }
     fun dshSettings(threadId: String, model: String, effort: String, permissionMode: String = "") {
         runCatching {
             val args = JSONObject().put("threadId", threadId).put("model", model).put("effort", effort)
@@ -688,9 +1062,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun download(path: String) = viewModelScope.launch { runCatching { repository.download(path) }.onFailure { error(it.message ?: "下载失败") } }
     fun upload(uri: android.net.Uri, threadId: String) = viewModelScope.launch {
         runCatching { repository.upload(uri, threadId) }
+            .onFailure { if (it !is kotlinx.coroutines.CancellationException) error(it.message ?: "附件上传失败") }
     }
     fun uploadImages(uris: List<android.net.Uri>, threadId: String) = viewModelScope.launch {
-        uris.forEach { uri -> runCatching { repository.upload(repository.compressImage(uri), threadId) } }
+        uris.forEach { uri ->
+            runCatching { repository.upload(repository.compressImage(uri), threadId) }
+                .onFailure { if (it !is kotlinx.coroutines.CancellationException) error(it.message ?: "图片上传失败") }
+        }
     }
     fun removeAttachment(threadId: String, id: String) = repository.removeAttachment(threadId, id)
     fun clearAttachments(threadId: String) = repository.clearAttachments(threadId)
@@ -705,10 +1083,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun currentDeviceId(): String = repository.currentDeviceId()
     fun revokeDevice(id: String) = viewModelScope.launch { runCatching { repository.revokeDevice(id) }.onFailure { error(it.message ?: "撤销失败") } }
     fun changePassword(value: String) = viewModelScope.launch { runCatching { repository.changePassword(value.toCharArray()) }.onFailure { error(it.message ?: "修改密码失败") } }
-    fun approve(value: Boolean, rpcId: String? = null, threadId: String? = null, forSession: Boolean = false) = repository.resolveApproval(value, rpcId, threadId, forSession)
+    fun approve(value: Boolean, rpcId: String? = null, threadId: String? = null, forSession: Boolean = false, always: Boolean = false) = repository.resolveApproval(value, rpcId, threadId, forSession, always)
     fun approve(answers: Map<String, UserInputAnswer>, rpcId: String? = null, threadId: String? = null) = repository.resolveApproval(answers, rpcId, threadId)
     fun clearMessage() = repository.clearMessage()
     fun showMessage(value: String) = repository.showMessage(value)
+    val toast = repository.toast
+    fun showToast(value: String) = repository.showToast(value)
+    fun clearToast(id: Long) = repository.clearToast(id)
     fun dismissUpdate() = repository.dismissUpdate()
     fun postponeUpdate() = repository.postponeUpdate()
     fun skipUpdate() = repository.skipUpdate()
@@ -737,7 +1118,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun installDownloadedUpdate() = repository.installDownloadedUpdate()
     fun checkForUpdate(manual: Boolean = false) = viewModelScope.launch {
         runCatching { repository.checkForUpdate(manual = manual) }
-            .onSuccess { if (manual && it == null) repository.showMessage("当前已是最新版") }
+            .onSuccess { if (manual && it == null) repository.showToast("当前已是最新版") }
             .onSuccess { found -> if (!manual && found != null) repository.prepareUpdateInBackground(found) }
             .onFailure { if (manual) error(it.message ?: "检查更新失败") }
     }
@@ -752,5 +1133,20 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             error(userFacingUiError(cause, fallback))
         }
     }
-    private fun startService() = ContextCompat.startForegroundService(getApplication(), Intent(getApplication(), BridgeService::class.java))
+    fun ensureReminderService() {
+        if (_authenticated.value && repository.threadNotificationSink == null) startService()
+    }
+
+    private fun startService() {
+        // A scripted demo is "authenticated" to show Home, but has no real
+        // connection to keep alive. Notification tests start the service explicitly.
+        if (BuildConfig.DEMO) return
+        // Session restoration can finish after Home, when Android may deny
+        // starting a foreground service. Retry on resume without losing login.
+        try {
+            ContextCompat.startForegroundService(getApplication(), Intent(getApplication(), BridgeService::class.java))
+        } catch (e: IllegalStateException) {
+            android.util.Log.w("FengzhuBridge", "Reminder service start deferred until foreground", e)
+        }
+    }
 }

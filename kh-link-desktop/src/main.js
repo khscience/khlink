@@ -1,6 +1,11 @@
 const invoke = window.__TAURI__.core.invoke;
 let desktopState = null;
 let accountData = null;
+window.khWorkbenchOwner = () => {
+  if (!desktopState?.deviceId) return '';
+  const account = desktopState.profile?.khQuantSubject || (desktopState.connectionMode === 'direct' ? 'direct' : '');
+  return account ? JSON.stringify([desktopState.server, desktopState.deviceId, account]) : '';
+};
 let loginTimer = null;
 let loginBusy = false;
 let loginEpoch = 0;
@@ -21,6 +26,7 @@ let usageTimer = null;
 let updateInfo = null;
 let updateBusy = false;
 let updateBusyKind = null;
+let updateProgressText = '';
 let updateCheckBusy = false;
 let updateCheckStartedAt = 0;
 let updateCheckFailed = false;
@@ -124,11 +130,14 @@ function renderAccount() {
   $('account-name').textContent = name;
   $('nav-account-name').textContent = name;
   $('account-summary-name').textContent = name;
+  $('settings-account-name').textContent = name;
+  $('settings-avatar').textContent = $('avatar').textContent;
   $('account-subject').textContent = model.authenticated ? `账号 ID ${profile.khQuantSubject || ''}` : '登录后可使用账户连接';
   const detail = model.direct ? (model.authenticated ? '登录信息已保留，直连期间暂停账户服务。' : '当前为二维码直连，无需账户。') :
     model.authenticated ? '手机登录同一 khLink 账号即可连接。' : model.online ? '后台连接继续运行，登录后管理账户与设备。' : '账户连接需要登录；二维码直连可直接使用。';
   $('account-summary-detail').textContent = detail;
   $('sheet-account-status').textContent = detail;
+  $('settings-account-detail').textContent = detail;
   show('header-login-button', !model.authenticated || model.loginRequired);
   show('sheet-login-button', !model.authenticated || model.loginRequired);
   show('logout-button', model.authenticated);
@@ -156,10 +165,9 @@ function renderConnector() {
   const { direct, online } = model;
   const version = String(connector.version || '未知版本');
   const refreshError = connector.desktopRefresh?.lastError;
-  const wasOnline = $('connector-dot').classList.contains('online');
-  $('connector-dot').classList.toggle('online', online);
-  $('connection-strip').classList.toggle('online', online);
-  $('connector-title').textContent = model.title;
+  const strip = $('connection-strip');
+  const wasOnline = strip.classList.contains('online');
+  strip.classList.toggle('online', online);
   $('connection-heading').textContent = model.title;
   $('connection-mode-label').textContent = direct ? '二维码直连' : '账户连接';
   $('transport-diagnostic').textContent = direct ? '二维码直连' : '账户连接';
@@ -167,7 +175,10 @@ function renderConnector() {
   $('refresh-button').textContent = model.action;
   $('connector-detail').textContent = direct ? (online ? '消息、历史和文件通过两端加密通道传输。' : model.running ? '本机后台已准备好，配对手机后开始直连。' : '点击“配对手机”准备本机后台。') :
     model.loginRequired ? (online ? '手机后台连接仍在运行，登录桌面账户后可管理账户与设备。' : '请登录 khLink 账号，手机也使用同一账号。') : online ? (refreshError ? `桌面刷新异常：${refreshError}` : '电脑已连接账户服务，手机可同步和控制工作区。') : model.waitingForKey ? waitingForKeyDetail() : '点击“重新连接”恢复账户连接。';
-  $('connector-diagnostic').textContent = model.running ? `运行中 · v${version}` : '未运行';
+  $('connector-diagnostic').textContent = model.running
+    ? (desktopState?.engineMode === 'bundled' ? `运行中 · 内置 v${version}` : `运行中 · v${version}`)
+    : '未运行';
+  $('settings-engine-status').textContent = $('connector-diagnostic').textContent;
   $('relay-diagnostic').textContent = direct ? '直连期间停用' : online ? '已连接' : model.loginRequired ? '需要登录' : '等待连接';
   $('account-mode-button').setAttribute('aria-pressed', String(!direct));
   $('direct-button').setAttribute('aria-pressed', String(direct));
@@ -179,6 +190,9 @@ function renderConnector() {
   $('direct-server-button').textContent = model.authenticated ? '恢复账户连接' : '登录并使用账户连接';
   $('autostart-toggle').checked = desktopState?.autostart || false;
   $('sheet-autostart-toggle').checked = desktopState?.autostart || false;
+  const notifyOn = desktopState?.desktopNotifications !== false;
+  $('notifications-toggle').checked = notifyOn;
+  $('sheet-notifications-toggle').checked = notifyOn;
   if (direct) {
     setDeviceText($('device-count'), online ? '1 台手机' : '等待手机');
     showDeviceMessage(online ? '手机已通过加密通道直连，可在手机端操作工作区。' : '生成二维码，连接你的手机。');
@@ -191,38 +205,64 @@ function renderConnector() {
   if (wasOnline !== online) animateStatusChange();
 }
 
-// The combined installer's connector updates itself from the signed manifest;
-// a newer desktop console is offered as a download.
+// Unified update flow: when a newer desktop installer is available (even if
+// the bundled engine also moved ahead), offer ONE combined update because the
+// installer already ships the latest embedded engine. When only the bundled
+// engine has a hotfix, apply it seamlessly in-app without reinstalling.
 function renderUpdate() {
-  const connector = updateInfo?.bundled && updateInfo.available;
-  const desktop = updateInfo?.desktop?.available && updateInfo.desktop.url;
+  const connector = Boolean(updateInfo?.bundled && updateInfo.available);
+  const desktop = Boolean(updateInfo?.desktop?.available && updateInfo.desktop.url);
   show('update-row', Boolean(connector || desktop || updateBusy));
   // What the offered version changes, from the signed manifest.
-  const notes = updateNotes(connector ? updateInfo.notes : desktop ? updateInfo.desktop.notes : '');
+  const notes = desktop && connector
+    ? mergeUpdateNotes(updateInfo.desktop.notes, updateInfo.notes)
+    : updateNotes(desktop ? updateInfo.desktop.notes : connector ? updateInfo.notes : '');
   // Several versions: each starts with a "【version】" line, shown as a heading.
   $('update-notes').replaceChildren(...notes.map((line) => {
     const version = line.match(/^【(.+)】$/);
     return Object.assign(document.createElement('li'), version ? { textContent: version[1], className: 'update-version' } : { textContent: line });
   }));
   show('update-notes', !updateBusy && notes.length > 0);
+  show('update-details', !updateBusy && notes.length > 0);
   if (updateBusy) {
-    $('update-label').textContent = updateBusyKind === 'desktop' ? '正在下载并校验桌面安装包…' : '正在更新连接器…';
+    $('update-label').textContent = updateBusyKind === 'desktop'
+      ? (updateProgressText || '正在下载并校验桌面端更新…')
+      : '正在热更新内置引擎…';
     $('update-button').disabled = true;
     return;
   }
   $('update-button').disabled = false;
-  if (connector) {
-    $('update-label').textContent = `连接器 ${updateInfo.installed} → ${updateInfo.latest}`;
+  if (desktop && connector) {
+    $('update-label').textContent = updateInfo.desktop.current
+      ? `khLink 有完整更新 · ${updateInfo.desktop.current} → ${updateInfo.desktop.latest}（含内置引擎 ${updateInfo.latest}）`
+      : `khLink ${updateInfo.desktop.latest} 完整更新可用`;
     $('update-button').textContent = '更新';
   } else if (desktop) {
-    $('update-label').textContent = `桌面端 ${updateInfo.desktop.latest} 可下载`;
-    $('update-button').textContent = '下载';
+    $('update-label').textContent = updateInfo.desktop.current
+      ? `桌面端有更新 · ${updateInfo.desktop.current} → ${updateInfo.desktop.latest}`
+      : `桌面端 ${updateInfo.desktop.latest} 可更新`;
+    $('update-button').textContent = '更新';
+  } else if (connector) {
+    $('update-label').textContent = `khLink 内置引擎有热更新 · ${updateInfo.installed} → ${updateInfo.latest}`;
+    $('update-button').textContent = '更新';
   }
   if (updateCheckFailed && (connector || desktop)) $('update-label').textContent += '（上次结果，检查失败）';
 }
 
 function updateNotes(text) {
   return String(text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 120);
+}
+
+function mergeUpdateNotes(primary, secondary) {
+  const seen = new Set();
+  const merged = [];
+  for (const line of [...updateNotes(primary), ...updateNotes(secondary)]) {
+    if (seen.has(line)) continue;
+    seen.add(line);
+    merged.push(line);
+    if (merged.length >= 120) break;
+  }
+  return merged;
 }
 
 async function checkUpdates(manual = false) {
@@ -232,8 +272,11 @@ async function checkUpdates(manual = false) {
   }
   updateCheckBusy = true;
   updateCheckStartedAt = Date.now();
-  $('check-updates-button').disabled = true;
-  $('check-updates-button').textContent = '正在检查…';
+  const controls = ['check-updates-button', 'settings-check-updates'].map($);
+  for (const button of controls) {
+    button.disabled = true;
+    button.textContent = '正在检查…';
+  }
   try {
     updateInfo = await invoke('connector_update_check');
     updateCheckFailed = false;
@@ -244,28 +287,65 @@ async function checkUpdates(manual = false) {
     if (manual) toast('检查更新失败，请检查网络后重试');
   } finally {
     updateCheckBusy = false;
-    $('check-updates-button').disabled = false;
-    $('check-updates-button').textContent = '检查更新';
+    for (const button of controls) {
+      button.disabled = false;
+      button.textContent = '检查更新';
+    }
     renderUpdate();
   }
 }
 
+function handleDesktopUpdateProgress(payload) {
+  if (!updateBusy || updateBusyKind !== 'desktop' || !payload) return;
+  if (payload.stage === 'downloading') {
+    updateProgressText = typeof payload.percent === 'number'
+      ? `正在下载桌面端更新… ${payload.percent}%`
+      : '正在下载并校验桌面端更新…';
+  } else if (payload.stage === 'launching') {
+    updateProgressText = '校验通过，正在启动自动覆盖安装…';
+  }
+  renderUpdate();
+}
+
+window.__TAURI__?.event?.listen?.('desktop-update-progress', (event) => {
+  handleDesktopUpdateProgress(event?.payload);
+});
+
+window.__TAURI__?.event?.listen?.('engine-ready', async () => {
+  try {
+    applyDesktopState(await invoke('get_state'));
+  } catch { /* next poll will recover */ }
+});
+
 async function runUpdate() {
   if (updateBusy || !updateInfo) return;
-  if (!(updateInfo.bundled && updateInfo.available)) {
+  const desktopAvailable = Boolean(updateInfo.desktop?.available && updateInfo.desktop?.url);
+  if (desktopAvailable || !(updateInfo.bundled && updateInfo.available)) {
     if (!updateInfo.desktop?.url) return;
     updateBusy = true;
     updateBusyKind = 'desktop';
+    updateProgressText = '正在下载并校验桌面端更新…';
     renderUpdate();
+    let started = false;
     try {
-      const result = await invoke('desktop_update_download');
-      toast(`安装包已下载到系统下载文件夹：${result.fileName}`);
+      const result = await invoke('desktop_update_apply');
+      if (result?.started) {
+        started = true;
+        updateProgressText = '正在自动覆盖安装，完成后将自动重启 khLink…';
+        renderUpdate();
+        toast(`已启动 ${result.version || updateInfo.desktop.latest} 自动覆盖安装，完成后将自动重启 khLink`);
+      } else {
+        toast('khLink 已是最新版本');
+      }
     } catch (error) {
       toast(String(error));
     } finally {
-      updateBusy = false;
-      updateBusyKind = null;
-      renderUpdate();
+      if (!started) {
+        updateBusy = false;
+        updateBusyKind = null;
+        updateProgressText = '';
+        renderUpdate();
+      }
     }
     return;
   }
@@ -274,7 +354,7 @@ async function runUpdate() {
   renderUpdate();
   try {
     const result = await invoke('connector_update_apply');
-    toast(result.updated ? `连接器已更新到 ${result.installed}` : '连接器已是最新版本');
+    toast(result.updated ? `内置引擎已热更新到 ${result.installed}` : '内置引擎已是最新版本');
   } catch (error) {
     toast(String(error));
   } finally {
@@ -285,11 +365,13 @@ async function runUpdate() {
 }
 
 let sharedKeyCheckedAt = 0;
+let pollConnectorNow = null;
 
 function startConnectorPolling() {
   if (connectorTimer) return;
-  const poll = async () => {
+  const poll = async (force = false) => {
     if (connectorPollBusy) return;
+    if (!force && document.hidden && !desktopState?.awaitingSharedKey) return;
     connectorPollBusy = true;
     try {
       applyDesktopState(await invoke('get_state'));
@@ -310,8 +392,9 @@ function startConnectorPolling() {
       connectorPollBusy = false;
     }
   };
+  pollConnectorNow = () => poll(true);
   connectorTimer = setInterval(poll, 4_000);
-  poll();
+  poll(true);
 }
 
 async function refreshConnector() {
@@ -327,10 +410,31 @@ async function refreshConnector() {
     applyDesktopState(await invoke('get_state'));
   } catch (error) {
     if (/401|revoked|尚未登录/i.test(String(error))) { await load(); openLogin('登录已过期，请重新授权。'); }
-    else toast(`连接器启动失败：${error}`);
+    else toast(`后台引擎启动失败：${error}`);
   } finally {
     button.disabled = false;
     renderConnector();
+  }
+}
+
+let restartEngineBusy = false;
+
+async function restartEngine() {
+  if (restartEngineBusy) return;
+  restartEngineBusy = true;
+  const button = $('restart-engine-button');
+  button.disabled = true;
+  button.textContent = '正在重启…';
+  try {
+    const result = await invoke('restart_engine');
+    applyDesktopState(await invoke('get_state'));
+    toast(result?.running ? '内置后台引擎已重启并上线' : '已触发引擎重启，正在等待上线');
+  } catch (error) {
+    toast(`重启后台引擎失败：${error}`);
+  } finally {
+    restartEngineBusy = false;
+    button.disabled = false;
+    button.textContent = '重启后台引擎';
   }
 }
 
@@ -469,7 +573,7 @@ function renderDevices(devices) {
     record.device = device;
     setDeviceText(record.icon, type === 'android' ? 'M' : 'C');
     setDeviceText(record.strong, device.name);
-    const typeLabel = type === 'android' ? 'Android 手机' : type === 'connector' ? '电脑连接器' : '桌面客户端';
+    const typeLabel = type === 'android' ? 'Android 手机' : type === 'connector' ? '电脑（khLink）' : '桌面端';
     const shortId = String(device.id || '').slice(-6);
     setDeviceText(record.detail, `${typeLabel} · ${device.online === true ? '在线' : '已绑定'}${shortId ? ` · ${shortId}` : ''}`);
     if (target.children[index] !== record.row) target.insertBefore(record.row, target.children[index] || null);
@@ -488,15 +592,12 @@ function renderUsage(usageData) {
   const output = formatTokens(values.outputTokens);
   const reasoning = formatTokens(values.reasoningOutputTokens);
   const cache = formatTokens(values.cachedInputTokens);
-  ['usage-total', 'dashboard-usage-total'].forEach((id) => { if ($(id)) $(id).textContent = total; });
-  ['usage-input', 'dashboard-usage-input'].forEach((id) => { if ($(id)) $(id).textContent = input; });
-  ['usage-output', 'dashboard-usage-output'].forEach((id) => { if ($(id)) $(id).textContent = output; });
-  ['usage-reasoning', 'dashboard-usage-reasoning'].forEach((id) => { if ($(id)) $(id).textContent = reasoning; });
-  ['usage-cache', 'dashboard-usage-cache'].forEach((id) => { if ($(id)) $(id).textContent = cache; });
-  if ($('usage-sessions')) $('usage-sessions').textContent = `${formatTokens(values.sessionCount)} 个会话`;
-  const updated = Number(values.updatedAt || 0);
-  const label = updated ? `更新于 ${new Date(updated).toLocaleTimeString('zh-CN', { hour12: false })}` : '暂无数据';
-  if ($('usage-updated-dashboard')) $('usage-updated-dashboard').textContent = label;
+  $('usage-total').textContent = total;
+  $('usage-input').textContent = input;
+  $('usage-output').textContent = output;
+  $('usage-reasoning').textContent = reasoning;
+  $('usage-cache').textContent = cache;
+  $('usage-sessions').textContent = `${formatTokens(values.sessionCount)} 个会话`;
   // No Codex session on this PC (Codex not installed or never used): the
   // usage cards would only show zeros, so leave them out.
   const none = usageData && Number(values.updatedAt || 0) > 0 && !Number(values.sessionCount || 0);
@@ -509,7 +610,7 @@ function refreshWhenVisible() {
   if (document.hidden) return;
   if (Date.now() - updateCheckStartedAt >= UPDATE_FOCUS_CHECK_INTERVAL_MS) checkUpdates();
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadUsage(); refreshWhenVisible(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollConnectorNow?.(); loadUsage(); refreshWhenVisible(); } });
 window.addEventListener('focus', refreshWhenVisible);
 
 async function loadUsage() {
@@ -532,7 +633,15 @@ function renderDiagnostics(data) {
   (data?.checks || []).forEach((check) => {
     const row = document.createElement('div');
     row.className = `diagnostic-check ${check.ok ? 'ok' : 'bad'}`;
-    row.innerHTML = `<span>${check.ok ? '✓' : '!'}</span><div><strong>${check.name}</strong><small>${check.message}</small></div>`;
+    const icon = document.createElement('span');
+    icon.textContent = check.ok ? '✓' : '!';
+    const body = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = String(check.name ?? '');
+    const msg = document.createElement('small');
+    msg.textContent = String(check.message ?? '');
+    body.append(title, msg);
+    row.append(icon, body);
     checks.append(row);
   });
   const entries = $('diagnostic-log');
@@ -541,9 +650,14 @@ function renderDiagnostics(data) {
   if (!list.length) entries.textContent = '暂时没有异常记录';
   list.forEach((entry) => {
     const row = document.createElement('div');
-    row.className = `diagnostic-entry ${entry.level || 'info'}`;
+    const level = ['info', 'warn', 'error'].includes(entry.level) ? entry.level : 'info';
+    row.className = `diagnostic-entry ${level}`;
     const at = entry.at ? new Date(Number(entry.at)).toLocaleString('zh-CN', { hour12: false }) : '';
-    row.innerHTML = `<time>${at}</time><span>${entry.message || entry.kind || '连接状态变化'}</span>`;
+    const timeEl = document.createElement('time');
+    timeEl.textContent = at;
+    const textEl = document.createElement('span');
+    textEl.textContent = String(entry.message || entry.kind || '连接状态变化');
+    row.append(timeEl, textEl);
     entries.append(row);
   });
 }
@@ -640,6 +754,7 @@ async function createPairing() {
     pairing = await invoke('create_pairing');
     $('qr-code').innerHTML = pairing.qrSvg;
     $('pairing-status').textContent = '等待手机扫描';
+    $('confirm-pairing').disabled = false;
     show('pairing-request', false);
     show('pairing-dialog');
     animateReveal('pairing-dialog', '.pairing-dialog');
@@ -655,6 +770,7 @@ function closePairingDialog() {
   pairingTimer = null;
   pairingPollBusy = false;
   pairing = null;
+  $('confirm-pairing').disabled = false;
   show('pairing-request', false);
   show('pairing-dialog', false);
 }
@@ -667,9 +783,11 @@ async function updatePairing() {
     $('pairing-status').textContent = '二维码已失效，请重新生成';
     return;
   }
+  const requestedId = pairing.id;
   pairingPollBusy = true;
   try {
-    const status = await invoke('pairing_status', { id: pairing.id });
+    const status = await invoke('pairing_status', { id: requestedId });
+    if (!pairing || pairing.id !== requestedId) return;
     if (status.status === 'pending') {
       $('pairing-device').textContent = status.deviceName || 'Android 手机';
       const wasHidden = $('pairing-request').classList.contains('hidden');
@@ -680,7 +798,9 @@ async function updatePairing() {
       $('pairing-status').textContent = status.status === 'consumed' ? '手机已完成绑定' : '已确认，等待手机完成';
       if (status.status === 'consumed') { closePairingDialog(); await loadAccount(); }
     }
-  } catch (error) { $('pairing-status').textContent = String(error); }
+  } catch (error) {
+    if (pairing && pairing.id === requestedId) $('pairing-status').textContent = String(error);
+  }
   finally { pairingPollBusy = false; }
 }
 
@@ -702,11 +822,26 @@ async function setAutostart(enabled) {
   }
 }
 
+async function setNotifications(enabled) {
+  try {
+    const value = await invoke('set_notifications', { enabled });
+    if (desktopState) desktopState.desktopNotifications = value;
+    $('notifications-toggle').checked = value;
+    $('sheet-notifications-toggle').checked = value;
+  } catch (error) {
+    const fallback = desktopState?.desktopNotifications !== false;
+    $('notifications-toggle').checked = fallback;
+    $('sheet-notifications-toggle').checked = fallback;
+    toast(String(error));
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   // The version comes from the app itself (tauri.conf.json), so it never goes stale.
   window.__TAURI__.app.getVersion().then((version) => {
     $('desktop-version').textContent = version;
     $('desktop-version-footer').textContent = version;
+    $('settings-desktop-version').textContent = '版本 ' + version;
   }).catch(() => {});
   $('login-button').addEventListener('click', beginLogin);
   $('header-login-button').addEventListener('click', () => openLogin());
@@ -716,13 +851,17 @@ document.addEventListener('DOMContentLoaded', () => {
   for (const id of ['account-mode-button', 'account-connect-button', 'sheet-account-connect', 'direct-server-button']) $(id).addEventListener('click', useAccountConnection);
   $('refresh-button').addEventListener('click', refreshConnector);
   $('diagnostics-button').addEventListener('click', loadDiagnostics);
+  $('settings-diagnostics').addEventListener('click', loadDiagnostics);
   $('diagnostic-refresh').addEventListener('click', loadDiagnostics);
   $('diagnostic-clear').addEventListener('click', async () => {
     try { await invoke('clear_diagnostics'); await loadDiagnostics(); toast('诊断日志已清空'); }
     catch (error) { toast(String(error)); }
   });
   $('pair-button').addEventListener('click', createPairing);
-  $('account-button').addEventListener('click', () => { show('account-sheet'); animateReveal('account-sheet', '.sheet'); });
+  for (const id of ['account-button', 'settings-manage-account']) $(id).addEventListener('click', () => {
+    show('account-sheet');
+    animateReveal('account-sheet', '.sheet');
+  });
   $('sheet-devices').addEventListener('click', () => {
     show('account-sheet', false);
     window.KhProfiles?.navigate('remote');
@@ -733,7 +872,8 @@ document.addEventListener('DOMContentLoaded', () => {
     button.disabled = true;
     $('pairing-status').textContent = '正在确认设备';
     try { await invoke('confirm_pairing', { id: pairing.id }); show('pairing-request', false); $('pairing-status').textContent = '已确认，等待手机完成绑定'; }
-    catch (error) { toast(String(error)); button.disabled = false; }
+    catch (error) { toast(String(error)); }
+    finally { button.disabled = false; }
   });
   $('logout-button').addEventListener('click', async () => {
     try { await closeLogin(); await invoke('logout'); accountEpoch++; accountData = null; show('account-sheet', false); await load(); }
@@ -741,12 +881,31 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('update-button').addEventListener('click', runUpdate);
   $('check-updates-button').addEventListener('click', () => checkUpdates(true));
+  $('settings-check-updates').addEventListener('click', () => checkUpdates(true));
+  $('restart-engine-button').addEventListener('click', restartEngine);
   $('autostart-toggle').addEventListener('change', (event) => setAutostart(event.target.checked));
   $('sheet-autostart-toggle').addEventListener('change', (event) => setAutostart(event.target.checked));
+  $('notifications-toggle').addEventListener('change', (event) => setNotifications(event.target.checked));
+  $('sheet-notifications-toggle').addEventListener('change', (event) => setNotifications(event.target.checked));
   document.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => {
     if (button.dataset.close === 'pairing-dialog') closePairingDialog();
     else show(button.dataset.close, false);
   }));
+  for (const id of ['account-sheet', 'diagnostics-dialog', 'chrome-help-dialog', 'phone-shell-sheet']) {
+    const overlay = $(id);
+    overlay?.addEventListener('click', (event) => {
+      if (event.target === overlay) show(id, false);
+    });
+  }
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    if (!$('login-view').classList.contains('hidden')) { event.stopImmediatePropagation?.(); closeLogin(); return; }
+    if (!$('pairing-dialog').classList.contains('hidden')) { event.stopImmediatePropagation?.(); closePairingDialog(); return; }
+    if (!$('direct-dialog').classList.contains('hidden')) { event.stopImmediatePropagation?.(); if (typeof closeDirect === 'function') closeDirect(); else show('direct-dialog', false); return; }
+    for (const id of ['phone-shell-sheet', 'diagnostics-dialog', 'account-sheet', 'chrome-help-dialog']) {
+      if (!$(id).classList.contains('hidden')) { event.stopImmediatePropagation?.(); show(id, false); return; }
+    }
+  });
   document.querySelectorAll('[data-url]').forEach((button) => button.addEventListener('click', () => invoke('open_external', { url: button.dataset.url }).catch((error) => toast(String(error)))));
   load();
   checkUpdates();

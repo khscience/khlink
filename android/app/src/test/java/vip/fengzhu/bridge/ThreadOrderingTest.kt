@@ -7,6 +7,34 @@ import org.junit.Test
 
 class ThreadOrderingTest {
     @Test
+    fun sendingChatsLeadImmediatelyInSendOrderWithoutChangingDesktopStatusOrPins() {
+        val rows = listOf(thread("running", 50, status = "running"), thread("pin", 20, pinned = true),
+            thread("waiting", 30, status = "waiting"), thread("idle", 1))
+        val sends = mapOf("idle" to 100L, "pin" to 90L)
+        val highlights = recentThreadHighlights(rows, 110, sends)
+        assertEquals(listOf("idle", "pin", "waiting", "running"), highlights.map { it.id })
+        assertEquals(highlights, wechatListOrder(rows, highlights))
+        assertEquals("completed", rows.last().status)
+        assertEquals(listOf("waiting", "running"), recentThreadHighlights(rows, 110).map { it.id })
+    }
+
+    @Test
+    fun onlyAnOutstandingInlineMobileMessageMarksTheListAsSending() {
+        val item = QueuedInstruction("m", "你好", 100L, state = "sending", sentAt = 100, blocking = false)
+        fun latest(vararg items: QueuedInstruction, now: Long = 200L) =
+            latestInlineSendAt(items.toList(), "claude", "running", now)
+        assertEquals(105L, latest(item, item.copy(id = "n", sentAt = 105)))
+        assertEquals(100L, latest(item.copy(sentAt = 0)))
+        val behind = item.copy(state = "desktop_queued", blocking = true)
+        assertEquals(100L, latest(behind))
+        assertEquals(null, latest(behind, now = 100 + QUEUE_SETTLE_MS))
+        assertEquals(null, latest(behind.copy(queueRequested = true), behind.copy(origin = "desktop")))
+        for (state in listOf("started", "steered", "completed", "failed", "uncertain", "cancelled")) {
+            assertEquals(null, latest(item.copy(state = state)))
+            assertEquals(100L, latest(item, item.copy(id = "other", state = state)))
+        }
+    }
+    @Test
     fun unknownExecutionNeverAppearsAsFinishedOrGetsAFinishedHighlight() {
         val now = 1_800_000_000_000L
         val unseen = thread("uncertain", now - 1000, unread = true).copy(phoneReadAt = now - 2000)
@@ -52,6 +80,7 @@ class ThreadOrderingTest {
         assertEquals(listOf("completed-pin", "running-pin"), homePinnedThreads(rows, recentIds, "codex").map { it.id })
         assertEquals(listOf("completed-pin", "running-pin"), homePinnedThreads(rows, emptySet(), "codex").map { it.id })
         assertEquals(listOf("completed-pin", "running-pin"), homePinnedThreads(rows, recentIds, "claude").map { it.id })
+        assertEquals(listOf("completed-pin", "running-pin"), homePinnedThreads(rows, recentIds, "antigravity").map { it.id })
         assertEquals(emptyList<String>(), homePinnedThreads(rows, recentIds, "pi").map { it.id })
         assertEquals(listOf("running-pin"), homePinnedThreads(rows.map {
             if (it.id == "completed-pin") it.copy(pinned = false, pinOrder = -1) else it
@@ -100,6 +129,21 @@ class ThreadOrderingTest {
         assertEquals(false, corrected[0].pinned)
         assertEquals(-1, corrected[0].pinOrder)
         assertEquals(listOf("c-12", "c-01"), sortPinnedThreadSummaries(corrected.filter { it.backend == "claude" }).map { it.id })
+        assertEquals(rows[3], corrected[3])
+    }
+
+    @Test
+    fun antigravityDesktopSnapshotSetsOrderAndDropsRemovedPinsWithoutTouchingOthers() {
+        val rows = listOf(
+            thread("removed", 1, pinned = true, pinOrder = 0).copy(backend = "antigravity"),
+            thread("ag-2", 2, pinned = false, pinOrder = -1).copy(backend = "antigravity"),
+            thread("ag-1", 3, pinned = false, pinOrder = -1).copy(backend = "antigravity"),
+            thread("codex", 4, pinned = true, pinOrder = 0),
+        )
+        val corrected = withDesktopPins(rows, mapOf("desktop" to listOf("ag-1", "ag-2")), "antigravity")
+        assertEquals(false, corrected[0].pinned)
+        assertEquals(-1, corrected[0].pinOrder)
+        assertEquals(listOf("ag-1", "ag-2"), sortPinnedThreadSummaries(corrected.filter { it.backend == "antigravity" }).map { it.id })
         assertEquals(rows[3], corrected[3])
     }
 

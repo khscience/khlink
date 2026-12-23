@@ -2,6 +2,13 @@
 
 package vip.fengzhu.bridge
 
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.SeekableTransitionState
@@ -64,6 +71,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -89,6 +97,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Person
@@ -103,6 +113,7 @@ import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -127,6 +138,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ChevronRight
@@ -142,7 +154,11 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.PlayArrow
@@ -152,6 +168,7 @@ import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.ScheduleSend
@@ -208,6 +225,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -251,12 +269,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -283,12 +304,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
@@ -299,11 +320,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import kotlin.math.sin
@@ -313,9 +331,8 @@ private val P: KhPalette get() = KhThemeState.current.palette
 /** The chat-app layout (bottom tabs, avatar rows, bubbles) of the chosen theme. */
 private val ChatLayout: Boolean get() = KhThemeState.current.chatLayout
 private val CodexLayout: Boolean get() = KhThemeState.current.codexLayout
-private val StudioLayout: Boolean get() = KhThemeState.current.studioLayout
 // Flat rows and document-like messages: the Codex theme and the minimal one.
-private val FlatLayout: Boolean get() = KhThemeState.current.codexLayout || KhThemeState.current.flatLayout || StudioLayout
+private val FlatLayout: Boolean get() = KhThemeState.current.codexLayout || KhThemeState.current.flatLayout
 private val Ink: Color get() = P.ink
 private val Accent: Color get() = P.accent
 private val Warm: Color get() = P.warm
@@ -336,6 +353,12 @@ private data class UserMessageAnchor(
     val ordinal: Int,
 )
 
+internal fun shouldConsumeLaunchIntent(
+    savedInstanceStatePresent: Boolean,
+    intentFlags: Int,
+    launchedFromHistoryFlag: Int = Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY,
+): Boolean = !savedInstanceStatePresent && (intentFlags and launchedFromHistoryFlag) == 0
+
 class MainActivity : ComponentActivity() {
     private val deepLink = mutableStateOf<Uri?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -346,8 +369,9 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         KhThemeState.load(this)
-        deepLink.value = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data
-        intent?.getStringExtra(EXTRA_OPEN_THREAD)?.let { OpenThreadRequests.pending.value = it }
+        if (shouldConsumeLaunchIntent(savedInstanceState != null, intent?.flags ?: 0)) {
+            consumeLaunchIntent(intent)
+        }
         setContent {
             GentleHapticProvider { KhLinkTheme { BridgeApp(deepLink = deepLink.value, onDeepLinkHandled = { deepLink.value = null }) } }
         }
@@ -355,8 +379,19 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == Intent.ACTION_VIEW) deepLink.value = intent.data
-        intent.getStringExtra(EXTRA_OPEN_THREAD)?.let { OpenThreadRequests.pending.value = it }
+        consumeLaunchIntent(intent)
+    }
+    private fun consumeLaunchIntent(target: Intent?) {
+        if (target == null) return
+        if (target.action == Intent.ACTION_VIEW && target.data != null) {
+            deepLink.value = target.data
+            target.action = null
+            target.data = null
+        }
+        target.getStringExtra(EXTRA_OPEN_THREAD)?.let {
+            OpenThreadRequests.pending.value = it
+            target.removeExtra(EXTRA_OPEN_THREAD)
+        }
     }
     override fun onResume() { super.onResume(); (application as FengzhuApplication).repository.appVisible = true }
     override fun onPause() { (application as FengzhuApplication).repository.appVisible = false; super.onPause() }
@@ -380,11 +415,23 @@ private fun BridgeApp(vm: BridgeViewModel = viewModel(), deepLink: Uri? = null, 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val authenticated by vm.authenticated.collectAsState()
     val authReady by vm.authReady.collectAsState()
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) vm.ensureReminderService()
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
     val legalAccepted by vm.legalAccepted.collectAsState()
     val onboardingPending by vm.onboardingPending.collectAsState()
     // A new install asks for notifications inside the first-run guide, after
     // saying what they are for, not before the first screen.
-    LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33 && !vm.onboardingPending.value && vm.legalAccepted.value) permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    LaunchedEffect(Unit) {
+        if (!BuildConfig.DEMO && Build.VERSION.SDK_INT >= 33 && !vm.onboardingPending.value && vm.legalAccepted.value) {
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val update by vm.updateAvailable.collectAsState()
     val updateDownload by vm.updateDownload.collectAsState()
     val surface = when {
@@ -657,7 +704,7 @@ private fun onboardingAgentName(id: String) = when (id) {
 private fun OnboardingAlerts(vm: BridgeViewModel) {
     val context = LocalContext.current
     val power = remember { context.getSystemService(android.os.PowerManager::class.java) }
-    fun notificationsOn() = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
+    fun notificationsOn() = context.eventAlerts() in setOf(EventAlerts.ENABLED, EventAlerts.SILENT)
     fun backgroundOn() = runCatching { power?.isIgnoringBatteryOptimizations(context.packageName) == true }.getOrDefault(true)
     var notifications by remember { mutableStateOf(notificationsOn()) }
     var background by remember { mutableStateOf(backgroundOn()) }
@@ -670,10 +717,16 @@ private fun OnboardingAlerts(vm: BridgeViewModel) {
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notifications = notificationsOn() }
     val light by vm.lightMode.collectAsState()
     OnboardingSettingRow("任务提醒", "智能体请求批准、向你提问或跑完一轮时通知你。", if (notifications) "已开启" else null, "开启") {
-        if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        else runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        if (Build.VERSION.SDK_INT >= 33 && context.eventAlerts() == EventAlerts.APP_DISABLED) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else runCatching { context.startActivity(context.eventSettingsIntent(context.eventAlerts())) }
     }
-    OnboardingSettingRow("后台运行", "离开 khLink 后仍能收到提醒、发出排队的消息。ColorOS 还要在应用设置的“耗电管理”里允许后台行为。", if (background) "已允许" else null, "允许") {
+    val vendorStep = background && showPowerGuide
+    OnboardingSettingRow("后台运行", if (vendorStep) POWER_GUIDE else "离开 khLink 后仍能收到提醒、发出排队的消息。",
+        if (background && !vendorStep) "已允许" else null, if (vendorStep) "去检查" else "允许") {
+        if (vendorStep) {
+            runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+            return@OnboardingSettingRow
+        }
         runCatching {
             @Suppress("BatteryLife")
             context.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -1014,7 +1067,7 @@ private fun LoginScreen(vm: BridgeViewModel) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 private fun HomeScreen(vm: BridgeViewModel) {
-    val rawThreads by vm.threads.collectAsState(); val connection by vm.connection.collectAsState(); val status by vm.statusText.collectAsState()
+    val rawThreads by vm.threads.collectAsState(); val threadsLoaded by vm.threadsLoaded.collectAsState(); val connection by vm.connection.collectAsState(); val status by vm.statusText.collectAsState()
     val claudeConsent by vm.claudeConsent.collectAsState()
     val connectorId by vm.selectedConnectorId.collectAsState()
     // With several computers on the account the list shows the chosen one's
@@ -1043,6 +1096,16 @@ private fun HomeScreen(vm: BridgeViewModel) {
     val liveStatuses by vm.liveStatuses.collectAsState()
     val conversationUsage by vm.conversationUsage.collectAsState()
     val completionTimes by vm.completionTimes.collectAsState()
+    val outgoingByThread by vm.queuedInstructions.collectAsState()
+    val failedSendByThread = remember(outgoingByThread) {
+        buildMap {
+            for ((threadId, items) in outgoingByThread) {
+                latestSendFailure(items)?.let { put(threadId, it) }
+            }
+        }
+    }
+    val failedThreadIds = failedSendByThread.keys
+    val homeQueueClock = rememberQueueClock(remember(outgoingByThread) { outgoingByThread.values.flatten() })
     val knownCompletions = remember(completionTimes, conversationUsage) { knownCompletionTimes(completionTimes, conversationUsage) }
     val visibleAgents by vm.visibleAgents.collectAsState()
     val agentOpenStates by vm.agentOpenStates.collectAsState()
@@ -1054,6 +1117,9 @@ private fun HomeScreen(vm: BridgeViewModel) {
         (connectorId?.let { agentInstalled[it] } ?: agentInstalled.values.singleOrNull())?.get(agent) == false
     }
     val computerSystems by vm.computerSystemByConnector.collectAsState()
+    val compatibility by vm.connectorCompatibility.collectAsState()
+    val noticePc = connectorId?.takeIf { it.isNotBlank() } ?: computers.singleOrNull()?.id
+        ?: if (computers.isEmpty()) compatibility.keys.singleOrNull() else null
     // Never borrow another computer's report: an older connector sends none,
     // and a Windows computer must not get a Mac's folders.
     val selectedSystem = if (connectorId.isNullOrBlank()) computerSystems.values.singleOrNull() else computerSystems[connectorId]
@@ -1080,10 +1146,20 @@ private fun HomeScreen(vm: BridgeViewModel) {
     LaunchedEffect(homeBackend, multiPc, computerIds) { if (multiPc) vm.showAgentConnector(homeBackend, computerIds) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var accountSheet by remember { mutableStateOf(false) }
+    var skyRequest by remember { mutableIntStateOf(0) }
+    val skyTarget = connectorId?.takeIf { it.isNotBlank() } ?: computers.singleOrNull()?.id
+    val skyPrefs = LocalContext.current.getSharedPreferences("skydive", android.content.Context.MODE_PRIVATE)
+    val listenKey = skyTarget?.takeUnless { vm.repository.directMode() }?.let { "listen.$it" }
+    var skyListen by remember(listenKey) { mutableStateOf(listenKey != null && skyPrefs.getBoolean(listenKey, false)) }
+    var skyCapture by remember { mutableStateOf(skyPrefs.getBoolean(SKY_ALLOW_CAPTURE_KEY, false)) }
+    val skyEntry: @Composable (SkyEntryStyle) -> Unit = { style ->
+        SkyListEntry(style, active = skyRequest != 0, enabled = !LocalThemePreview.current) { skyRequest++ }
+    }
     val accountScroll = rememberScrollState()
     val tokenDisplayUnit by vm.tokenDisplayUnit.collectAsState()
     val lightMode by vm.lightMode.collectAsState()
     val showPcLoad by vm.showPcLoad.collectAsState()
+    val hideGroupedThreads by vm.hideGroupedThreads.collectAsState()
     var agentSettings by remember { mutableStateOf(false) }
     var agentSettingsReturnAccount by remember { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
@@ -1095,6 +1171,15 @@ private fun HomeScreen(vm: BridgeViewModel) {
     val pendingNewTask by vm.pendingNewTask.collectAsState()
     val claudeWorkspaceTrust by vm.claudeWorkspaceTrust.collectAsState()
     val claudeTrustWorking by vm.claudeTrustWorking.collectAsState()
+    val backgroundFileTasks by vm.backgroundFileTasks.collectAsState()
+    val activeComputerFile by vm.computerFile.collectAsState()
+    val activeComputerFileView by vm.computerFileView.collectAsState()
+    var fetchedFiles by rememberSaveable { mutableStateOf(false) }
+    var usageBackend by rememberSaveable { mutableStateOf<String?>(null) }
+    var showTokenDashboard by rememberSaveable { mutableStateOf(false) }
+    // Keep each computer's agent lists at their own pre-open scroll positions
+    // without letting LazyListState chase a moved conversation key on return.
+    val listScrollStore = remember { HomeListScrollStore() }
     LaunchedEffect(homeBackend, claudeConsent) {
         if (homeBackend == "claude" && claudeConsent.promptOnFirstUse) claudeNotice = true
         if (!claudeConsent.enabled && allThreads.any { it.id == selectedId && it.backend == "claude" }) { vm.closeTask(); selectedId = null; homeBackend = "claude" }
@@ -1132,12 +1217,6 @@ private fun HomeScreen(vm: BridgeViewModel) {
     }
     // A tapped notification names the session to open.
     val openRequest by OpenThreadRequests.pending.collectAsState()
-    LaunchedEffect(openRequest) {
-        val id = openRequest ?: return@LaunchedEffect
-        OpenThreadRequests.pending.value = null
-        selectedId = null
-        restoreId = id
-    }
     LaunchedEffect(allThreads, claudeConsent, restoreId, connectorId) {
         val id = restoreId ?: return@LaunchedEffect
         if (allThreads.any { it.id == id && it.backend == "claude" } && !claudeConsent.enabled) {
@@ -1154,6 +1233,8 @@ private fun HomeScreen(vm: BridgeViewModel) {
             }
         }
         if (threads.any { it.id == id }) {
+            val targetTab = threads.firstOrNull { it.id == id }?.backend?.let(::backendTab) ?: homeBackend
+            listScrollStore.captureBeforeOpen(connectorId to targetTab)
             threads.firstOrNull { it.id == id }?.backend?.let { homeBackend = it }
             selectedId = id
             restoreId = null
@@ -1171,6 +1252,8 @@ private fun HomeScreen(vm: BridgeViewModel) {
             }
         }
         if (threads.any { it.id == id }) {
+            val targetTab = threads.firstOrNull { it.id == id }?.backend?.let(::backendTab) ?: homeBackend
+            listScrollStore.captureBeforeOpen(connectorId to targetTab)
             threads.firstOrNull { it.id == id }?.backend?.let { homeBackend = it }
             selectedId = id
             vm.saveLastViewedThreadId(id)
@@ -1189,11 +1272,11 @@ private fun HomeScreen(vm: BridgeViewModel) {
         if (multiPc && thread != null && !owner.isNullOrBlank() && owner != connectorId) vm.selectConnectorForAgent(backendTab(thread.backend), owner, agentTabs)
     }
     val claudeModels by vm.claudeModels.collectAsState()
+    val customThreadOrders by vm.customThreadOrders.collectAsState()
+    val mutedThreadIds by vm.mutedThreadIds.collectAsState()
     // The conversation just closed: its card flashes once when the list is back.
     var returnedId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(returnedId) { if (returnedId != null) { delay(1600); returnedId = null } }
-    // One scroll position per tab.
-    val listStates = remember { HashMap<String, LazyListState>() }
     val haptics = rememberHaptics()
     var completionSortEnabled by rememberSaveable { mutableStateOf(false) }
     val pinsToRead = threads.filter { !it.archived && it.pinned && backendTab(it.backend) == homeBackend }
@@ -1202,24 +1285,112 @@ private fun HomeScreen(vm: BridgeViewModel) {
         if (completionSortEnabled && selectedId == null) vm.preparePinnedCompletionSort(pinsToRead)
         else vm.cancelPinnedCompletionSort()
     }
-    // Quota and load fold away while the list scrolls up, and come back on the way down.
-    val fold = remember { FoldState() }
-    val closeThread = {
-        returnedId = selectedId
-        vm.closeTask(); vm.clearLastViewedThreadId(); selectedId = null
-        // Back from a conversation, the list starts at its top again (as asked
-        // 2026-10-29), with the folded quota line shown.
-        listStates.values.forEach { it.requestScrollToItem(0) }
-        fold.fraction = 0f
+    val activeListAtTop = rememberUpdatedState {
+        val list = listScrollStore.currentOrNull(connectorId to homeBackend)
+        list == null || !list.canScrollBackward
     }
-    // Long press on a Codex or Claude task: rename / pin, done on the desktop too.
-    var menuThread by remember { mutableStateOf<ThreadSummary?>(null) }
+    val headerScope = rememberCoroutineScope()
+    val headerDensity = LocalDensity.current.density
+    val header = remember(headerScope, headerDensity) {
+        HomeListHeaderState(headerScope, headerDensity, onToolsLockCrossed = { haptics.tick() }) { activeListAtTop.value() }
+    }
+    var revealSendingId by remember(connectorId, homeBackend) { mutableStateOf<String?>(null) }
+    var returningToList by remember { mutableStateOf(false) }
+    LaunchedEffect(returningToList, selectedId) {
+        if (returningToList) {
+            if (selectedId == null) delay(LIST_RETURN_GUARD_MS)
+            returningToList = false
+        }
+    }
+    val closeThread = {
+        returningToList = true
+        restoreId = null
+        returnedId = selectedId
+        listScrollStore.clearPreOpenSnapshot(connectorId to homeBackend)
+        revealSendingId = threads.firstOrNull { it.id == selectedId && !it.archived }?.let { thread ->
+            val items = vm.queuedInstructions.value[thread.id].orEmpty()
+            thread.id.takeIf {
+                latestSendFailure(items) != null ||
+                    latestInlineSendAt(items, thread.backend,
+                        vm.liveStatuses.value[thread.id] ?: thread.status, System.currentTimeMillis()) != null
+            }
+        }
+        vm.closeTask(); vm.clearLastViewedThreadId(); selectedId = null
+    }
+    // Swipe a conversation left: pin, rename, archive (done on the desktop too).
+    var swipeOpenKey by remember { mutableStateOf<String?>(null) }
     var renameThread by remember { mutableStateOf<ThreadSummary?>(null) }
     var pinPicker by remember { mutableStateOf(false) }
     var avatarThread by remember { mutableStateOf<ThreadSummary?>(null) }
-    var chatStatsShown by rememberSaveable { mutableStateOf(false) }
-    var usageBackend by rememberSaveable { mutableStateOf<String?>(null) }
-    usageBackend?.let { backend -> AgentUsageDialog(vm, backend, connectorId, tokenDisplayUnit) { usageBackend = null } }
+    var showWorkbench by rememberSaveable { mutableStateOf(false) }
+    var workbenchInDetail by remember(showWorkbench, connectorId, claudeConsent.enabled) { mutableStateOf(false) }
+    var workbenchSearching by remember(showWorkbench, connectorId, claudeConsent.enabled) { mutableStateOf(false) }
+    var workbenchRefreshing by remember(showWorkbench, connectorId, claudeConsent.enabled) { mutableStateOf(false) }
+    var workbenchOverlay by remember(showWorkbench, connectorId, claudeConsent.enabled) { mutableStateOf(WorkbenchOverlay.None) }
+    var listAction by remember(showWorkbench, connectorId, claudeConsent.enabled) { mutableStateOf<WorkbenchListAction?>(null) }
+    val workbenchList = selectedId == null && showWorkbench && !workbenchInDetail
+    val canOpenWorkbenchCreation = workbenchList && !workbenchSearching && workbenchOverlay == WorkbenchOverlay.None
+    var showWorkbenchCreation by rememberSaveable(canOpenWorkbenchCreation, connectorId, claudeConsent.enabled) { mutableStateOf(false) }
+    LaunchedEffect(openRequest) {
+        val id = openRequest ?: return@LaunchedEffect
+        OpenThreadRequests.pending.value = null
+        showTokenDashboard = false
+        usageBackend = null
+        fetchedFiles = false
+        accountSheet = false
+        agentSettings = false
+        devices = false
+        password = false
+        create = false
+        showWorkbenchCreation = false
+        renameThread = null
+        pinPicker = false
+        avatarThread = null
+        showWorkbench = false
+        workbenchInDetail = false
+        vm.closeComputerFileView()
+        vm.dismissComputerFile()
+        if (selectedId != null && selectedId != id) vm.closeTask()
+        selectedId = null
+        restoreId = id
+    }
+    val editorPage = showWorkbench && workbenchOverlay == WorkbenchOverlay.Page
+    val dismissWorkbenchSheet = { listAction = WorkbenchListAction.DismissMenu }
+    val destinations = agentTabs + WORKBENCH_TAB
+    val selectedTab = if (showWorkbench) WORKBENCH_TAB else homeBackend
+    var searchingChats by remember(selectedTab, connectorId, account?.khQuantSubject, claudeConsent.enabled) { mutableStateOf(false) }
+    val openChatSearch: () -> Unit = {
+        if (homeBackend == "claude" && !claudeConsent.enabled) claudeNotice = true
+        else { swipeOpenKey = null; searchingChats = true }
+    }
+    if (searchingChats && !showWorkbench) {
+        ConversationSearch(vm, homeBackend, skyTarget, threads, visible = selectedId == null,
+            dismiss = { searchingChats = false }) { thread ->
+            listScrollStore.captureBeforeOpen(connectorId to homeBackend)
+            selectedId = thread.id
+            vm.saveLastViewedThreadId(thread.id)
+            vm.open(thread.id)
+        }
+    }
+    val chooseTab: (String) -> Unit = { tab ->
+        showWorkbench = tab == WORKBENCH_TAB
+        if (!showWorkbench) {
+            workbenchInDetail = false
+            homeBackend = tab
+            vm.saveHomeBackend(tab)
+        }
+    }
+    LaunchedEffect(selectedId) { if (selectedId != null) { showWorkbench = false; workbenchInDetail = false } }
+    usageBackend?.let { backend ->
+        AgentUsageDialog(
+            vm = vm,
+            backend = backend,
+            connectorId = connectorId,
+            unit = tokenDisplayUnit,
+            openFullDashboard = { usageBackend = null; showTokenDashboard = true },
+        ) { usageBackend = null }
+    }
+    if (showTokenDashboard) TokenDashboardScreen(vm, connectorId) { showTokenDashboard = false }
     val openUsage: () -> Unit = {
         if (homeBackend == "claude" && !claudeConsent.enabled) claudeNotice = true else usageBackend = homeBackend
     }
@@ -1228,13 +1399,35 @@ private fun HomeScreen(vm: BridgeViewModel) {
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     // The archived sessions of the open tab, listed at the end, to bring one back.
     var showArchived by remember { mutableStateOf(false) }
-    LaunchedEffect(homeBackend) { selecting = false; selectedIds = emptySet(); showArchived = false }
+    LaunchedEffect(selectedTab) { selecting = false; selectedIds = emptySet(); showArchived = false }
     BackHandler(enabled = selecting) { selecting = false; selectedIds = emptySet() }
     val homeContext = LocalContext.current
-    // Every agent's sessions have a long-press menu now: archiving works for all.
-    val threadMenu: (ThreadSummary) -> (() -> Unit)? = { thread -> { haptics.tick(); menuThread = thread } }
-    val listPane: @Composable () -> Unit = { Scaffold(containerColor = if (ChatLayout) SurfaceBase else Paper, bottomBar = {
-        if ((ChatLayout || CodexLayout) && selecting) {
+    val swipeActionsFor: (ThreadSummary) -> List<SwipeAction> = { thread ->
+        val tabForThread = backendTab(thread.backend)
+        listOfNotNull(
+            if (thread.archived) null else SwipeAction(if (thread.pinned) "取消置顶" else "置顶", Icons.Default.PushPin, Color(0xFF8A8F98)) {
+                haptics.tick()
+                vm.forgetCustomThreadOrderForThread(connectorId, tabForThread, thread.id)
+                vm.pin(thread.id, !thread.pinned)
+                Toast.makeText(homeContext, if (thread.pinned) "正在电脑端取消置顶…" else "正在电脑端置顶…", Toast.LENGTH_SHORT).show()
+            },
+            SwipeAction("重命名", Icons.Default.Edit, Color(0xFF3D7BF7)) { haptics.tick(); renameThread = thread },
+            SwipeAction(if (thread.archived) "取消归档" else "归档", Icons.Default.Archive, Color(0xFFE0663A)) {
+                haptics.tick(); vm.archiveThreads(listOf(thread), !thread.archived)
+            },
+        )
+    }
+    val swipeRow: @Composable (String, ThreadSummary, @Composable () -> Unit) -> Unit = { key, thread, row ->
+        SwipeActionRow(key, swipeOpenKey, { swipeOpenKey = it }, enabled = !selecting, actions = swipeActionsFor(thread), content = row)
+    }
+    val agentNavigation: @Composable () -> Unit = {
+        BackendTabs(selectedTab, destinations, agentStates, tabThreads, liveStatuses, failedThreadIds,
+            settings = { agentSettingsReturnAccount = false; agentSettings = true }, choose = chooseTab)
+    }
+    val listPane: @Composable () -> Unit = { Scaffold(modifier = if (showWorkbench) Modifier else Modifier.trackHomeHeader(header), containerColor = if (ChatLayout) SurfaceBase else Paper, bottomBar = {
+        if (showWorkbench && (workbenchInDetail || workbenchSearching || editorPage || WindowInsets.ime.getBottom(LocalDensity.current) > 0)) {
+            // Give the detail conversation / keyboard the full available height.
+        } else if (!showWorkbench && (ChatLayout || CodexLayout) && selecting) {
             val chosen = allThreads.filter { it.id in selectedIds }
             val bringBack = chosen.isNotEmpty() && chosen.all { it.archived }
             ChatSelectionBar(chosen.size, if (bringBack) "取消归档" else "归档",
@@ -1242,52 +1435,90 @@ private fun HomeScreen(vm: BridgeViewModel) {
                 vm.archiveThreads(chosen.filter { it.archived == bringBack }, !bringBack)
                 selecting = false; selectedIds = emptySet()
             }
-        } else if (ChatLayout) ChatBottomTabs(homeBackend, agentTabs, agentStates, tabThreads, liveStatuses, { homeBackend = it; vm.saveHomeBackend(it) }) { accountSheet = true }
-        else if (StudioLayout) {
-            Box(Modifier.fillMaxWidth().background(Paper).navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp)) {
-                Button(onClick = { create = true }, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(28.dp)) {
-                    Icon(Icons.Default.Add, null, Modifier.size(22.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("新建会话", fontWeight = FontWeight.SemiBold)
+        } else if (ChatLayout) WorkbenchChromeGuard(workbenchOverlay, dismissWorkbenchSheet) {
+            ChatBottomTabs(selectedTab, destinations, agentStates, tabThreads, liveStatuses, failedThreadIds, mutedThreadIds, chooseTab) { accountSheet = true }
+        }
+
+    }, topBar = {
+        if (showWorkbench) {
+            WorkbenchChromeGuard(workbenchOverlay, dismissWorkbenchSheet) {
+                Column(Modifier.fillMaxWidth().background(if (ChatLayout) Paper else SurfaceBase).statusBarsPadding()) {
+                    if (!workbenchInDetail && !workbenchSearching && !editorPage) {
+                        if (ChatLayout) {
+                            Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+                                Box(Modifier.align(Alignment.CenterStart)) { skyEntry(SkyEntryStyle.Chat) }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Image(painterResource(R.drawable.khlink_logo), null, Modifier.size(24.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    KhLinkWordmark(18.sp)
+                                }
+                                Row(Modifier.align(Alignment.CenterEnd)) {
+                                    IconButton({ listAction = WorkbenchListAction.Search }) { Icon(Icons.Default.Search, "搜索会话", tint = Ink) }
+                                    IconButton({ showWorkbenchCreation = true }) { Icon(Icons.Outlined.AddCircleOutline, "新建", tint = Ink) }
+                                }
+                            }
+                        } else {
+                            HomeTitleBar(
+                                status = status,
+                                connection = connection,
+                                refreshing = workbenchRefreshing,
+                                refresh = {
+                                    if (!workbenchRefreshing) {
+                                        workbenchRefreshing = true
+                                        listAction = WorkbenchListAction.Refresh
+                                    }
+                                },
+                                actions = {
+                                    if (!CodexLayout) {
+                                        skyEntry(SkyEntryStyle.Toolbar)
+                                        IconButton({ listAction = WorkbenchListAction.Search }, Modifier.size(38.dp)) { Icon(Icons.Default.Search, "搜索会话", Modifier.size(20.dp), tint = Ink) }
+                                    }
+                                    IconButton({ showWorkbenchCreation = true }, Modifier.size(38.dp)) { Icon(Icons.Default.Add, "新建", Modifier.size(22.dp), tint = Ink) }
+                                },
+                                avatar = { UserAvatar(account?.displayName ?: "KH", account?.avatarUrl, 30) },
+                            ) { accountSheet = true }
+                            agentNavigation()
+                            HorizontalDivider(color = Divider.copy(alpha = 0.6f), thickness = 0.5.dp)
+                        }
+                    }
                 }
             }
+            return@Scaffold
         }
-    }, topBar = {
+        Column(Modifier.background(if (ChatLayout) Paper else SurfaceBase).statusBarsPadding().draggable(
+        state = rememberDraggableState { header.drag(it) },
+        orientation = Orientation.Vertical,
+        onDragStopped = { header.release(it) },
+    )) {
         if (ChatLayout) {
             // A centered title with the waiting count, and "(未连接)" while the
             // computer is away, as a chat app shows its own connection state.
             // The title folds away while the list scrolls up, as on the other themes (2026-11-01).
-            Column(Modifier.fillMaxWidth().background(Paper).statusBarsPadding()) {
-                FoldAway(fold, "chat-title") {
-                Column(Modifier.fillMaxWidth().animateContentSize(KhMotion.sizeSpring)) {
+            Column(Modifier.fillMaxWidth().background(Paper)) {
+                FoldAway(header, "chat-title") {
                     var homeMenu by remember { mutableStateOf(false) }
                     // A clean title bar, as WeChat has: quota and the computer's load
                     // stay hidden until the title is tapped (tap again to hide).
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp)
-                        .clickable(interactionSource = null, indication = null) { haptics.tick(); chatStatsShown = !chatStatsShown }
-                        .semantics { contentDescription = if (chatStatsShown) "收起额度和电脑负载" else "显示额度和电脑负载" },
+                        .clickable(interactionSource = null, indication = null) { haptics.tick(); header.toggleTools() }
+                        .semantics { contentDescription = if (header.tools.fraction >= 0.5f) "收起额度和电脑负载" else "显示额度和电脑负载" },
                         verticalAlignment = Alignment.CenterVertically) {
-                        val attention = attentionCount(threads, liveStatuses, homeBackend)
+                        val attention = attentionCount(threads, liveStatuses, homeBackend, failedThreadIds, mutedThreadIds)
                         val suffix = when (connection) {
                             ConnectionState.Online -> if (attention > 0) "($attention)" else ""
                             ConnectionState.Connecting -> "(连接中…)"
                             ConnectionState.Offline -> "(未连接)"
                         }
-                        // Reuse the reserved space opposite the right-hand buttons.
-                        // The sort control no longer consumes a separate list row.
-                        Box(Modifier.width(96.dp), contentAlignment = Alignment.CenterStart) {
+                        // Keep the title centered even when pinned conversations need a sort control.
+                        Row(Modifier.width(96.dp), verticalAlignment = Alignment.CenterVertically) {
+                            skyEntry(if (pinsToRead.isEmpty()) SkyEntryStyle.Chat else SkyEntryStyle.Compact)
                             if (pinsToRead.isNotEmpty()) {
-                                TextButton(
+                                IconButton(
                                     onClick = { haptics.tick(); completionSortEnabled = !completionSortEnabled },
-                                    modifier = Modifier.heightIn(min = 48.dp).semantics {
-                                        contentDescription = if (completionSortEnabled) "恢复置顶原顺序" else "置顶按完成时间排序"
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 4.dp),
                                 ) {
-                                    val color = if (completionSortEnabled) Accent else Muted
-                                    Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(20.dp), tint = color)
-                                    Spacer(Modifier.width(3.dp))
-                                    Text(if (completionSortEnabled) "恢复" else "排序", color = color, fontSize = 12.sp, maxLines = 1)
+                                    Icon(Icons.AutoMirrored.Filled.Sort,
+                                        if (completionSortEnabled) "恢复置顶原顺序" else "置顶按完成时间排序",
+                                        Modifier.size(20.dp), tint = if (completionSortEnabled) Accent else Muted)
                                 }
                             }
                         }
@@ -1295,45 +1526,47 @@ private fun HomeScreen(vm: BridgeViewModel) {
                             color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Medium)
                         Row {
                             // No refresh button, as WeChat has none: the list updates live.
-                            IconButton({ create = true }) { Icon(Icons.Outlined.AddCircleOutline, "新任务", tint = Ink) }
+                            IconButton(openChatSearch, Modifier.size(38.dp)) { Icon(Icons.Default.Search, "搜索对话", tint = Ink) }
+                            IconButton({ create = true }, Modifier.size(38.dp)) { Icon(Icons.Outlined.AddCircleOutline, "新任务", tint = Ink) }
                             Box {
-                                IconButton({ homeMenu = true }) { Icon(Icons.Default.MoreHoriz, "列表更多", tint = Ink) }
+                                IconButton({ homeMenu = true }, Modifier.size(38.dp)) { Icon(Icons.Default.MoreHoriz, "列表更多", tint = Ink) }
                                 DropdownMenu(homeMenu, { homeMenu = false }) {
+                                    DropdownMenuItem({ Text("全机 Token 总览") }, { homeMenu = false; showTokenDashboard = true },
+                                        leadingIcon = { Icon(Icons.Default.BarChart, null) })
                                     DropdownMenuItem({ Text("对话 Token 用量") }, { homeMenu = false; openUsage() },
                                         leadingIcon = { Icon(Icons.Default.PieChart, null) })
                                 }
                             }
                         }
                     }
-                    // Folded with the quota and the load: shown when the title is tapped.
-                    if (chatStatsShown) {
-                        ChatStatsCard(vm, computers, connectorId, homeBackend, agentTabs, connection, showPcLoad, capabilities, claudeConsent.enabled)
-                    }
                 }
+                ToolsDrawerContainer(header) {
+                    ChatStatsCard(vm, computers, connectorId, homeBackend, agentTabs, connection, showPcLoad, capabilities, claudeConsent.enabled)
                 }
                 ComputerLockedBar(vm, connectorId)
             }
             return@Scaffold
         }
-        // Everything above the list folds away while it scrolls up (asked
-        // 2026-11-01); a slim bar with the agent, the computer and "+" takes its
-        // place, and a tap on it (or scrolling back down) brings it all back.
-        Column(Modifier.fillMaxWidth().background(SurfaceBase).statusBarsPadding()) {
-            FoldIn(fold, "folded-bar") {
+        // Primary header (title + tabs) folds away while scrolling up. Utility tools
+        // (computer switcher, hardware load, remaining quota) stay hidden even at the
+        // top of the list and only reveal on a fresh pull down while already at top.
+        Column(Modifier.fillMaxWidth().background(SurfaceBase)) {
+            FoldIn(header, "folded-bar") {
                 FoldedHomeBar(
                     agent = homeBackend,
                     count = tabThreads.count { backendTab(it.backend) == homeBackend },
                     computer = if (multiPc) computers.firstOrNull { it.id == connectorId }?.let(::computerLabel) else null,
                     connection = connection,
-                    expand = { refreshScope.launch { fold.expand() } },
+                    expand = header::expandTitle,
+                    skydive = { if (!CodexLayout) skyEntry(SkyEntryStyle.Compact) },
                 ) { create = true }
             }
-            FoldAway(fold, "title") {
+            FoldAway(header, "title") {
+                val toastContext = LocalContext.current
                 HomeTitleBar(
                     status = status,
                     connection = connection,
                     refreshing = refreshing,
-                    usage = openUsage,
                     refresh = {
                         if (!refreshing) {
                             refreshing = true
@@ -1348,41 +1581,89 @@ private fun HomeScreen(vm: BridgeViewModel) {
                             }
                         }
                     },
-                    create = { create = true },
+                    actions = {
+                        if (!CodexLayout) skyEntry(SkyEntryStyle.Toolbar)
+                        if (!CodexLayout) IconButton(openChatSearch, Modifier.size(38.dp)) {
+                            Icon(Icons.Default.Search, "搜索对话", Modifier.size(20.dp), tint = Ink)
+                        }
+                        IconButton(openUsage, Modifier.size(38.dp)) { Icon(Icons.Default.PieChart, "对话 Token 用量", Modifier.size(20.dp), tint = Ink) }
+                        IconButton({ create = true }, Modifier.size(38.dp)) { Icon(Icons.Default.Add, "新任务", Modifier.size(22.dp), tint = Ink) }
+                    },
+                    pinnedSortActive = if (CodexLayout && pinsToRead.isNotEmpty()) completionSortEnabled else null,
+                    onTogglePinnedSort = {
+                        haptics.tick()
+                        val next = !completionSortEnabled
+                        completionSortEnabled = next
+                        android.widget.Toast.makeText(
+                            toastContext,
+                            if (next) "置顶已按完成时间排序" else "已恢复置顶原顺序",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    },
                     avatar = { UserAvatar(account?.displayName ?: "KH", account?.avatarUrl, 30) },
                 ) { accountSheet = true }
             }
-            if (StudioLayout) FoldAway(fold, "studio-heading") {
-                Text("会话", Modifier.padding(start = 18.dp, top = 12.dp, bottom = 8.dp),
-                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold, color = Ink)
+            FoldAway(header, "tabs") {
+                agentNavigation()
             }
-            if (multiPc) FoldAway(fold, "computers") { PcSwitcher(vm, computers, connectorId, homeBackend, agentTabs) }
-            FoldAway(fold, "tabs") {
-                BackendTabs(homeBackend, agentTabs, agentStates, tabThreads, liveStatuses, settings = { agentSettingsReturnAccount = false; agentSettings = true }) { homeBackend = it; vm.saveHomeBackend(it) }
-            }
-            if (showPcLoad) FoldAway(fold, "load") { PcLoadBar(vm, connection) }
             UploadIssueBar(vm)
             ComputerLockedBar(vm, connectorId)
-            FoldAway(fold, "quota") {
-                if (notInstalled(homeBackend)) Unit
-                else if (homeBackend == "codex") WeeklyQuotaStrip(capabilities)
-                else if (homeBackend == "claude" && claudeConsent.enabled) ClaudeQuotaStrip(vm)
-                else if (homeBackend == "dsh") DshQuotaStrip(vm)
+            ToolsDrawerContainer(header) {
+                Column(Modifier.fillMaxWidth()) {
+                    if (multiPc) PcSwitcher(vm, computers, connectorId, homeBackend, agentTabs)
+                    if (showPcLoad) PcLoadBar(vm, connection)
+                    if (!notInstalled(homeBackend)) {
+                        when {
+                            homeBackend == "codex" -> WeeklyQuotaStrip(capabilities)
+                            homeBackend == "claude" && claudeConsent.enabled -> ClaudeQuotaStrip(vm)
+                            homeBackend == "dsh" -> DshQuotaStrip(vm)
+                            homeBackend == "antigravity" -> AntigravityQuotaStrip(vm)
+                        }
+                    }
+                }
             }
             HorizontalDivider(color = Divider.copy(alpha = 0.6f), thickness = 0.5.dp)
         }
-    }) { pad ->
+        if (connection == ConnectionState.Online && noticePc != null && isFreshConnectorPresence(connectorSeenAt.value[noticePc] ?: 0L)) {
+            val platform = computerSystems[noticePc]?.platform
+            compatibility[noticePc]?.updateReason(platform)?.let { reason ->
+                key(noticePc, reason) { ComputerUpdateNotice(computers.find { it.id == noticePc }?.name, reason, platform) }
+            }
+        }
+    } }) { pad ->
+        if (showWorkbench) {
+            Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad).imePadding()) {
+                key(connectorId, claudeConsent.enabled) {
+                    MobileWorkbenchScreen(
+                        vm = vm,
+                        computer = connectorId ?: computers.singleOrNull()?.id,
+                        selfName = account?.displayName ?: "我",
+                        selfAvatarUrl = account?.avatarUrl,
+                        onDetailChange = { workbenchInDetail = it },
+                        onListSearchChange = { workbenchSearching = it },
+                        onRefreshingChange = { workbenchRefreshing = it },
+                        onOverlayChange = { workbenchOverlay = it },
+                        listAction = listAction,
+                        onListActionConsumed = { if (listAction == it) listAction = null },
+                    ) {
+                        workbenchInDetail = false
+                        showWorkbench = false
+                    }
+                }
+            }
+            return@Scaffold
+        }
         // Do not depend on the server response order. The connector persists
         // the exact Desktop sidebar ordinal as pinOrder; render that order
         // explicitly so a pin removal/addition cannot reshuffle the section.
         // Archived sessions (e.g. archived in the desktop app) leave the list.
         // Swiping left/right on the list moves between tabs, like tapping them.
-        val tabOrder = agentTabs
+        val tabOrder = destinations
         fun switchTab(step: Int) {
             val next = nextHomeAgent(homeBackend, step, tabOrder, agentStates) ?: return
-            haptics.tick(); homeBackend = next; vm.saveHomeBackend(next)
+            haptics.tick(); chooseTab(next)
         }
-        Box(Modifier.fillMaxSize().padding(pad).nestedScroll(fold.connection).pointerInput(homeBackend, agentTabs, agentStates) {
+        Box(Modifier.fillMaxSize().padding(pad).nestedScroll(header.connection).pointerInput(homeBackend, agentTabs, agentStates) {
             var dragged = 0f
             detectHorizontalDragGestures(
                 onDragStart = { dragged = 0f },
@@ -1406,19 +1687,61 @@ private fun HomeScreen(vm: BridgeViewModel) {
         val scoped = threads.filter { !it.archived && backendTab(it.backend) == tab }
         // Recent highlights stay available without changing Codex's or
         // Claude's Desktop pinned membership or ordering when a chat starts or finishes.
-        val recentHighlights = recentThreadHighlights(scoped) { thread -> liveStatuses[thread.id] ?: thread.status }
-        // DSH can have many unopened finished sessions; keep live work at the
-        // top of Recent so a running turn is never buried by them. The other
-        // tabs keep their established attention-first order.
+        val sendingAt = remember(scoped, outgoingByThread, liveStatuses, homeQueueClock) {
+            buildMap {
+                for (thread in scoped) {
+                    val items = outgoingByThread[thread.id] ?: continue
+                    latestInlineSendAt(items, thread.backend, liveStatuses[thread.id] ?: thread.status, homeQueueClock)
+                        ?.let { put(thread.id, it) }
+                }
+            }
+        }
+        val failedAt = remember(scoped, failedSendByThread) {
+            buildMap {
+                for (thread in scoped) {
+                    failedSendByThread[thread.id]?.let { put(thread.id, it.at) }
+                }
+            }
+        }
+        val recentHighlights = recentThreadHighlights(scoped, sendingAt = sendingAt, failedAt = failedAt, mutedIds = mutedThreadIds) { thread -> liveStatuses[thread.id] ?: thread.status }
+        // DSH can have many unopened finished sessions; keep failed sends and live work
+        // at the top of Recent so they are never buried. The other tabs keep their
+        // established failure/attention-first order.
         val recentRows = if (tab == "dsh") {
-            recentHighlights.sortedWith(compareByDescending { thread -> isRunningThreadStatus(liveStatuses[thread.id] ?: thread.status) })
+            recentHighlights.sortedByDescending { thread ->
+                when {
+                    thread.id in failedAt -> 3
+                    thread.id in sendingAt -> 2
+                    isRunningThreadStatus(liveStatuses[thread.id] ?: thread.status) -> 1
+                    else -> 0
+                }
+            }
         } else recentHighlights
         val recentIds = recentHighlights.mapTo(HashSet()) { it.id }
+        val attentionIds = attentionThreadIds(recentHighlights, failedAt.keys, statusOf = { thread -> liveStatuses[thread.id] ?: thread.status }, mutedIds = mutedThreadIds)
+        val customOrder = customThreadOrders[customThreadOrderKey(connectorId, tab)]
+        val freshFailedIds = if (customOrder == null) emptySet()
+        else failedAt.filterValues { it > customOrder.updatedAt }.keys
+        val freshActivityIds = freshActivityThreadIds(scoped, customOrder, sendingAt, failedAt)
+        val dragController = rememberThreadListDragController(haptics)
+        fun applyLiveOrder(sectionId: String, items: List<ThreadSummary>): List<ThreadSummary> {
+            val liveIds = dragController.liveSectionOrder?.takeIf { it.first == sectionId }?.second ?: return items
+            val byId = items.associateBy { it.id }
+            val orderedLive = liveIds.mapNotNull(byId::get)
+            val liveSet = orderedLive.mapTo(HashSet()) { it.id }
+            return orderedLive + items.filterNot { it.id in liveSet }
+        }
+        val persistedRecentRows = applyCustomThreadOrder(recentRows, customOrder, freshActivityIds)
+        val displayedRecentRows = applyLiveOrder("recent", persistedRecentRows)
         val defaultPinned = homePinnedThreads(scoped, recentIds, tab)
-        val pinned = if (completionSortEnabled) sortPinsByCompletion(defaultPinned, knownCompletions) else defaultPinned
-        val recentChats = scoped.filterNot { it.pinned || (StudioLayout && it.id in recentIds) }
+        val basePinned = if (completionSortEnabled) sortPinsByCompletion(defaultPinned, knownCompletions) else defaultPinned
+        val persistedPinned = if (completionSortEnabled) basePinned else applyCustomThreadOrder(basePinned, customOrder, freshFailedIds)
+        val displayedPinned = applyLiveOrder("pinned", persistedPinned)
+        val baseRecentChats = scoped.filterNot { it.pinned }
+        val persistedRecentChats = applyCustomThreadOrder(baseRecentChats, customOrder, freshActivityIds)
+        val displayedRecentChats = applyLiveOrder("chats", persistedRecentChats)
         val archivedHere = threads.filter { it.archived && backendTab(it.backend) == tab }.sortedByDescending(::threadActivityTime)
-        val listState = remember(tab) { listStates.getOrPut(tab) { LazyListState() } }
+        val listState = remember(connectorId, tab) { listScrollStore.stateFor(connectorId to tab) }
         if (tab == homeBackend && selectedId == null && !accountSheet && !devices && !create) {
             val previewRows by rememberUpdatedState(remember(threads, tab, connectorId) {
                 threads.filter { backendTab(it.backend) == tab }.associate { it.id to it.historyPreviewKey(connectorId) }
@@ -1426,7 +1749,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
             LaunchedEffect(listState, connectorId, lifecycleOwner) {
                 lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                     snapshotFlow {
-                        if (listState.isScrollInProgress) emptyList()
+                        if (listState.isScrollInProgress || dragController.isDragging) emptyList()
                         else visibleHistoryPreviews(listState.layoutInfo.visibleItemsInfo.map { it.key }, previewRows)
                     }.collectLatest { keys ->
                         if (keys.isNotEmpty()) {
@@ -1437,19 +1760,63 @@ private fun HomeScreen(vm: BridgeViewModel) {
                 }
             }
         }
-        if (ChatLayout || CodexLayout) {
+        val flatChats = ChatLayout || CodexLayout
+        if (revealSendingId != null && selectedId == null && tab == homeBackend) {
+            val recentIndex = (if (flatChats) recentHighlights else displayedRecentRows).indexOfFirst { it.id == revealSendingId }
+            val headerCount = (if (agentStates[tab] == HomeAgentState.Closed) 1 else 0) + when {
+                flatChats && !ChatLayout && completionSortEnabled && scoped.any { it.pinned } ->
+                    1 + if (scoped.any { it.pinned && it.id !in knownCompletions }) 1 else 0
+                flatChats -> 0
+                archivedHere.isEmpty() -> 1 // Recent section heading.
+                else -> 2 + if (showArchived) archivedHere.size else 0
+            }
+            LaunchedEffect(listState, revealSendingId, recentIndex, headerCount) {
+                if (recentIndex >= 0) listState.requestScrollToItem(headerCount + recentIndex)
+                revealSendingId = null
+            }
+        }
+        if (flatChats) {
             // One flat list, as a chat app has: what is going on now first
             // (running, waiting for you, just finished and unseen), then the
             // pinned chats (gray rows) and the rest, each by latest activity.
-            val ordered = if (completionSortEnabled) wechatListOrderByCompletion(scoped, recentHighlights, knownCompletions)
-                else wechatListOrder(scoped, recentHighlights)
+            // Manual drag-reordering is applied per band so active/completed/
+            // recent highlights can never be buried below older dragged rows.
+            val flatBands = buildFlatOrderedBands(
+                threads = scoped,
+                highlights = recentHighlights,
+                custom = customOrder,
+                completionSortEnabled = completionSortEnabled,
+                knownCompletions = knownCompletions,
+                freshFailedIds = freshFailedIds,
+                freshActivityIds = freshActivityIds,
+            )
+            val displayedFlatTop = applyLiveOrder("flat-top", flatBands.top)
+            val displayedFlatPinned = applyLiveOrder("flat-pinned", flatBands.pinned)
+            val displayedFlatUnpinned = applyLiveOrder("flat-chats", flatBands.unpinned)
+            val ordered = displayedFlatTop + displayedFlatPinned + displayedFlatUnpinned
+            val flatTopById = remember(displayedFlatTop) { displayedFlatTop.associateBy { it.id } }
+            val flatPinnedById = remember(displayedFlatPinned) { displayedFlatPinned.associateBy { it.id } }
+            val flatUnpinnedById = remember(displayedFlatUnpinned) { displayedFlatUnpinned.associateBy { it.id } }
+            val archivedById = remember(archivedHere) { archivedHere.associateBy { it.id } }
+            val resolveFlatItem: (Any) -> DragItemDescriptor? = { key ->
+                val raw = key as? String
+                when {
+                    raw == null -> null
+                    raw.startsWith("archived-") -> archivedById[raw.removePrefix("archived-")]?.let { DragItemDescriptor(key, it, null) }
+                    raw in flatTopById -> flatTopById[raw]?.let { DragItemDescriptor(key, it, "flat-top") }
+                    raw in flatPinnedById -> flatPinnedById[raw]?.let { DragItemDescriptor(key, it, "flat-pinned") }
+                    raw in flatUnpinnedById -> flatUnpinnedById[raw]?.let { DragItemDescriptor(key, it, "flat-chats") }
+                    else -> null
+                }
+            }
+            ThreadListDragAutoScroll(dragController, listState, resolveFlatItem)
             // A chat moving to the top of a list shown from its top stays in
             // view: the list otherwise keeps its old first row in place and
             // the new one lands just above the screen. Read during this
             // composition, the position is still the one before the change.
             val firstId = ordered.firstOrNull()?.id
             val shownFirst = remember(tab) { arrayOf(firstId) }
-            if (firstId != shownFirst[0]) {
+            if (!dragController.isDragging && firstId != shownFirst[0]) {
                 shownFirst[0] = firstId
                 val atTop = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
                     listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
@@ -1464,7 +1831,54 @@ private fun HomeScreen(vm: BridgeViewModel) {
             // a pull at the top flipped the first visible item every frame and
             // every row's placement animation chased it, sliding the list down.
             Box(Modifier.padding(horizontal = 12.dp)) { BackgroundRunNote() }
-            LazyColumn(Modifier.fillMaxSize(), state = listState, overscrollEffect = null) {
+            Box(Modifier.weight(1f)) {
+            LazyColumn(
+                Modifier
+                    .fillMaxSize()
+                    .twoStageThreadListGesture(
+                        enabled = !selecting,
+                        listState = listState,
+                        controller = dragController,
+                        haptics = haptics,
+                        resolveItem = resolveFlatItem,
+                        sectionIds = { section ->
+                            when (section) {
+                                "flat-top" -> displayedFlatTop.map { it.id }
+                                "flat-pinned" -> displayedFlatPinned.map { it.id }
+                                "flat-chats" -> displayedFlatUnpinned.map { it.id }
+                                else -> emptyList()
+                            }
+                        },
+                        onCommitOrder = { section, ids ->
+                            val beforePinnedIds = flatBands.pinned.map { it.id }
+                            if (section == "flat-pinned") completionSortEnabled = false
+                            val allPinnedIds = scoped.filter { it.pinned }.mapTo(HashSet()) { it.id }
+                            val merged = buildCommittedCustomOrderIds(
+                                tab = tab,
+                                draggedSection = section,
+                                pinnedSection = "flat-pinned",
+                                topIds = if (section == "flat-top") ids else displayedFlatTop.map { it.id },
+                                pinnedIds = if (section == "flat-pinned") ids else displayedFlatPinned.map { it.id },
+                                unpinnedIds = if (section == "flat-chats") ids else displayedFlatUnpinned.map { it.id },
+                                allPinnedIds = allPinnedIds,
+                            )
+                            if (merged.isNotEmpty()) vm.saveCustomThreadOrder(connectorId, tab, merged)
+                            else if (section != "flat-pinned" && tab in DESKTOP_MIRRORED_PIN_TABS) vm.forgetCustomThreadOrderForThreads(connectorId, tab, allPinnedIds)
+                            if (section == "flat-pinned" && tab in setOf("codex", "claude", "antigravity", "hermes", "dsh")) {
+                                val move = computePinReorderMove(beforePinnedIds, ids, dragController.lastDraggedThreadId)
+                                if (move != null) {
+                                    vm.reorderPinnedThreads(connectorId, tab, move)
+                                    if (tab != "dsh") {
+                                        Toast.makeText(homeContext, "正在同步排序到电脑端…", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                state = listState,
+                userScrollEnabled = dragController.heldItemKey == null,
+                overscrollEffect = null,
+            ) {
                 if (agentStates[tab] == HomeAgentState.Closed) item { Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) { AgentClosedNote(tab, selectedSystem?.hermesLocal == true) } }
                 if (scoped.isEmpty() && notInstalled(tab)) item { AgentNotInstalledState(tab) }
                 else if (scoped.isEmpty() && tab == "pi") item { PiEmptyState(connection, vm::startPiWeb) }
@@ -1480,20 +1894,42 @@ private fun HomeScreen(vm: BridgeViewModel) {
                         // going on would stripe the top rows.
                         val open: () -> Unit = {
                             if (selecting) toggleSelected(thread)
-                            else { selectedId = thread.id; vm.saveLastViewedThreadId(thread.id); vm.open(thread.id) }
+                            else { listScrollStore.captureBeforeOpen(connectorId to tab); selectedId = thread.id; vm.saveLastViewedThreadId(thread.id); vm.open(thread.id) }
                         }
-                        if (CodexLayout) ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, shared = false, onLongPress = if (selecting) null else threadMenu(thread), open = open)
-                        else ChatThreadRow(thread, liveStatuses[thread.id] ?: thread.status, if (selecting) null else threadMenu(thread), gray = thread.pinned && thread.id !in recentIds, open = open)
+                        swipeRow("flat-${thread.id}", thread) {
+                            val isMuted = thread.id in mutedThreadIds
+                            if (CodexLayout) ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, sending = thread.id in sendingAt, sendFailure = failedSendByThread[thread.id], muted = isMuted, shared = false, onLongPress = null, open = open)
+                            else ChatThreadRow(thread, liveStatuses[thread.id] ?: thread.status, onLongPress = null, gray = thread.pinned && thread.id !in recentIds, sending = thread.id in sendingAt, sendFailure = failedSendByThread[thread.id], muted = isMuted, open = open)
+                        }
                     }
                 }
-                if (!ChatLayout && scoped.any { it.pinned }) item(key = "pinned-sort-header") {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
-                        PinnedSortButton(completionSortEnabled, describePins = true) { haptics.tick(); completionSortEnabled = !completionSortEnabled }
+                if (!ChatLayout && completionSortEnabled && scoped.any { it.pinned }) item(key = "pinned-sort-header") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(13.dp), tint = Accent)
+                        Spacer(Modifier.width(5.dp))
+                        Text("置顶已按完成时间排序", color = Accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.weight(1f))
+                        PinnedSortButton(active = true, describePins = false) { haptics.tick(); completionSortEnabled = false }
                     }
                 }
                 if (!ChatLayout && completionSortEnabled && scoped.any { it.pinned && it.id !in knownCompletions }) item(key = "pinned-sort-hint") { PinnedSortHint() }
                 items(ordered, key = { it.id }) { thread ->
-                    Box(Modifier.animateItem(fadeInSpec = tween(180), placementSpec = KhMotion.offsetSpring, fadeOutSpec = tween(120)).sharedThreadCard(thread.id)) { chatRow(thread) }
+                    val draggingSelf = dragController.isItemActivelyDragging(thread.id) || dragController.isItemSettling(thread.id)
+                    Box(
+                        Modifier
+                            .draggableThreadRowEffect(thread.id, dragController, Accent, Ink)
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = if (draggingSelf) null else KhMotion.offsetSpring,
+                                fadeOutSpec = tween(120),
+                            )
+                            .sharedThreadCard(thread.id),
+                    ) { chatRow(thread) }
                 }
                 if (archivedHere.isNotEmpty()) {
                     item(key = "archived-header") {
@@ -1504,63 +1940,160 @@ private fun HomeScreen(vm: BridgeViewModel) {
                     }
                 }
             }
+            if (tab == homeBackend && !selecting) NewActivityAbove(listState, attentionIds, returnedId, revealSendingId != null, Accent)
+            }
             }
             }
             return@AnimatedContent
         }
+        val recentById = remember(displayedRecentRows) { displayedRecentRows.associateBy { it.id } }
+        val pinnedById = remember(displayedPinned) { displayedPinned.associateBy { it.id } }
+        val chatsById = remember(displayedRecentChats) { displayedRecentChats.associateBy { it.id } }
+        val archivedGroupedById = remember(archivedHere) { archivedHere.associateBy { it.id } }
+        val resolveGroupedItem: (Any) -> DragItemDescriptor? = { key ->
+            val raw = key as? String
+            when {
+                raw == null -> null
+                raw.startsWith("archived-") -> archivedGroupedById[raw.removePrefix("archived-")]?.let { DragItemDescriptor(key, it, null) }
+                raw.startsWith("recent-") -> recentById[raw.removePrefix("recent-")]?.let { DragItemDescriptor(key, it, "recent") }
+                raw in pinnedById -> pinnedById[raw]?.let { DragItemDescriptor(key, it, "pinned") }
+                raw in chatsById -> chatsById[raw]?.let { DragItemDescriptor(key, it, "chats") }
+                else -> null
+            }
+        }
+        ThreadListDragAutoScroll(dragController, listState, resolveGroupedItem)
         // The background note sits outside the list: as a usually empty first
         // item it made the rows slide when pulled at the top (see the chat layout).
         Column(Modifier.fillMaxSize()) {
         Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp)) { BackgroundRunNote() }
         // Each section is one rounded group of slim rows (2026-11-01: denser
         // than a card per session, so about twice as many fit on a screen).
-        LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 16.dp)) {
+        Box(Modifier.weight(1f)) {
+        LazyColumn(
+            Modifier
+                .fillMaxSize()
+                .twoStageThreadListGesture(
+                    enabled = !selecting,
+                    listState = listState,
+                    controller = dragController,
+                    haptics = haptics,
+                    resolveItem = resolveGroupedItem,
+                    sectionIds = { section ->
+                        when (section) {
+                            "recent" -> displayedRecentRows.map { it.id }
+                            "pinned" -> displayedPinned.map { it.id }
+                            "chats" -> displayedRecentChats.map { it.id }
+                            else -> emptyList()
+                        }
+                    },
+                    onCommitOrder = { section, ids ->
+                        val beforePinnedIds = persistedPinned.map { it.id }
+                        if (section == "pinned") completionSortEnabled = false
+                        val allPinnedIds = scoped.filter { it.pinned }.mapTo(HashSet()) { it.id }
+                        val merged = buildCommittedCustomOrderIds(
+                            tab = tab,
+                            draggedSection = section,
+                            pinnedSection = "pinned",
+                            topIds = if (section == "recent") ids else displayedRecentRows.map { it.id },
+                            pinnedIds = if (section == "pinned") ids else displayedPinned.map { it.id },
+                            unpinnedIds = if (section == "chats") ids else displayedRecentChats.map { it.id },
+                            allPinnedIds = allPinnedIds,
+                        )
+                        if (merged.isNotEmpty()) vm.saveCustomThreadOrder(connectorId, tab, merged)
+                        else if (section != "pinned" && tab in DESKTOP_MIRRORED_PIN_TABS) vm.forgetCustomThreadOrderForThreads(connectorId, tab, allPinnedIds)
+                        if (section == "pinned" && tab in setOf("codex", "claude", "antigravity", "hermes", "dsh")) {
+                            val move = computePinReorderMove(beforePinnedIds, ids, dragController.lastDraggedThreadId)
+                            if (move != null) {
+                                vm.reorderPinnedThreads(connectorId, tab, move)
+                                if (tab != "dsh") {
+                                    Toast.makeText(homeContext, "正在同步排序到电脑端…", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                ),
+            state = listState,
+            userScrollEnabled = dragController.heldItemKey == null,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 16.dp),
+        ) {
             if (agentStates[tab] == HomeAgentState.Closed) item { AgentClosedNote(tab, selectedSystem?.hermesLocal == true) }
             if (scoped.isEmpty() && notInstalled(tab)) item { AgentNotInstalledState(tab) }
             else if (scoped.isEmpty() && tab == "pi") item { PiEmptyState(connection, vm::startPiWeb) }
             else if (scoped.isEmpty() && tab == "claude") item { ClaudeEmptyState(connection) { create = true } }
             else if (scoped.isEmpty() && tab == "dsh") item { DshEmptyState(connection) }
             else if (scoped.isEmpty()) item { EmptyState(connection) }
-            val openThread: (ThreadSummary) -> Unit = { thread -> selectedId = thread.id; vm.saveLastViewedThreadId(thread.id); vm.open(thread.id) }
+            val openThread: (ThreadSummary) -> Unit = { thread -> listScrollStore.captureBeforeOpen(connectorId to tab); selectedId = thread.id; vm.saveLastViewedThreadId(thread.id); vm.open(thread.id) }
             if (archivedHere.isNotEmpty()) {
                 item(key = "archived-header") {
                     ArchivedThreadsHeader(archivedHere.size, showArchived) { haptics.tick(); showArchived = !showArchived }
                 }
                 if (showArchived) itemsIndexed(archivedHere, key = { _, thread -> "archived-${thread.id}" }) { index, thread ->
-                    ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, archivedHere.size),
-                        onLongPress = threadMenu(thread)) { openThread(thread) }
-                }
-            }
-            if (recentRows.isNotEmpty()) {
-                item { ThreadSection("最近", Icons.Default.Schedule, recentRows.size) }
-                itemsIndexed(recentRows, key = { _, thread -> "recent-${thread.id}" }) { index, thread ->
-                    Box(Modifier.animateItem(fadeInSpec = tween(180), placementSpec = KhMotion.offsetSpring, fadeOutSpec = tween(120))) {
-                        ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, recentRows.size), shared = tab !in DESKTOP_MIRRORED_PIN_TABS || !thread.pinned, onLongPress = threadMenu(thread)) { openThread(thread) }
+                    swipeRow("archived-${thread.id}", thread) {
+                        ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, archivedHere.size),
+                            muted = thread.id in mutedThreadIds, onLongPress = null) { openThread(thread) }
                     }
                 }
             }
-            if (pinned.isNotEmpty()) {
+            if (displayedRecentRows.isNotEmpty()) {
+                item { ThreadSection("最近", Icons.Default.Schedule, displayedRecentRows.size) }
+                itemsIndexed(displayedRecentRows, key = { _, thread -> "recent-${thread.id}" }) { index, thread ->
+                    val itemKey = "recent-${thread.id}"
+                    val draggingSelf = dragController.isItemActivelyDragging(itemKey) || dragController.isItemSettling(itemKey)
+                    Box(
+                        Modifier
+                            .draggableThreadRowEffect(itemKey, dragController, Accent, Ink)
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = if (draggingSelf) null else KhMotion.offsetSpring,
+                                fadeOutSpec = tween(120),
+                            ),
+                    ) {
+                        swipeRow(itemKey, thread) { ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, displayedRecentRows.size), sending = thread.id in sendingAt, sendFailure = failedSendByThread[thread.id], muted = thread.id in mutedThreadIds, shared = tab !in DESKTOP_MIRRORED_PIN_TABS || !thread.pinned, onLongPress = null) { openThread(thread) } }
+                    }
+                }
+            }
+            if (displayedPinned.isNotEmpty()) {
                 item {
-                    ThreadSection("置顶", Icons.Default.PushPin, pinned.size) {
+                    ThreadSection("置顶", Icons.Default.PushPin, displayedPinned.size) {
                         PinnedSortButton(completionSortEnabled) { haptics.tick(); completionSortEnabled = !completionSortEnabled }
                     }
                 }
-                if (completionSortEnabled && pinned.any { it.id !in knownCompletions }) item { PinnedSortHint() }
-                itemsIndexed(pinned, key = { _, thread -> thread.id }) { index, thread ->
-                    Box(Modifier.animateItem(fadeInSpec = tween(180), placementSpec = KhMotion.offsetSpring, fadeOutSpec = tween(120))) {
-                        ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, pinned.size), showPin = false, onLongPress = threadMenu(thread)) { openThread(thread) }
+                if (completionSortEnabled && displayedPinned.any { it.id !in knownCompletions }) item { PinnedSortHint() }
+                itemsIndexed(displayedPinned, key = { _, thread -> thread.id }) { index, thread ->
+                    val draggingSelf = dragController.isItemActivelyDragging(thread.id) || dragController.isItemSettling(thread.id)
+                    Box(
+                        Modifier
+                            .draggableThreadRowEffect(thread.id, dragController, Accent, Ink)
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = if (draggingSelf) null else KhMotion.offsetSpring,
+                                fadeOutSpec = tween(120),
+                            ),
+                    ) {
+                        swipeRow("pinned-${thread.id}", thread) { ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, displayedPinned.size), sending = thread.id in sendingAt, sendFailure = failedSendByThread[thread.id], muted = thread.id in mutedThreadIds, showPin = false, onLongPress = null) { openThread(thread) } }
                     }
                 }
             }
-            if (recentChats.isNotEmpty()) {
-                item { ThreadSection("最近对话", Icons.Default.Forum, recentChats.size) }
-                itemsIndexed(recentChats, key = { _, thread -> thread.id }) { index, thread ->
-                    Box(Modifier.animateItem(fadeInSpec = tween(180), placementSpec = KhMotion.offsetSpring, fadeOutSpec = tween(120))) {
+            if (displayedRecentChats.isNotEmpty()) {
+                item { ThreadSection("最近对话", Icons.Default.Forum, displayedRecentChats.size) }
+                itemsIndexed(displayedRecentChats, key = { _, thread -> thread.id }) { index, thread ->
+                    val draggingSelf = dragController.isItemActivelyDragging(thread.id) || dragController.isItemSettling(thread.id)
+                    Box(
+                        Modifier
+                            .draggableThreadRowEffect(thread.id, dragController, Accent, Ink)
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = if (draggingSelf) null else KhMotion.offsetSpring,
+                                fadeOutSpec = tween(120),
+                            ),
+                    ) {
                         // Already shown under "最近": that card is the one that grows into the conversation.
-                        ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, recentChats.size), shared = thread.id !in recentIds, onLongPress = threadMenu(thread)) { openThread(thread) }
+                        swipeRow("chats-${thread.id}", thread) { ThreadRow(thread, liveStatuses[thread.id] ?: thread.status, groupPosition(index, displayedRecentChats.size), sending = thread.id in sendingAt, sendFailure = failedSendByThread[thread.id], muted = thread.id in mutedThreadIds, shared = thread.id !in recentIds, onLongPress = null) { openThread(thread) } }
                     }
                 }
             }
+        }
+        if (tab == homeBackend && !selecting) NewActivityAbove(listState, attentionIds.map { "recent-$it" }, returnedId, revealSendingId != null, Accent)
         }
         }
         }
@@ -1573,24 +2106,54 @@ private fun HomeScreen(vm: BridgeViewModel) {
     val navState = remember { SeekableTransitionState(selectedId) }
     val navTransition = rememberTransition(navState, label = "list-conversation")
     LaunchedEffect(selectedId) { if (navState.targetState != selectedId || navState.currentState != selectedId) navState.animateTo(selectedId) }
-    PredictiveBackHandler(enabled = selectedId != null) { progress ->
+    // Keep a regular callback registered across restore, enter, drag and exit.
+    // During the fade selectedId is already null but the reader is still on screen.
+    val backRoute = conversationBack(selectedId, restoreId, openRequest,
+        leaving = navState.currentState != null || navState.targetState != null,
+        returningToList = returningToList)
+    BackHandler(enabled = backRoute != ConversationBack.System) {
+        when (backRoute) {
+            ConversationBack.Close -> closeThread()
+            ConversationBack.CancelRestore -> {
+                OpenThreadRequests.pending.value = null
+                restoreId = null
+                vm.clearLastViewedThreadId()
+                returningToList = true
+            }
+            ConversationBack.Consume, ConversationBack.System -> Unit
+        }
+    }
+    // Seek only a fully opened conversation. A back press while opening
+    // uses the regular handler instead of racing animateTo.
+    PredictiveBackHandler(enabled = selectedId != null && navState.currentState == selectedId) { progress ->
         val open = selectedId
         try {
             progress.collect { event -> navState.seekTo(event.progress * 0.92f, targetState = null) }
-            closeThread()
+            if (open != null && selectedId == open) closeThread()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            navState.animateTo(open)
+            if (open != null && selectedId == open) {
+                listScrollStore.restorePreOpenSnapshot(connectorId to homeBackend)
+                navState.animateTo(open)
+            }
             throw cancelled
         }
     }
     Row(Modifier.fillMaxSize()) {
-    if (CodexLayout) CodexNavigationRail(
-        home = { if (selectedId != null) closeThread() },
-        create = { if (selectedId != null) closeThread(); create = true },
-        devices = { if (selectedId != null) closeThread(); devices = true; vm.refreshDevices() },
-        settings = { if (selectedId != null) closeThread(); accountSheet = true },
-        avatar = { UserAvatar(account?.displayName ?: "KH", account?.avatarUrl, 28) },
-    )
+    if (CodexLayout && !editorPage) WorkbenchChromeGuard(workbenchOverlay, dismissWorkbenchSheet) {
+        CodexNavigationRail(
+            home = { if (selectedId != null) closeThread(); showWorkbench = false },
+            create = if (showWorkbench) null else {
+                { if (selectedId != null) closeThread(); create = true }
+            },
+            showSearch = workbenchList || (!showWorkbench && selectedId == null && !selecting),
+            searching = (workbenchSearching && workbenchList) || searchingChats,
+            search = { if (showWorkbench) listAction = WorkbenchListAction.Search else openChatSearch() },
+            devices = { if (selectedId != null) closeThread(); devices = true; vm.refreshDevices() },
+            skydive = { skyEntry(SkyEntryStyle.Rail) },
+            settings = { if (selectedId != null) closeThread(); accountSheet = true },
+            avatar = { UserAvatar(account?.displayName ?: "KH", account?.avatarUrl, 28) },
+        )
+    }
     Box(Modifier.weight(1f).fillMaxHeight()) {
     SharedTransitionLayout {
         navTransition.AnimatedContent(
@@ -1612,8 +2175,18 @@ private fun HomeScreen(vm: BridgeViewModel) {
                 if (shownId == null) listPane()
                 // An open conversation stays open whichever computer is chosen
                 // (its computer can change while it is open).
-                else consented.firstOrNull { it.id == shownId }?.let { target ->
-                    androidx.compose.runtime.CompositionLocalProvider(
+                else {
+                    val target = consented.firstOrNull { it.id == shownId }
+                    if (target == null) {
+                        LaunchedEffect(shownId, threadsLoaded) {
+                            if (shouldAutoCloseMissingThread(threadsLoaded, selectedId, shownId, targetFound = false)) {
+                                vm.closeTask()
+                                vm.clearLastViewedThreadId()
+                                selectedId = null
+                            }
+                        }
+                        listPane()
+                    } else androidx.compose.runtime.CompositionLocalProvider(
                         LocalAgentBackend provides target.backend,
                         LocalAgentName provides when (target.backend) { "claude" -> "Claude"; "pi" -> "Pi"; "antigravity" -> "反重力"; "dsh" -> "DeepSeek"; "hermes" -> "Hermes"; else -> "Codex" },
                         // Kept per session: a new instance each time the thread list
@@ -1622,6 +2195,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
                         LocalSelfAvatar provides ((account?.displayName ?: "我") to account?.avatarUrl),
                         LocalChatPeer provides (target.id to target.title),
                         LocalComputerFiles provides remember(target.id, target.cwd) { ComputerFileSource(target.id, target.cwd, vm) },
+                        LocalShellRunner provides remember(target.id, target.cwd, target.connectorId) { vm.shellRunner(target.id, target.cwd) },
                     ) {
                         ThreadScreen(vm, target, closeThread)
                         ComputerFileDialog(vm)
@@ -1632,7 +2206,52 @@ private fun HomeScreen(vm: BridgeViewModel) {
             }
         }
     }
+    BackgroundFileCornerOverlay(
+        tasks = backgroundFileTasks,
+        visible = activeComputerFileView == null && activeComputerFile == null,
+        inConversation = selectedId != null,
+        onOpenTask = { task ->
+            fetchedFiles = false
+            accountSheet = false
+            devices = false
+            val targetId = task.threadId
+            if (!targetId.isNullOrBlank()) {
+                val targetThread = allThreads.firstOrNull { it.id == targetId }
+                if (targetThread != null) {
+                    val agent = backendTab(targetThread.backend)
+                    if (agent == "claude" && !claudeConsent.enabled) {
+                        homeBackend = "claude"
+                        claudeNotice = true
+                    } else {
+                        val owner = targetThread.connectorId.takeIf { multiPc && it.isNotBlank() }
+                        if (owner != null && (owner != connectorId || agentConnectorIds[agent] != owner)) {
+                            vm.selectConnectorForAgent(agent, owner, agentTabs)
+                        }
+                        if (selectedId != targetId) {
+                            if (selectedId == null) listScrollStore.captureBeforeOpen(connectorId to agent)
+                            homeBackend = agent
+                            vm.saveHomeBackend(agent)
+                            selectedId = targetId
+                            vm.saveLastViewedThreadId(targetId)
+                            vm.open(targetId)
+                        }
+                    }
+                }
+            }
+            vm.activateBackgroundFileTask(task.key)
+        },
+        onCancelOrDismissTask = { task -> vm.dismissOrCancelBackgroundFileTask(task.key) },
+    )
     }
+    }
+    if (canOpenWorkbenchCreation && showWorkbenchCreation) {
+        WorkbenchCreationDialog(
+            onDismiss = { showWorkbenchCreation = false },
+            onChoose = { action ->
+                showWorkbenchCreation = false
+                listAction = action
+            },
+        )
     }
     // Started from the phone: the conversation shows at once, with the first
     // message, while the computer creates it (it used to wait on the list).
@@ -1645,25 +2264,50 @@ private fun HomeScreen(vm: BridgeViewModel) {
     }
     if (selectedId != null) {
         GlobalMessage(vm)
+        GlobalToast(vm)
         claudeWorkspaceTrust?.let { request -> ClaudeWorkspaceTrustDialog(request, claudeTrustWorking, vm::confirmClaudeWorkspaceTrust, vm::cancelClaudeWorkspaceTrust) }
         return
     }
     if (create) key(connectorId) { NewTaskDialog(homeBackend, capabilities.models, vm::newTaskModels, claudeModels, recentWorkdirs(threads), capabilities.codexSandboxBlocked, claudeConsent.enabled, selectedSystem,
-        listOf("dsh", "claude", "hermes", "pi").filter(notInstalled).toSet(), { claudeNotice = true }, { create = false }) { cwd, prompt, mode, collaborationMode, backend, model, effort ->
-        vm.newTask(cwd, prompt, mode, collaborationMode, backend, model, effort)
+        listOf("dsh", "claude", "hermes", "pi", "antigravity").filter(notInstalled).toSet(),
+        antigravityProjectsFromThreads(threads), vm::antigravityProjects, vm::antigravityNewTaskModels,
+        { claudeNotice = true }, { create = false }) { cwd, prompt, mode, collaborationMode, backend, model, effort, projectId ->
+        vm.newTask(cwd, prompt, mode, collaborationMode, backend, model, effort, projectId)
         // Show the tab the new task lands in.
         if (backend in visibleAgents && backend != homeBackend) { homeBackend = backend; vm.saveHomeBackend(backend) }
         create = false
     } }
     var piProviders by remember { mutableStateOf(false) }
-    var fetchedFiles by rememberSaveable { mutableStateOf(false) }
     val settingsClaudeUsage by vm.claudeUsage.collectAsState()
     LaunchedEffect(accountSheet) { if (accountSheet) vm.claudeUsage() }
+    // Reopening from any list restores the same lease, without replaying the initial mic request.
+    if (skyRequest != 0) {
+        val repo = vm.repository
+        val pinned = remember { skyTarget }
+        val skyAutoListen = remember { skyListen }
+        val wasDirect = remember { repo.directMode() }
+        val quota by repo.skyQuota.collectAsState()
+        if (skyTarget != pinned || wasDirect != repo.directMode() ||
+            (!wasDirect && pinned != null && pinned !in computerIds)) {
+            LaunchedEffect(Unit) { skyRequest = 0 }
+        } else SkydiveDialog(computers.firstOrNull { it.id == pinned }?.name ?: "Windows 电脑",
+            wasDirect, { if (wasDirect) repo.skydiveLink() else repo.accountSkydiveLink(pinned) },
+            temporary = repo::temporarySkydive, dismiss = { skyRequest = 0 }, autoStart = true,
+            listenOnConnect = skyAutoListen && !wasDirect, quota = quota?.takeIf { !wasDirect && it.pc == pinned },
+            openRequest = skyRequest, allowCapture = skyCapture)
+    }
     if (accountSheet) AccountDialog(account, vm.usingV2(), close = { accountSheet = false },
+        skyListen = skyListen, skyListenChanged = listenKey?.let { key ->
+            { enabled: Boolean -> skyListen = enabled; skyPrefs.edit().putBoolean(key, enabled).apply() }
+        },
+        skyCapture = skyCapture, skyCaptureChanged = { enabled: Boolean ->
+            skyCapture = enabled; skyPrefs.edit().putBoolean(SKY_ALLOW_CAPTURE_KEY, enabled).apply()
+        },
         claudeEnabled = claudeConsent.enabled, claudeNotice = { claudeNotice = true }, disableClaude = { vm.setClaudeConsent(false) },
         unit = tokenDisplayUnit, unitChanged = vm::saveTokenDisplayUnit, scrollState = accountScroll,
         lightMode = lightMode, lightModeChanged = vm::saveLightMode,
         showPcLoad = showPcLoad, showPcLoadChanged = vm::saveShowPcLoad,
+        hideGroupedThreads = hideGroupedThreads, hideGroupedThreadsChanged = vm::saveHideGroupedThreads,
         claudeStatusline = settingsClaudeUsage?.statusline, claudeStatuslineChanged = vm::setClaudeStatusline,
         fetchedFiles = { accountSheet = false; fetchedFiles = true; vm.refreshFetchedFiles() },
         visibleAgents = visibleAgents, agentOrder = agentOrder, agentSettings = { agentSettingsReturnAccount = true; accountSheet = false; agentSettings = true },
@@ -1673,7 +2317,8 @@ private fun HomeScreen(vm: BridgeViewModel) {
         logout = { accountSheet = false; vm.logout() },
         direct = { accountSheet = false; vm.enterDirectPairing() },
         restoreServer = { accountSheet = false; vm.restoreServerConnection() },
-        piSettings = if (threads.any { it.backend == "pi" }) ({ accountSheet = false; piProviders = true }) else null)
+        piSettings = if (threads.any { it.backend == "pi" }) ({ accountSheet = false; piProviders = true }) else null,
+        tokenDashboard = { accountSheet = false; showTokenDashboard = true })
     if (agentSettings) AgentVisibilityDialog(visibleAgents, agentOrder, agentStates, notInstalled, {
         agentSettings = false
         if (agentSettingsReturnAccount) accountSheet = true
@@ -1685,18 +2330,8 @@ private fun HomeScreen(vm: BridgeViewModel) {
     if (piProviders) PiProvidersDialog(vm) { piProviders = false; accountSheet = true }
     if (devices) DevicesDialog(vm, homeBackend, agentTabs) { devices = false; accountSheet = true }
     if (fetchedFiles) { FetchedFilesPage(vm) { fetchedFiles = false; accountSheet = true }; ComputerFileDialog(vm); ComputerFileViewer(vm) }
+    else { ComputerFileDialog(vm); ComputerFileViewer(vm) }
     claudeWorkspaceTrust?.let { request -> ClaudeWorkspaceTrustDialog(request, claudeTrustWorking, vm::confirmClaudeWorkspaceTrust, vm::cancelClaudeWorkspaceTrust) }
-    menuThread?.let { thread ->
-        ThreadActionDialog(thread, close = { menuThread = null }, rename = { menuThread = null; renameThread = thread },
-            choosePins = if (thread.backend == "dsh") ({ menuThread = null; pinPicker = true }) else null,
-            changeAvatar = if (ChatLayout || CodexLayout) ({ menuThread = null; avatarThread = thread }) else null,
-            archive = { menuThread = null; vm.archiveThreads(listOf(thread), !thread.archived) },
-            multiSelect = if (ChatLayout || CodexLayout) ({ menuThread = null; selecting = true; selectedIds = setOf(thread.id) }) else null) {
-            menuThread = null
-            vm.pin(thread.id, !thread.pinned)
-            Toast.makeText(homeContext, if (thread.pinned) "正在电脑端取消置顶…" else "正在电脑端置顶…", Toast.LENGTH_SHORT).show()
-        }
-    }
     avatarThread?.let { thread -> AvatarPickerDialog(thread.id, thread.title) { avatarThread = null } }
     if (pinPicker) {
         val dshThreads = threads.filter { backendTab(it.backend) == "dsh" && !it.archived }
@@ -1727,14 +2362,19 @@ private fun HomeScreen(vm: BridgeViewModel) {
         decline = { vm.setClaudeConsent(false); claudeNotice = false; restoreId = null },
     )
     GlobalMessage(vm)
+    GlobalToast(vm)
 }
 
 /** The reference's narrow workspace rail, with only real khLink actions. */
 @Composable
 private fun CodexNavigationRail(
     home: () -> Unit,
-    create: () -> Unit,
+    create: (() -> Unit)?,
+    showSearch: Boolean,
+    searching: Boolean,
+    search: () -> Unit,
     devices: () -> Unit,
+    skydive: @Composable () -> Unit,
     settings: () -> Unit,
     avatar: @Composable () -> Unit,
 ) {
@@ -1747,8 +2387,16 @@ private fun CodexNavigationRail(
             Icon(Icons.Default.Home, "会话列表", Modifier.size(21.dp), tint = Ink)
         }
         Spacer(Modifier.height(8.dp))
-        IconButton(create, Modifier.size(48.dp)) { Icon(Icons.Outlined.Edit, "新建对话", Modifier.size(20.dp), tint = Muted) }
+        if (showSearch) {
+            IconButton(search, Modifier.size(48.dp).background(if (searching) P.selected else Color.Transparent, RoundedCornerShape(12.dp))) {
+                Icon(Icons.Default.Search, "搜索会话", Modifier.size(20.dp), tint = if (searching) Ink else Muted)
+            }
+        }
+        if (create != null) {
+            IconButton(create, Modifier.size(48.dp)) { Icon(Icons.Outlined.Edit, "新建对话", Modifier.size(20.dp), tint = Muted) }
+        }
         IconButton(devices, Modifier.size(48.dp)) { Icon(Icons.Outlined.Devices, "电脑和设备", Modifier.size(20.dp), tint = Muted) }
+        skydive()
         // Account and settings: only the avatar at the bottom (2026-11-05:
         // a gear here and an avatar at the top right did the same).
         Spacer(Modifier.weight(1f))
@@ -1932,38 +2580,123 @@ private fun ClaudeQuotaStrip(vm: BridgeViewModel, inCard: Boolean = false) {
     }
 }
 
-/**
- * Header parts that fold away while the list scrolls up and unfold while it
- * scrolls down, following the finger pixel for pixel; on release they settle
- * fully open or closed, continuing the way the finger last moved.
- */
-@Stable
-private class FoldState {
-    var fraction by mutableFloatStateOf(0f) // 0 = open, 1 = folded
-    val heights = HashMap<String, Int>()
-    private var lastDy = 0f
-    val connection = object : NestedScrollConnection {
-        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-            val total = heights.values.sum().toFloat()
-            if (total <= 0f || available.y == 0f) return Offset.Zero
-            lastDy = available.y
-            val before = fraction
-            fraction = (before - available.y / total).coerceIn(0f, 1f)
-            return Offset(0f, (before - fraction) * total)
-        }
-
-        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-            val target = if (lastDy < 0f) (if (fraction > 0.15f) 1f else 0f) else (if (fraction < 0.85f) 0f else 1f)
-            if (fraction != target) {
-                androidx.compose.animation.core.animate(fraction, target, animationSpec = androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 500f)) { value, _ -> fraction = value }
+@Composable
+private fun AntigravityQuotaStrip(vm: BridgeViewModel, inCard: Boolean = false) {
+    val observedUsage by vm.antigravityUsage.collectAsState()
+    val connection by vm.connection.collectAsState()
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var refreshingSince by remember { mutableStateOf(0L) }
+    var refreshHelp by remember { mutableStateOf(false) }
+    var refreshResultBefore by remember { mutableStateOf(0L) }
+    val usage = observedUsage?.displayAt(now)
+    LaunchedEffect(connection) { if (connection == ConnectionState.Online) vm.antigravityUsage() }
+    LaunchedEffect(Unit) {
+        var lastRead = 0L
+        while (true) {
+            delay(30_000); now = System.currentTimeMillis()
+            if (vm.connection.value == ConnectionState.Online && (vm.antigravityUsage.value == null || now - lastRead > 120_000)) {
+                vm.antigravityUsage(); lastRead = now
             }
-            return Velocity.Zero
         }
     }
+    LaunchedEffect(usage?.updatedAt) { if (refreshingSince > 0 && (usage?.updatedAt ?: 0L) >= refreshingSince) refreshingSince = 0L }
+    LaunchedEffect(usage?.refreshResultAt) {
+        if (refreshingSince > 0 && (usage?.refreshResultAt ?: 0L) != refreshResultBefore) {
+            refreshHelp = usage?.refreshUnavailableReason != null
+            refreshingSince = 0L
+        }
+    }
+    if (refreshHelp) AlertDialog(
+        onDismissRequest = { refreshHelp = false },
+        title = { Text("反重力用量未更新") },
+        text = { Text(usage?.refreshHelp() ?: "暂时无法读取反重力剩余用量。") },
+        confirmButton = { TextButton(onClick = { refreshHelp = false }) { Text("知道了") } },
+    )
+    LaunchedEffect(refreshingSince) { if (refreshingSince > 0) { delay(60_000); refreshingSince = 0L } }
+    val refreshing = refreshingSince > 0
+    val groups = usage?.groups.orEmpty()
+    val anyExpired = groups.any { g ->
+        listOfNotNull(g.fiveHour, g.sevenDay).any { it.stale && it.remainingPercent == null }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = if (inCard) 4.dp else 12.dp).padding(top = if (inCard) 6.dp else 0.dp, bottom = 6.dp),
+        color = if (inCard) Color.Transparent else SurfaceAlt.copy(alpha = 0.62f),
+        shape = RoundedCornerShape(12.dp),
+        border = if (inCard) null else BorderStroke(0.5.dp, Divider.copy(alpha = 0.8f)),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                val freshness = usage?.freshnessLabel(now) ?: "点右侧刷新获取反重力用量"
+                val headerText = buildString {
+                    append(freshness)
+                    val credits = usage?.credits
+                    if (credits != null && credits > 0) append(" · 积分 $credits")
+                }
+                Text(
+                    headerText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (anyExpired) Danger else Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { contentDescription = headerText },
+                )
+                if (groups.isEmpty()) {
+                    Text(
+                        if (refreshing) "正在从电脑反重力窗口读取剩余用量…" else "Gemini 与 Claude / GPT 剩余用量",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    groups.forEachIndexed { idx, group ->
+                        if (idx > 0) HorizontalDivider(color = Divider.copy(alpha = 0.45f), thickness = 0.5.dp)
+                        Text(
+                            group.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Muted,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        group.fiveHour?.let { fh ->
+                            AntigravityQuotaRow("5小时", fh, fiveHourResetLabel(fh.resetsAt, now, fh.remainingPercent, false), now)
+                        }
+                        group.sevenDay?.let { sd ->
+                            AntigravityQuotaRow("本周", sd, weeklyResetLabel(sd.resetsAt, now, false), now)
+                        }
+                    }
+                }
+            }
+            IconButton(
+                onClick = {
+                    if (!refreshing) {
+                        refreshResultBefore = usage?.refreshResultAt ?: 0L
+                        refreshingSince = System.currentTimeMillis()
+                        vm.refreshAntigravityUsage()
+                    }
+                },
+                enabled = connection == ConnectionState.Online && !refreshing,
+                modifier = Modifier.size(40.dp).semantics { contentDescription = "刷新反重力用量" },
+            ) {
+                if (refreshing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Accent)
+                else Icon(Icons.Default.Refresh, null, Modifier.size(18.dp), tint = Accent)
+            }
+        }
+    }
+}
 
-    /** Opens everything again, as when the list is pulled back down. */
-    suspend fun expand() {
-        androidx.compose.animation.core.animate(fraction, 0f, animationSpec = androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 500f)) { value, _ -> fraction = value }
+@Composable
+private fun AntigravityQuotaRow(label: String, window: AntigravityQuotaWindow, reset: String, now: Long) {
+    val remaining = window.remainingPercent
+    val color = when { remaining == null -> Muted; remaining < 20 -> Danger; else -> P.claudeInk }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(38.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
+        QuotaBar(remaining, false, Modifier.width(64.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(window.remainingLabel(now), style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Spacer(Modifier.width(8.dp))
+        Text(reset, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1972,13 +2705,13 @@ private class FoldState {
  * negatively, so the list still moves exactly with the finger.
  */
 @Composable
-private fun FoldIn(state: FoldState, key: String, content: @Composable () -> Unit) {
+private fun FoldIn(state: HomeListHeaderState, key: String, content: @Composable () -> Unit) {
     DisposableEffect(key) { onDispose { state.heights.remove(key) } }
     Box(
         Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
             val placeable = measurable.measure(constraints.copy(minHeight = 0))
             state.heights[key] = -placeable.height
-            val f = state.fraction
+            val f = 1f - state.title.fraction
             val height = (placeable.height * f).roundToInt()
             layout(placeable.width, height) {
                 placeable.placeWithLayer(0, height - placeable.height) { alpha = ((f - 0.35f) / 0.65f).coerceIn(0f, 1f) }
@@ -1997,25 +2730,41 @@ private fun connectionColor(connection: ConnectionState): Color = when (connecti
     ConnectionState.Offline -> P.danger
 }
 
+/** Keep native navigation behind the workbench's modal touch and accessibility boundary. */
+@Composable
+private fun WorkbenchChromeGuard(overlay: WorkbenchOverlay, dismiss: () -> Unit, content: @Composable () -> Unit) {
+    val blocked = overlay == WorkbenchOverlay.Sheet || overlay == WorkbenchOverlay.Menu
+    Box(if (blocked) Modifier.clearAndSetSemantics {} else Modifier) {
+        content()
+        if (blocked) {
+            val scrim = when {
+                overlay == WorkbenchOverlay.Menu -> Color.Transparent
+                ChatLayout -> Color.Black.copy(alpha = .4f)
+                CodexLayout -> Color(0x7A0F1420)
+                else -> Color.Black.copy(alpha = 1f / 3)
+            }
+            Box(Modifier.matchParentSize().background(scrim)
+                .clickable(interactionSource = null, indication = null, onClickLabel = "收起菜单", onClick = dismiss))
+        }
+    }
+}
+
 /** The home header's first line: logo, connection, refresh, new task and the account. */
 @Composable
 private fun HomeTitleBar(
     status: String,
     connection: ConnectionState,
     refreshing: Boolean,
-    usage: () -> Unit,
     refresh: () -> Unit,
-    create: () -> Unit,
+    actions: @Composable () -> Unit,
+    pinnedSortActive: Boolean? = null,
+    onTogglePinnedSort: (() -> Unit)? = null,
     avatar: @Composable () -> Unit,
     openAccount: () -> Unit,
 ) {
-    val spin = rememberInfiniteTransition(label = "home-refresh")
-    val rotation by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(800), RepeatMode.Restart), label = "home-refresh-rotation")
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!StudioLayout) {
-            Image(painterResource(R.drawable.khlink_logo), null, Modifier.size(24.dp), contentScale = ContentScale.Fit)
-            Spacer(Modifier.width(5.dp))
-        }
+        Image(painterResource(R.drawable.khlink_logo), null, Modifier.size(24.dp), contentScale = ContentScale.Fit)
+        Spacer(Modifier.width(5.dp))
         Column(Modifier.weight(1f)) {
             KhLinkWordmark(18.sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2024,11 +2773,37 @@ private fun HomeTitleBar(
                 Text(status, style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        IconButton(refresh, Modifier.size(40.dp), enabled = !refreshing) {
-            Icon(Icons.Default.Refresh, "刷新", Modifier.size(20.dp).graphicsLayer { rotationZ = if (refreshing) rotation else 0f }, tint = Ink)
+        if (pinnedSortActive != null && onTogglePinnedSort != null) {
+            val active = pinnedSortActive
+            IconButton(
+                onClick = onTogglePinnedSort,
+                modifier = Modifier.size(38.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (active) Accent.copy(alpha = 0.14f) else Color.Transparent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Sort,
+                        contentDescription = if (active) "恢复置顶原顺序" else "置顶按完成时间排序",
+                        modifier = Modifier.size(19.dp),
+                        tint = if (active) Accent else Ink,
+                    )
+                }
+            }
         }
-        IconButton(usage, Modifier.size(40.dp)) { Icon(Icons.Default.PieChart, "对话 Token 用量", Modifier.size(20.dp), tint = Ink) }
-        if (!StudioLayout) IconButton(create, Modifier.size(40.dp)) { Icon(Icons.Default.Add, "新任务", Modifier.size(22.dp), tint = Ink) }
+        IconButton(refresh, Modifier.size(38.dp), enabled = !refreshing) {
+            val rotation = if (refreshing) {
+                val spin = rememberInfiniteTransition(label = "home-refresh")
+                spin.animateFloat(0f, 360f, infiniteRepeatable(tween(800), RepeatMode.Restart), label = "rotation")
+            } else null
+            Icon(Icons.Default.Refresh, if (refreshing) "正在刷新" else "刷新",
+                Modifier.size(20.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f }, tint = Ink)
+        }
+        actions()
         // The Codex theme has the avatar at the bottom of its rail instead.
         if (!CodexLayout) IconButton(openAccount, Modifier.size(44.dp)) { avatar() }
     }
@@ -2036,7 +2811,8 @@ private fun HomeTitleBar(
 
 /** What is left of the header when it is folded: where you are, and "+". Tap to open it again. */
 @Composable
-private fun FoldedHomeBar(agent: String, count: Int, computer: String?, connection: ConnectionState, expand: () -> Unit, create: () -> Unit) {
+private fun FoldedHomeBar(agent: String, count: Int, computer: String?, connection: ConnectionState, expand: () -> Unit,
+    skydive: @Composable () -> Unit, create: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().height(44.dp).clickable(onClickLabel = "展开顶部") { expand() }.padding(start = 14.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2055,6 +2831,7 @@ private fun FoldedHomeBar(agent: String, count: Int, computer: String?, connecti
             Box(Modifier.size(6.dp).background(connectionColor(connection), CircleShape))
         }
         Icon(Icons.Default.UnfoldMore, null, Modifier.size(18.dp), tint = Muted)
+        skydive()
         IconButton(create, Modifier.size(40.dp)) { Icon(Icons.Default.Add, "新任务", Modifier.size(22.dp), tint = Ink) }
     }
 }
@@ -2100,13 +2877,13 @@ private fun Modifier.groupOutline(pos: GroupPos, color: Color): Modifier = drawW
 }
 
 @Composable
-private fun FoldAway(state: FoldState, key: String, content: @Composable () -> Unit) {
+private fun FoldAway(state: HomeListHeaderState, key: String, content: @Composable () -> Unit) {
     DisposableEffect(key) { onDispose { state.heights.remove(key) } }
     Box(
         Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
             val placeable = measurable.measure(constraints.copy(minHeight = 0))
             state.heights[key] = placeable.height
-            val f = state.fraction
+            val f = 1f - state.title.fraction
             val height = (placeable.height * (1f - f)).roundToInt()
             // Slides up under the part above while fading, rather than being cut off.
             layout(placeable.width, height) {
@@ -2122,21 +2899,43 @@ private data class RailQuota(val label: String, val remaining: Int?, val reset: 
 
 /** Conversation quota at the left edge. Every theme opens the same quota details. */
 @Composable
-private fun QuotaRail(vm: BridgeViewModel, tab: String, caps: CapabilityState, railWidth: Dp, modifier: Modifier = Modifier) {
+internal fun QuotaRail(vm: BridgeViewModel, tab: String, caps: CapabilityState, railWidth: Dp, modifier: Modifier = Modifier, model: String? = null) {
     val connection by vm.connection.collectAsState()
     val observedUsage by vm.claudeUsage.collectAsState()
+    val observedAgUsage by vm.antigravityUsage.collectAsState()
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     val usage = observedUsage?.displayAt(now)
+    val agUsage = observedAgUsage?.displayAt(now)
     LaunchedEffect(Unit) { while (true) { delay(30_000); now = System.currentTimeMillis() } }
-    LaunchedEffect(connection, tab) { if (tab == "claude" && connection == ConnectionState.Online && vm.claudeUsage.value == null) vm.claudeUsage() }
+    LaunchedEffect(connection, tab) {
+        if (tab == "claude" && connection == ConnectionState.Online && vm.claudeUsage.value == null) vm.claudeUsage()
+        if (tab == "antigravity" && connection == ConnectionState.Online && vm.antigravityUsage.value == null) vm.antigravityUsage()
+    }
+    val agPrimary = if (tab == "antigravity") preferredAntigravityGroup(agUsage, model) else null
     val bars = when (tab) {
         "claude" -> listOf(
             RailQuota("5小时", usage?.fiveHour?.remainingPercent, fiveHourResetLabel(usage?.fiveHour?.resetsAt, now, usage?.fiveHour?.remainingPercent, usage?.fiveHour?.resetEstimated == true), Warm, usage?.fiveHour.remainingLabel(now)),
             RailQuota("本周", usage?.sevenDay?.remainingPercent, weeklyResetLabel(usage?.sevenDay?.resetsAt, now, usage?.sevenDay?.resetEstimated == true), P.info, usage?.sevenDay.remainingLabel(now)),
         )
+        "antigravity" -> listOf(
+            RailQuota("5小时", agPrimary?.fiveHour?.remainingPercent, fiveHourResetLabel(agPrimary?.fiveHour?.resetsAt, now, agPrimary?.fiveHour?.remainingPercent, false), Warm, agPrimary?.fiveHour.remainingLabel(now)),
+            RailQuota("本周", agPrimary?.sevenDay?.remainingPercent, weeklyResetLabel(agPrimary?.sevenDay?.resetsAt, now, false), P.info, agPrimary?.sevenDay.remainingLabel(now)),
+        )
         "codex" -> listOf(RailQuota("本周", caps.weeklyRemainingPercent, capsResetLabel(caps)?.let { "重置 $it" }, P.info))
         else -> return
     }
+    val popupBars = if (tab == "antigravity" && !agUsage?.groups.isNullOrEmpty()) {
+        agUsage!!.groups.flatMap { group ->
+            buildList {
+                group.fiveHour?.let { fh ->
+                    add(RailQuota("${group.name} 5小时", fh.remainingPercent, fiveHourResetLabel(fh.resetsAt, now, fh.remainingPercent, false), Warm, fh.remainingLabel(now)))
+                }
+                group.sevenDay?.let { sd ->
+                    add(RailQuota("${group.name} 本周", sd.remainingPercent, weeklyResetLabel(sd.resetsAt, now, false), P.info, sd.remainingLabel(now)))
+                }
+            }
+        }
+    } else bars
     val skin = LocalKhLinkSkin.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     var details by remember { mutableStateOf(false) }
@@ -2150,8 +2949,7 @@ private fun QuotaRail(vm: BridgeViewModel, tab: String, caps: CapabilityState, r
                 QuotaGauge(bar.remaining, if (bar.remaining != null && bar.remaining < 20) Danger else bar.color, skin)
             }
         }
-        if (skin.studioLayout) Column(verticalArrangement = Arrangement.spacedBy(5.dp)) { gauges() }
-        else Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) { gauges() }
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) { gauges() }
         if (details) {
             Popup(
                 alignment = Alignment.CenterStart,
@@ -2162,7 +2960,8 @@ private fun QuotaRail(vm: BridgeViewModel, tab: String, caps: CapabilityState, r
                 Surface(shape = RoundedCornerShape(14.dp), color = Paper, shadowElevation = 6.dp, border = BorderStroke(0.5.dp, Divider)) {
                     Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (tab == "claude") Text(usage?.freshnessLabel(now) ?: "暂时无法获取", style = MaterialTheme.typography.labelSmall, color = Muted)
-                        bars.forEach { bar ->
+                        if (tab == "antigravity") Text(agUsage?.freshnessLabel(now) ?: "暂未读取", style = MaterialTheme.typography.labelSmall, color = Muted)
+                        popupBars.forEach { bar ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(8.dp).background(bar.color, CircleShape))
                                 Spacer(Modifier.width(8.dp))
@@ -2182,7 +2981,7 @@ private fun QuotaGauge(remaining: Int?, color: Color, skin: KhLinkSkin) {
     val level by animateFloatAsState((remaining ?: 0).coerceIn(0, 100) / 100f, tween(700), label = "quota-gauge")
     val track = Divider
     val gaugeSize = when {
-        skin.studioLayout -> Modifier.size(11.dp)
+
         skin.chatLayout -> Modifier.size(4.dp, 55.dp)
         skin.codexLayout -> Modifier.size(4.dp, 64.dp)
         skin.flatLayout -> Modifier.size(5.dp, 45.dp)
@@ -2191,13 +2990,6 @@ private fun QuotaGauge(remaining: Int?, color: Color, skin: KhLinkSkin) {
     androidx.compose.foundation.Canvas(gaugeSize) {
         val fill = if (remaining == null) 0f else level
         when {
-            skin.studioLayout -> {
-                val stroke = Stroke(1.45.dp.toPx(), cap = StrokeCap.Round)
-                val inset = stroke.width / 2
-                drawCircle(track, radius = size.minDimension / 2 - inset, style = stroke)
-                if (fill > 0f) drawArc(color, -90f, 360f * fill, useCenter = false,
-                    topLeft = Offset(inset, inset), size = Size(size.width - stroke.width, size.height - stroke.width), style = stroke)
-            }
             skin.chatLayout || skin.codexLayout -> {
                 val steps = if (skin.chatLayout) 8 else 10
                 val spacing = size.height / steps
@@ -2344,6 +3136,7 @@ private fun ChatStatsCard(
                 agent == "codex" -> { { StatsCodexQuota(caps) } }
                 agent == "claude" && claudeEnabled -> { { ClaudeQuotaStrip(vm, inCard = true) } }
                 agent == "dsh" -> { { DshQuotaStrip(vm, inCard = true) } }
+                agent == "antigravity" -> { { AntigravityQuotaStrip(vm, inCard = true) } }
                 else -> null
             }
             quota?.let { StatsHairline(); it() }
@@ -2526,13 +3319,18 @@ private fun ThreadSection(label: String, image: ImageVector, count: Int, trailin
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 6.dp, end = 6.dp, top = 12.dp, bottom = 6.dp),
+            .padding(
+                start = 6.dp,
+                end = 6.dp,
+                top = 12.dp,
+                bottom = 6.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(image, null, Modifier.size(13.dp), tint = Muted)
         Spacer(Modifier.width(5.dp))
         Text(label, fontSize = 12.sp, color = Muted, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp)
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(6.dp))
         Text("$count", fontSize = 11.sp, color = Muted.copy(alpha = 0.7f))
         if (trailing != null) { Spacer(Modifier.weight(1f)); trailing() }
     }
@@ -2540,14 +3338,23 @@ private fun ThreadSection(label: String, image: ImageVector, count: Int, trailin
 
 @Composable
 private fun PinnedSortButton(active: Boolean, describePins: Boolean = false, onClick: () -> Unit) {
-    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 8.dp)) {
-        val label = when {
-            active && describePins -> "恢复置顶原顺序"
-            active -> "恢复原顺序"
-            describePins -> "置顶按完成时间"
-            else -> "按完成时间"
-        }
-        Text(label, fontSize = 12.sp, color = if (active) Accent else Muted)
+    val label = when {
+        active && describePins -> "恢复置顶原顺序"
+        active -> "恢复原顺序"
+        describePins -> "置顶按完成时间"
+        else -> "按完成时间"
+    }
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (active) Accent.copy(alpha = 0.10f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(13.dp), tint = if (active) Accent else Muted)
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 11.5.sp, color = if (active) Accent else Muted, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal)
     }
 }
 
@@ -2557,23 +3364,43 @@ private fun PinnedSortHint() {
 }
 
 @Composable
-private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loadModels: suspend (String) -> List<Pair<String, String>>, claudeModels: List<ClaudeModel>, allRecentDirs: List<String>, codexSandboxBlocked: Boolean, claudeEnabled: Boolean, system: ComputerSystem?, hiddenAgents: Set<String>, claudeNotice: () -> Unit, close: () -> Unit, create: (String, String, String, String, String, String, String) -> Unit) {
+private fun NewTaskDialog(
+    initialBackend: String,
+    codexModels: List<String>,
+    loadModels: suspend (String) -> List<Pair<String, String>>,
+    claudeModels: List<ClaudeModel>,
+    allRecentDirs: List<String>,
+    codexSandboxBlocked: Boolean,
+    claudeEnabled: Boolean,
+    system: ComputerSystem?,
+    hiddenAgents: Set<String>,
+    fallbackAntigravityProjects: List<AntigravityProject> = emptyList(),
+    loadAntigravityProjects: suspend () -> List<AntigravityProject> = { emptyList() },
+    loadAntigravityModels: suspend (Boolean) -> List<AntigravityNewTaskModel> = { emptyList() },
+    claudeNotice: () -> Unit,
+    close: () -> Unit,
+    create: (String, String, String, String, String, String, String, String) -> Unit,
+) {
     // The permission mode chosen last time, per agent, is where the next task starts.
     val modePrefs = LocalContext.current.getSharedPreferences("new-task", android.content.Context.MODE_PRIVATE)
     // On a computer where Codex's sandbox cannot start PowerShell, every mode
     // but full access hangs, so a new Codex task starts in full access.
-    fun lastMode(agent: String) = if (agent == "codex" && codexSandboxBlocked) "yolo"
-        else modePrefs.getString("mode.$agent", null) ?: if (agent == "claude") "default" else "manual"
-    // A Mac (or Linux) computer: /Users/... folders for every agent, and its
-    // Windows-only agents (DSH, Pi) are not offered.
+    fun lastMode(agent: String) = when {
+        agent == "codex" && codexSandboxBlocked -> "yolo"
+        agent == "antigravity" -> modePrefs.getString("mode.$agent", null) ?: ""
+        else -> modePrefs.getString("mode.$agent", null) ?: if (agent == "claude") "default" else "manual"
+    }
+    // A Mac (or Linux) computer: /Users/... folders for every agent. A new
+    // Antigravity task is offered there only when its connector can start one.
     val unixComputer = system?.unix == true
     val recentDirs = if (unixComputer) allRecentDirs.filter { it.startsWith("/") } else allRecentDirs
     val unixHome = if (unixComputer) system?.home else null
     // Hermes in WSL works in Linux folders; Hermes's Windows install in Windows ones.
     val hermesLocal = system?.hermesLocal == true
     fun unixPaths(agent: String) = unixComputer || (agent == "hermes" && !hermesLocal)
-    val agents = listOf("codex" to "Codex", "dsh" to "DSH", "claude" to "Claude", "hermes" to "Hermes", "pi" to "Pi")
-        .filter { it.first !in hiddenAgents }
+    val agents = listOf("codex" to "Codex", "dsh" to "DSH", "claude" to "Claude", "hermes" to "Hermes", "pi" to "Pi", "antigravity" to "反重力")
+        .filter { (id, _) -> id !in hiddenAgents && !(unixComputer && id == "antigravity" && system?.antigravityNew != true) &&
+            !(unixComputer && id == "claude" && system?.claudeDesktop != true) }
     val initialTab = backendTab(initialBackend)
     val firstBackend = agents.firstOrNull { (id, _) -> id == initialTab && (id != "claude" || claudeEnabled) }?.first ?: "codex"
     var cwd by remember { mutableStateOf(defaultNewTaskDir(recentDirs, unixPaths(firstBackend), unixHome)) }; var prompt by remember { mutableStateOf("") }; var collaborationMode by remember { mutableStateOf("default") }
@@ -2581,10 +3408,65 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
     var mode by remember { mutableStateOf(lastMode(firstBackend)) }
     var model by remember(backend) { mutableStateOf("") }
     var claudeEffort by remember(backend) { mutableStateOf("") }
+    var agEffort by remember(backend) { mutableStateOf("") }
     var models by remember(backend) { mutableStateOf<List<Pair<String, String>>?>(null) }
     var catalogError by remember(backend) { mutableStateOf(false) }
     var customModel by remember(backend) { mutableStateOf(false) }
     var retry by remember(backend) { mutableIntStateOf(0) }
+    var agProjects by remember { mutableStateOf<List<AntigravityProject>?>(null) }
+    var agProjectsError by remember { mutableStateOf(false) }
+    var agProjectsRetry by remember { mutableIntStateOf(0) }
+    var agSelectedProjectId by remember { mutableStateOf("") }
+    var agSelectedCwd by remember { mutableStateOf("") }
+    var agModels by remember { mutableStateOf<List<AntigravityNewTaskModel>?>(null) }
+    var agModelsLoading by remember { mutableStateOf(false) }
+    var agModelsError by remember { mutableStateOf(false) }
+    var agModelsRefreshReq by remember { mutableIntStateOf(0) }
+
+    val effectiveAgProjects = remember(agProjects, fallbackAntigravityProjects) {
+        val loaded = agProjects
+        if (!loaded.isNullOrEmpty()) loaded else fallbackAntigravityProjects
+    }
+    fun selectAgProject(project: AntigravityProject) {
+        agSelectedProjectId = project.id
+        agSelectedCwd = project.cwd
+    }
+    LaunchedEffect(backend, agProjectsRetry) {
+        if (backend == "antigravity") {
+            agProjectsError = false
+            try {
+                val loaded = loadAntigravityProjects()
+                agProjects = loaded
+                val list = loaded.ifEmpty { fallbackAntigravityProjects }
+                if (agSelectedProjectId.isBlank() && agSelectedCwd.isBlank()) {
+                    val first = list.firstOrNull()
+                    if (first != null) selectAgProject(first)
+                    else { agSelectedProjectId = ANTIGRAVITY_STANDALONE_PROJECT_ID; agSelectedCwd = "" }
+                } else if (agSelectedProjectId.isBlank() && agSelectedCwd.isNotBlank()) {
+                    list.firstOrNull { it.cwd.equals(agSelectedCwd, ignoreCase = true) }?.let(::selectAgProject)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                agProjectsError = true
+                if (agSelectedProjectId.isBlank() && agSelectedCwd.isBlank()) {
+                    val first = fallbackAntigravityProjects.firstOrNull()
+                    if (first != null) selectAgProject(first)
+                    else { agSelectedProjectId = ANTIGRAVITY_STANDALONE_PROJECT_ID; agSelectedCwd = "" }
+                }
+            }
+        }
+    }
+    LaunchedEffect(backend, agModelsRefreshReq) {
+        if (backend == "antigravity") {
+            agModelsLoading = true
+            agModelsError = false
+            try {
+                agModels = loadAntigravityModels(agModelsRefreshReq > 0)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { agModelsError = true }
+            finally { agModelsLoading = false }
+        }
+    }
     LaunchedEffect(backend, retry) {
         if (backend in setOf("pi", "dsh", "hermes")) {
             catalogError = false
@@ -2593,10 +3475,15 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
             catch (_: Exception) { catalogError = true }
         }
     }
-    val agentLabel = when (backend) { "claude" -> "Claude Code"; "pi" -> "Pi"; "dsh" -> "DeepSeek"; "hermes" -> "Hermes"; else -> "Codex" }
     LaunchedEffect(backend) {
-        val linux = unixPaths(backend)
-        if (linux != cwd.startsWith("/")) cwd = defaultNewTaskDir(recentDirs, linux, unixHome)
+        if (backend != "antigravity") {
+            val linux = unixPaths(backend)
+            if (linux != cwd.startsWith("/")) cwd = defaultNewTaskDir(recentDirs, linux, unixHome)
+        } else if (agSelectedProjectId.isBlank() && agSelectedCwd.isBlank()) {
+            val first = effectiveAgProjects.firstOrNull()
+            if (first != null) selectAgProject(first)
+            else { agSelectedProjectId = ANTIGRAVITY_STANDALONE_PROJECT_ID; agSelectedCwd = "" }
+        }
     }
     AlertDialog(
         onDismissRequest = close,
@@ -2627,25 +3514,82 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
                         }
                     }
                 }
-                OutlinedTextField(
-                    cwd,
-                    { cwd = it },
-                    Modifier.fillMaxWidth(),
-                    label = { Text("工作目录") },
-                    shape = RoundedCornerShape(10.dp),
-                    singleLine = true,
-                )
-                // Folders used recently on this computer, newest first.
-                if (recentDirs.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    recentDirs.take(12).forEach { dir ->
-                        val chosen = dir.equals(cwd, ignoreCase = true)
+                if (backend == "antigravity") {
+                    val standaloneSelected = agSelectedProjectId == ANTIGRAVITY_STANDALONE_PROJECT_ID
+                    val selectedProject = effectiveAgProjects.firstOrNull {
+                        (agSelectedProjectId.isNotBlank() && it.id.equals(agSelectedProjectId, ignoreCase = true)) ||
+                            (agSelectedCwd.isNotBlank() && it.cwd.equals(agSelectedCwd, ignoreCase = true))
+                    }
+                    val projectOptions = effectiveAgProjects.map { project ->
+                        val key = project.id.ifBlank { "cwd:${project.cwd}" }
+                        SettingOption(key, project.name)
+                    } + SettingOption(ANTIGRAVITY_STANDALONE_PROJECT_ID, "不绑定项目（临时对话）")
+                    val selectedLabel = when {
+                        standaloneSelected -> "不绑定项目（临时对话）"
+                        selectedProject != null -> selectedProject.name
+                        agSelectedCwd.isNotBlank() -> folderName(agSelectedCwd)
+                        else -> "选择反重力项目"
+                    }
+                    Choice("反重力项目", selectedLabel, projectOptions) { key ->
+                        if (key == ANTIGRAVITY_STANDALONE_PROJECT_ID) {
+                            agSelectedProjectId = ANTIGRAVITY_STANDALONE_PROJECT_ID
+                            agSelectedCwd = ""
+                        } else {
+                            val hit = effectiveAgProjects.firstOrNull { it.id == key || "cwd:${it.cwd}" == key }
+                            if (hit != null) selectAgProject(hit)
+                        }
+                    }
+                    if (!standaloneSelected && (selectedProject?.cwd ?: agSelectedCwd).isNotBlank()) {
+                        Text(selectedProject?.cwd ?: agSelectedCwd, color = Muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (effectiveAgProjects.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        effectiveAgProjects.take(10).forEach { project ->
+                            val chosen = !standaloneSelected && (
+                                (project.id.isNotBlank() && project.id.equals(agSelectedProjectId, ignoreCase = true)) ||
+                                    project.cwd.equals(agSelectedCwd, ignoreCase = true)
+                            )
+                            Surface(
+                                Modifier.clickable { selectAgProject(project) },
+                                shape = RoundedCornerShape(50),
+                                color = if (chosen) P.selected else Color.Transparent,
+                                border = BorderStroke(0.5.dp, if (chosen) Accent else Divider),
+                            ) {
+                                Text(project.name, Modifier.padding(horizontal = 10.dp, vertical = 5.dp), color = if (chosen) Accent else Ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
                         Surface(
-                            Modifier.clickable { cwd = dir },
+                            Modifier.clickable { agSelectedProjectId = ANTIGRAVITY_STANDALONE_PROJECT_ID; agSelectedCwd = "" },
                             shape = RoundedCornerShape(50),
-                            color = if (chosen) P.selected else Color.Transparent,
-                            border = BorderStroke(0.5.dp, if (chosen) Accent else Divider),
+                            color = if (standaloneSelected) P.selected else Color.Transparent,
+                            border = BorderStroke(0.5.dp, if (standaloneSelected) Accent else Divider),
                         ) {
-                            Text(folderName(dir), Modifier.padding(horizontal = 10.dp, vertical = 5.dp), color = if (chosen) Accent else Ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            Text("临时对话", Modifier.padding(horizontal = 10.dp, vertical = 5.dp), color = if (standaloneSelected) Accent else Ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                    }
+                    if (agProjectsError) {
+                        TextButton({ agProjectsRetry++ }) { Text("重新读取反重力项目") }
+                    }
+                } else {
+                    OutlinedTextField(
+                        cwd,
+                        { cwd = it },
+                        Modifier.fillMaxWidth(),
+                        label = { Text("工作目录") },
+                        shape = RoundedCornerShape(10.dp),
+                        singleLine = true,
+                    )
+                    // Folders used recently on this computer, newest first.
+                    if (recentDirs.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        recentDirs.take(12).forEach { dir ->
+                            val chosen = dir.equals(cwd, ignoreCase = true)
+                            Surface(
+                                Modifier.clickable { cwd = dir },
+                                shape = RoundedCornerShape(50),
+                                color = if (chosen) P.selected else Color.Transparent,
+                                border = BorderStroke(0.5.dp, if (chosen) Accent else Divider),
+                            ) {
+                                Text(folderName(dir), Modifier.padding(horizontal = 10.dp, vertical = 5.dp), color = if (chosen) Accent else Ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
                         }
                     }
                 }
@@ -2664,6 +3608,32 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
                         Box(Modifier.weight(1f)) { Choice("强度", claudeEffortLabel(claudeEffort), claudeEffortOptions(model, claudeModels)) { claudeEffort = it } }
                     }
                     if (claudeModels.any { it.source == "desktop-session" }) Text("“桌面会话”表示最近在电脑用过，实际可用性以 Claude 桌面端为准。", color = Muted, style = MaterialTheme.typography.bodySmall)
+                } else if (backend == "antigravity") {
+                    val list = agModels.orEmpty()
+                    val chosenModel = list.firstOrNull { it.id == model }
+                    if (list.isNotEmpty()) {
+                        val modelChoices = listOf(SettingOption("", "使用电脑默认模型")) + list.map { SettingOption(it.id, it.label) }
+                        val effortChoices = chosenModel?.efforts.orEmpty()
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.weight(1f)) {
+                                Choice("模型", modelChoices.firstOrNull { it.id == model }?.label ?: "使用电脑默认模型", modelChoices) { picked ->
+                                    model = picked
+                                    val nextModel = list.firstOrNull { it.id == picked }
+                                    agEffort = if (nextModel != null && nextModel.efforts.any { it.first == agEffort }) agEffort else (nextModel?.defaultEffort ?: "")
+                                }
+                            }
+                            if (effortChoices.isNotEmpty()) {
+                                val eOpts = listOf(SettingOption("", "默认")) + effortChoices.map { SettingOption(it.first, it.second) }
+                                Box(Modifier.weight(1f)) {
+                                    Choice("思考强度", eOpts.firstOrNull { it.id == agEffort }?.label ?: "默认", eOpts) { agEffort = it }
+                                }
+                            }
+                        }
+                    } else if (agModelsLoading) {
+                        Text("正在读取模型 · 可直接使用电脑默认模型开始", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        TextButton({ agModelsRefreshReq++ }) { Text(if (agModelsError) "使用电脑默认模型 · 重试读取模型" else "使用电脑默认模型 · 从电脑读取模型") }
+                    }
                 } else {
                     val options = if (backend == "codex") codexModels.map { it to it } else models.orEmpty()
                     val canChoose = backend == "codex" || models != null
@@ -2681,7 +3651,14 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
                     } else Text("正在读取模型 · 可使用电脑默认模型开始", color = Muted, style = MaterialTheme.typography.bodySmall)
                 }
                 if (backend == "hermes" && !hermesLocal) Text("Hermes 使用 Linux 工作目录。", color = Muted, style = MaterialTheme.typography.bodySmall)
-                if (backend == "codex" || backend == "claude") PermissionModePicker(backend, mode) { mode = it; modePrefs.edit().putString("mode.$backend", it).apply() }
+                if (backend == "codex" || backend == "claude" || backend == "antigravity") PermissionModePicker(backend, mode) { mode = it; modePrefs.edit().putString("mode.$backend", it).apply() }
+                if (backend == "antigravity") {
+                    Text(
+                        "新对话按设置中的反重力运行方式启动。前台模式需要电脑窗口可用。",
+                        color = Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 if (backend == "codex" && codexSandboxBlocked && mode != "yolo") Text(
                     "这台电脑的 PowerShell 是微软商店版，Codex 在沙箱里启动不了它：选这个模式时命令会一直卡住。请选「完全访问权限」，或在电脑上安装 PowerShell 的安装包版（msi）。",
                     color = Danger, style = MaterialTheme.typography.bodySmall,
@@ -2708,10 +3685,20 @@ private fun NewTaskDialog(initialBackend: String, codexModels: List<String>, loa
         },
         dismissButton = { TextButton(close) { Text("取消", color = Muted) } },
         confirmButton = {
+            val canStart = if (backend == "antigravity") {
+                prompt.isNotBlank() && (agSelectedProjectId == ANTIGRAVITY_STANDALONE_PROJECT_ID || agSelectedProjectId.isNotBlank() || agSelectedCwd.isNotBlank())
+            } else {
+                cwd.isNotBlank() && prompt.isNotBlank() && (!customModel || model.isNotBlank() &&
+                    (backend !in setOf("pi", "dsh") || (model.substringBefore('/').isNotBlank() && model.substringAfter('/', "").isNotBlank())))
+            }
             Button(
-                onClick = { create(cwd, prompt, mode, collaborationMode, backend, model, if (backend == "claude") claudeEffort else "") },
-                enabled = cwd.isNotBlank() && prompt.isNotBlank() && (!customModel || model.isNotBlank() &&
-                    (backend !in setOf("pi", "dsh") || (model.substringBefore('/').isNotBlank() && model.substringAfter('/', "").isNotBlank()))),
+                onClick = {
+                    val effectiveCwd = if (backend == "antigravity") agSelectedCwd else cwd
+                    val effectiveEffort = when (backend) { "claude" -> claudeEffort; "antigravity" -> agEffort; else -> "" }
+                    val effectiveProjectId = if (backend == "antigravity") agSelectedProjectId else ""
+                    create(effectiveCwd, prompt, mode, collaborationMode, backend, model, effectiveEffort, effectiveProjectId)
+                },
+                enabled = canStart,
                 shape = RoundedCornerShape(10.dp),
             ) { Text("开始") }
         },
@@ -2762,19 +3749,60 @@ private fun ArchivedThreadsHeader(count: Int, expanded: Boolean, toggle: () -> U
 }
 
 @Composable
-private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos = GroupPos.Single, shared: Boolean = true, showPin: Boolean = true, onLongPress: (() -> Unit)? = null, open: () -> Unit) {
+private fun rememberQueueClock(items: List<QueuedInstruction>): Long {
+    var now by remember(items) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(items) {
+        val deadlines = items.filter { isSettlingInQueue(it, now) }.map { it.sentAt + QUEUE_SETTLE_MS }.distinct().sorted()
+        for (deadline in deadlines) {
+            delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+            now = System.currentTimeMillis()
+        }
+        // A started message whose own history row is above the loaded page is
+        // retired by age (CONFIRMED_OUTBOUND_MAX_AGE_MS); the clock must move
+        // for that, or its bubble stays until the page is opened again.
+        while (items.any { it.state in setOf("started", "steered") }) {
+            delay(30_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    return now
+}
+
+@Composable
+private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos = GroupPos.Single, shared: Boolean = true, showPin: Boolean = true, sending: Boolean = false, sendFailure: ThreadSendFailure? = null, muted: Boolean = false, onLongPress: (() -> Unit)? = null, open: () -> Unit) {
     val running = isRunningStatus(status)
     val waiting = isWaitingThreadStatus(status)
+    val background = !running && !waiting && isBackgroundTaskStatus(status)
     val unknown = isUnknownThreadStatus(status)
+    val hasSendFailure = sendFailure != null
+    val alertRunning = running && !muted
+    val alertWaiting = waiting && !muted
+    val alertBackground = background && !muted
+    val alertUnknown = unknown && !muted
     // Finished and not yet seen: unread on the computer, or new since opened on the phone.
-    val finished = !running && !waiting && isFinishedHighlight(thread, status)
+    val finished = !muted && !hasSendFailure && !sending && !running && !waiting && !background && isFinishedHighlight(thread, status)
     // Coming back from this conversation: a soft flash says "you were here".
     val returned = LocalReturnedThreadId.current == thread.id
     val flash by animateColorAsState(if (returned) Accent.copy(alpha = 0.10f) else Color.Transparent, tween(if (returned) 260 else 900), label = "thread-row-return")
-    val containerColor = if (running) P.runningContainer else if (waiting) P.waitingContainer else SurfaceBase
+    val containerColor = when {
+        hasSendFailure -> Danger.copy(alpha = 0.06f)
+        alertRunning || sending -> P.runningContainer
+        alertWaiting -> P.waitingContainer
+        else -> SurfaceBase
+    }
     val animatedContainerColor by animateColorAsState(containerColor, tween(220), label = "thread-row-background")
-    // Running or waiting: a short colored edge on the left, the rest of the row stays calm.
-    val edge by animateColorAsState(if (waiting) P.waitingDot else if (running) P.warm else Color.Transparent, tween(220), label = "thread-row-edge")
+    // Failed send, waiting, running or background task: a short colored edge on the left.
+    val edge by animateColorAsState(
+        when {
+            hasSendFailure -> Danger
+            alertWaiting -> P.waitingDot
+            alertRunning || sending -> P.runningDot
+            alertBackground -> BackgroundTaskColor
+            else -> Color.Transparent
+        },
+        tween(220),
+        label = "thread-row-edge",
+    )
     val rowInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
 
     // One row of a rounded group (2026-11-01): no card of its own, a hairline
@@ -2782,11 +3810,12 @@ private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos 
     Box(
         Modifier
             .fillMaxWidth()
-            .then(if (StudioLayout) Modifier.padding(vertical = 4.dp) else Modifier)
+
             .then(if (shared) Modifier.sharedThreadCard(thread.id) else Modifier)
-            .clip(if (StudioLayout) RoundedCornerShape(16.dp) else if (FlatLayout) RoundedCornerShape(0.dp) else groupShape(position))
+
+            .clip(if (FlatLayout) RoundedCornerShape(0.dp) else groupShape(position))
             .background(animatedContainerColor)
-            .then(if (StudioLayout) Modifier.border(1.dp, Divider, RoundedCornerShape(16.dp)) else if (FlatLayout) Modifier else Modifier.groupOutline(position, Divider))
+            .then(if (FlatLayout) Modifier else Modifier.groupOutline(position, Divider))
             .combinedClickable(interactionSource = rowInteraction, indication = LocalIndication.current, onLongClick = onLongPress, onClick = open),
     ) {
         Column(
@@ -2794,7 +3823,12 @@ private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos 
                 .fillMaxWidth()
                 .background(flash)
                 .animateContentSize(KhMotion.sizeSpring)
-                .padding(start = if (StudioLayout) 66.dp else 14.dp, end = 12.dp, top = if (StudioLayout) 16.dp else if (FlatLayout) 8.dp else 9.dp, bottom = if (StudioLayout) 16.dp else if (FlatLayout) 8.dp else 9.dp)
+                .padding(
+                    start = 14.dp,
+                    end = 12.dp,
+                    top = if (FlatLayout) 8.dp else 9.dp,
+                    bottom = if (FlatLayout) 8.dp else 9.dp,
+                )
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
@@ -2813,38 +3847,61 @@ private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos 
             }
             Spacer(Modifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // While waiting, say what the computer needs instead of the folder.
-                val waitingLine = if (waiting) waitingPreview(thread.waiting) ?: thread.note else ""
-                val showNote = waiting && waitingLine.isNotBlank()
+                // Failed mobile sends take priority so they are never missed.
+                val waitingLine = if (alertWaiting) waitingPreview(thread.waiting) ?: thread.note else ""
+                val showFailure = sendFailure != null
+                val showNote = !showFailure && alertWaiting && waitingLine.isNotBlank()
+                if (showFailure) {
+                    Icon(Icons.Default.Error, sendFailure!!.label, Modifier.size(13.dp), tint = Danger)
+                    Spacer(Modifier.width(4.dp))
+                }
                 Text(
-                    if (showNote) waitingLine else thread.cwd,
+                    when {
+                        showFailure -> sendFailure!!.detail
+                        showNote -> waitingLine
+                        else -> thread.cwd
+                    },
                     Modifier.weight(1f),
-                    maxLines = if (showNote) 2 else 1,
+                    maxLines = if (showFailure || showNote) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = if (showNote) P.waitingInk else Muted,
+                    color = when {
+                        showFailure -> Danger
+                        showNote -> P.waitingInk
+                        else -> Muted
+                    },
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
                 )
-                if (!running && !waiting && (unknown || status.contains("failed", true) || status.contains("stopped", true))) {
+                if (showFailure) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(sendFailure!!.label, color = Danger, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                } else if (sending) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("发送中", color = Accent, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                } else if (!muted && !running && !waiting && (background || unknown || status.contains("failed", true) || status.contains("stopped", true))) {
                     Spacer(Modifier.width(8.dp))
                     Text(statusLabel(status), color = statusColor(status), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                }
+                if (muted) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Outlined.NotificationsOff, "已关闭更新提醒", Modifier.size(13.dp), tint = Muted.copy(alpha = 0.72f))
                 }
                 // Not in the pinned section itself, where every row would carry one.
                 if (thread.pinned && showPin) {
                     Spacer(Modifier.width(6.dp))
                     Icon(Icons.Default.PushPin, "置顶", Modifier.size(12.dp), tint = Muted.copy(alpha = 0.7f))
                 }
-                // Status as a light only, no words: running and waiting breathe,
+                // Status as a light only, no words: running, background task and waiting breathe,
                 // finished-and-unseen stays lit (green, as the desktop shows it).
                 AnimatedVisibility(
-                    visible = running || waiting || finished || unknown,
+                    visible = alertRunning || alertWaiting || alertBackground || finished || alertUnknown,
                     enter = fadeIn(tween(160)) + scaleIn(KhMotion.pop(), initialScale = 0.4f),
                     exit = fadeOut(tween(120)) + scaleOut(tween(160)),
                 ) {
-                    Row { Spacer(Modifier.width(8.dp)); ThreadStatusLight(running, waiting, unknown = unknown) }
+                    Row { Spacer(Modifier.width(8.dp)); ThreadStatusLight(alertRunning, alertWaiting, unknown = alertUnknown, background = alertBackground) }
                 }
                 AnimatedVisibility(
-                    visible = !running && !waiting && !finished && thread.unread,
+                    visible = !muted && !sending && !running && !waiting && !background && !finished && thread.unread,
                     enter = fadeIn(tween(140)) + scaleIn(KhMotion.pop(), initialScale = 0.2f),
                     exit = fadeOut(tween(100)) + scaleOut(tween(140)),
                 ) {
@@ -2861,14 +3918,9 @@ private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos 
                 }
             }
         }
-        if (StudioLayout) {
-            Box(Modifier.align(Alignment.CenterStart).padding(start = 12.dp).size(42.dp).background(P.surfaceAlt, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.Folder, null, Modifier.size(22.dp), tint = Ink)
-            }
-        }
         Box(Modifier.matchParentSize()) {
             Box(Modifier.align(Alignment.CenterStart).padding(start = 1.5.dp).width(3.dp).fillMaxHeight(0.56f).background(edge, RoundedCornerShape(50)))
-            if (!StudioLayout && (CodexLayout || position == GroupPos.First || position == GroupPos.Middle)) {
+            if (CodexLayout || position == GroupPos.First || position == GroupPos.Middle) {
                 Box(Modifier.align(Alignment.BottomStart).padding(start = 14.dp).fillMaxWidth().height(0.5.dp).background(Divider))
             }
         }
@@ -2897,6 +3949,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val tokenDisplayUnit by vm.tokenDisplayUnit.collectAsState()
     val usageLoading by vm.usageLoading.collectAsState()
     var showTokenUsage by remember(thread.id) { mutableStateOf(false) }
+    var showCodexDriver by rememberSaveable(thread.connectorId, thread.id) { mutableStateOf(false) }
     val attachments by vm.attachments.collectAsState(); val threadAttachments = attachments[thread.id].orEmpty()
     val answering by vm.answering.collectAsState()
     val answeredPrompts by vm.answered.collectAsState()
@@ -2905,6 +3958,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val historySyncing by vm.historySyncing.collectAsState()
     val syncingFromComputer = thread.id in historySyncing
     val liveStatuses by vm.liveStatuses.collectAsState(); val taskStatus = liveStatuses[thread.id] ?: thread.status
+    val mutedThreadIds by vm.mutedThreadIds.collectAsState(); val isMuted = thread.id in mutedThreadIds
     val promptAnswered = desktopPromptAnswered(answeredPrompts[thread.id], thread.waiting?.requestId)
     // Once the computer has moved on, a new question must show again.
     LaunchedEffect(thread.id, thread.waiting?.requestId, isWaitingThreadStatus(taskStatus)) {
@@ -2918,17 +3972,17 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val codexQuestionStates by vm.codexQuestionStates.collectAsState()
     val allCodexAnswerDrafts by vm.codexAnswerDrafts.collectAsState()
     val codexAnswerDrafts = allCodexAnswerDrafts[thread.id].orEmpty()
-    val pendingCodexQuestion = codexQuestionStates[thread.id]?.takeIf { it.pending }
+    var editingQuestionId by rememberSaveable(thread.id) { mutableStateOf<String?>(null) }
+    var editingGroupedAnswer by rememberSaveable(thread.id) { mutableStateOf(false) }
+    val skippedRevision by vm.skippedQuestionRevision.collectAsState()
+    val questionConnector by vm.selectedConnectorId.collectAsState()
+    val skippedIds = remember(thread.id, skippedRevision, questionConnector) { vm.skippedQuestionIds(thread.id) }
+    val skippingIds by vm.skipping.collectAsState()
+    val pendingCodexQuestion = codexQuestionStates[thread.id]?.let { state -> state.copy(questions = state.questions.filterNot { it.id in skippedIds }) }?.takeIf { it.pending }
     val turnDurations by vm.turnDurations.collectAsState(); val turnDuration = turnDurations[thread.id]
     val queuedInstructions by vm.queuedInstructions.collectAsState(); val allOutgoing = queuedInstructions[thread.id].orEmpty()
-    // A message just sent that the computer passes through its queue stays in the
-    // conversation for a moment; re-check once that moment is over.
-    var queueClock by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(allOutgoing) {
-        queueClock = System.currentTimeMillis()
-        while (allOutgoing.any { isSettlingInQueue(it, System.currentTimeMillis()) }) { delay(300); queueClock = System.currentTimeMillis() }
-        queueClock = System.currentTimeMillis()
-    }
+    val retryingQueuedIds by vm.retryingQueuedIds.collectAsState()
+    val queueClock = rememberQueueClock(allOutgoing)
     val queued = allOutgoing.filter { showInstructionInQueue(it, queueClock, thread.backend, taskStatus) }
     val steerableQueued = queued.filter { canSteerQueuedInstruction(thread.backend, it.state, it.origin, isTurnBusyStatus(taskStatus)) }
     val modes by vm.threadModes.collectAsState(); val activeMode = modes[thread.id] ?: currentSettings.permissionMode
@@ -2937,7 +3991,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     // While a turn runs: false = queue for after it (default), true = hand it to the running turn.
     var steerMode by remember(thread.id) { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }; var more by remember { mutableStateOf(false) }; var rename by remember { mutableStateOf(false) }
-    var queuedExpanded by remember { mutableStateOf(false) }
     var previewAttachment by remember { mutableStateOf<AttachmentUpload?>(null) }
     var previewHistoryImage by remember { mutableStateOf<HistoryImage?>(null) }
     val messageListState = rememberLazyListState()
@@ -2945,6 +3998,27 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     var jumpJob by remember(thread.id) { mutableStateOf<Job?>(null) }
     var followLatest by rememberSaveable(thread.id) { mutableStateOf(true) }
     var automaticScroll by remember(thread.id) { mutableStateOf(false) }
+    var pointerHolding by remember(thread.id) { mutableStateOf(false) }
+    // Height the newest reply shows the list while it is typed out (see below).
+    val replyGrowth = remember(thread.id) { ReplyGrowth() }
+    val replyGrowing by remember(replyGrowth) { derivedStateOf { replyGrowth.growing } }
+    val viewportFollowing = isViewportFollowing(
+        followLatest = followLatest,
+        pointerHolding = pointerHolding,
+        isScrollInProgress = messageListState.isScrollInProgress,
+        automaticScroll = automaticScroll,
+    )
+    val placement = remember(replyGrowth, messageListState) {
+        GrowthAwarePlacement(replyGrowth, KhMotion.offsetSpring) {
+            isViewportFollowing(
+                followLatest = followLatest,
+                pointerHolding = pointerHolding,
+                isScrollInProgress = messageListState.isScrollInProgress,
+                automaticScroll = automaticScroll,
+            )
+        }
+    }
+    val rowPlacement = placement.forViewport(viewportFollowing)
     val lightDetails by vm.lightDetails.collectAsState()
     val lightFetching by vm.lightFetching.collectAsState()
     val lightProgress by vm.lightProgress.collectAsState()
@@ -2953,7 +4027,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val outgoingInline = remember(allOutgoing, queueClock, thread.backend, taskStatus) {
         allOutgoing.filterNot { showInstructionInQueue(it, queueClock, thread.backend, taskStatus) }.map { it.id }.toSet()
     }
-    val displayMessages = remember(messages, allOutgoing, lightDetails, outgoingInline) {
+    val displayMessages = remember(messages, allOutgoing, lightDetails, outgoingInline, queueClock) {
         // An answer to a Codex question shows as the choice, not the reply block Codex reads.
         // Light mode: a tool step fetched from the computer replaces its placeholder.
         val visible = mergeTransientUserInstructions(messages, allOutgoing, queueClock, thread.backend, taskStatus).map { item ->
@@ -2969,7 +4043,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val activeNextSteps = remember(displayMessages, thread.backend) {
         if (thread.backend == "claude") activeClaudeNextSteps(displayMessages).map { it.id }.toSet() else emptySet()
     }
-    val historyBlocks = remember(displayMessages, thread.backend) { groupHistoryItems(displayMessages, inlineReasoning = thread.backend == "claude") }
+    val historyBlocks = remember(displayMessages, thread.backend, pendingCodexQuestion) { groupHistoryItems(withPendingQuestion(displayMessages, pendingCodexQuestion), inlineReasoning = thread.backend == "claude") }
     LaunchedEffect(thread.id, historyBlocks.isNotEmpty()) {
         if (historyBlocks.isNotEmpty()) androidx.compose.runtime.withFrameNanos {
             android.util.Log.d("FengzhuBridge", "history content frame thread=${thread.id}")
@@ -2991,7 +4065,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     }
     val usageHistoryFrom = remember(displayMessages) { displayMessages.mapNotNull(::historyItemTimestamp).minOrNull() ?: 0L }
     LaunchedEffect(thread.id, connection, taskStatus, usageHistoryFrom, showTokenUsage) {
-        if (thread.backend == "antigravity" && !showTokenUsage) return@LaunchedEffect
         vm.loadConversationUsage(thread.id, usageHistoryFrom)
         if (connection != ConnectionState.Online) return@LaunchedEffect
         // A terminal status can arrive a little before the last transcript row.
@@ -3001,7 +4074,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             delay(8_000); vm.loadConversationUsage(thread.id, usageHistoryFrom)
         }
     }
-    val askedNow by vm.codexQuestion.collectAsState()
     // Blocks on screen when the history first arrived do not animate; later ones rise in.
     val seenHistoryKeys = remember(thread.id) { HashSet<String>() }
     SideEffect { historyBlocks.forEach { seenHistoryKeys += it.key } }
@@ -3071,30 +4143,166 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     // (a streamed reply, one more step in a tool group).
     // Only the newest content: older pages arriving at the top must not move
     // the view (counting all blocks made each such page re-jump to the bottom).
+    fun showQuestionCard() {
+        val ids = pendingCodexQuestion?.questions?.map { it.id }?.toSet() ?: return
+        val index = historyBlocks.indexOfLast { block ->
+            block is HistoryBlock.Single && block.item.questions.any { it.id in ids }
+        }
+        if (index >= 0) requestJumpToMessage(historyBlocks.lastIndex - index + if (isCompactingThreadStatus(taskStatus)) 1 else 0)
+    }
     val latestSignature = historyBlocks.lastOrNull()?.key to displayMessages.lastOrNull()?.let { it.id to it.text.length }
     LaunchedEffect(latestSignature) {
         if (
             historyBlocks.isNotEmpty() &&
             followLatest &&
+            !pointerHolding &&
             !messageListState.isScrollInProgress
         ) {
             // Route through the single cancellable job so rapid live updates
             // cannot stack competing scroll operations.
-            requestJumpToLatest(smooth = false)
+            // A block that has just arrived starts with no height (replyGrowth),
+            // so the list stays anchored on the one above it, the new block a
+            // gap below. Snapping to it moved the page that gap in one frame
+            // (49 px), and animating to an item the list cannot see overshoots
+            // by a guessed size and comes back. Right at the bottom, scroll by
+            // the gap itself, smoothly.
+            val arriving = replyGrowth.key == historyBlocks.lastOrNull()?.key && replyGrowth.shown in 0..8 &&
+                messageListState.firstVisibleItemIndex == 1 && messageListState.firstVisibleItemScrollOffset == 0
+            if (arriving) {
+                jumpJob?.cancel()
+                jumpJob = scrollScope.launch {
+                    followLatest = true
+                    automaticScroll = true
+                    try {
+                        // The distance left is measured again each frame: the new block
+                        // grows while this runs, and a gap fixed at the start stopped a
+                        // few px short; the next update's snap to the bottom then moved
+                        // the page back 8 px in one frame (2026-12-13).
+                        fun left(): Float? {
+                            val index = messageListState.firstVisibleItemIndex
+                            val offset = messageListState.firstVisibleItemScrollOffset
+                            return when (index) {
+                                0 -> offset.toFloat()
+                                1 -> {
+                                    val newest = messageListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }?.size
+                                        ?: replyGrowth.shown.coerceAtLeast(0)
+                                    (offset + messageListState.layoutInfo.mainAxisItemSpacing + newest).toFloat()
+                                }
+                                else -> null
+                            }
+                        }
+                        val easing = androidx.compose.animation.core.FastOutSlowInEasing
+                        val total = 220f
+                        val start = androidx.compose.runtime.withFrameNanos { it }
+                        var done = 0f
+                        while (true) {
+                            val now = androidx.compose.runtime.withFrameNanos { it }
+                            if (pointerHolding || !followLatest) break
+                            val t = ((now - start) / 1e6f / total).coerceIn(0f, 1f)
+                            val remaining = left() ?: break
+                            val eased = easing.transform(t)
+                            // Of what is left, the share the curve covers from here to now.
+                            val share = if (t >= 1f || done >= 1f) 1f else ((eased - done) / (1f - done)).coerceIn(0f, 1f)
+                            done = eased
+                            if (remaining > 0.5f) messageListState.scroll { scrollBy(-remaining * share) }
+                            if (t >= 1f) break
+                        }
+                    } finally {
+                        automaticScroll = false
+                    }
+                }
+            } else {
+                if (messageListState.firstVisibleItemIndex != 0 || messageListState.firstVisibleItemScrollOffset != 0) {
+                    android.util.Log.d("FengzhuBridge", "follow snap index=${messageListState.firstVisibleItemIndex} offset=${messageListState.firstVisibleItemScrollOffset} shown=${replyGrowth.shown}")
+                }
+                requestJumpToLatest(smooth = false)
+            }
         }
     }
     LaunchedEffect(messageListState, thread.id) {
         snapshotFlow {
-            Triple(
+            listOf(
                 messageListState.firstVisibleItemIndex,
                 messageListState.firstVisibleItemScrollOffset,
-                messageListState.isScrollInProgress,
+                if (messageListState.isScrollInProgress) 1 else 0,
+                if (pointerHolding) 1 else 0,
             )
-        }.distinctUntilChanged().collect { (index, offset, scrolling) ->
+        }.distinctUntilChanged().collect { (index, offset, scrollingInt, holdingInt) ->
             if (automaticScroll) return@collect
-            // Scrolled up by hand: stay put. Back at the bottom by hand: follow again.
-            if (isAtLatestContent(index, offset)) { if (!scrolling) followLatest = true }
-            else if (scrolling) followLatest = false
+            val scrolling = scrollingInt != 0
+            val holding = holdingInt != 0
+            // Scrolled up or held by hand: stay put. Back at the bottom and released: follow again.
+            if (isAtLatestContent(index, offset)) { if (!scrolling && !holding) followLatest = true }
+            else if (scrolling || holding) followLatest = false
+        }
+    }
+    // The newest reply grows a line at a time while it is typed out. It shows
+    // the list the height in [replyGrowth] (see ReplyGrowth). Scrolled up or
+    // held by hand, that height is set at once with a scroll of the same amount
+    // (only when the growing block sits at or above the scroll anchor), so what
+    // is being read stays put without triggering placement springs on older rows.
+    LaunchedEffect(replyGrowth, messageListState) {
+        var follower: Job? = null
+        fun hold() {
+            follower?.cancel()
+            follower = null
+            val shown = replyGrowth.shown
+            val measured = replyGrowth.measured
+            if (measured < 0) return
+            if (shown < 0) {
+                replyGrowth.shown = measured
+                return
+            }
+            val delta = measured - shown
+            replyGrowth.shown = measured
+            if (delta != 0) {
+                val growthItem = messageListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == replyGrowth.key }
+                if (shouldCompensateReplyGrowth(growthItem?.index, messageListState.firstVisibleItemIndex)) {
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    val consumed = messageListState.dispatchRawDelta(delta.toFloat())
+                    if (pointerHolding && delta > 0 && consumed > 0f) followLatest = false
+                }
+            }
+        }
+        snapshotFlow { replyGrowth.measured }.collect { measured ->
+            val shown = replyGrowth.shown
+            if (measured < 0) return@collect
+            if (shown < 0) {
+                replyGrowth.shown = measured
+                return@collect
+            }
+            if (measured == shown) return@collect
+            val following = isViewportFollowing(
+                followLatest = followLatest,
+                pointerHolding = pointerHolding,
+                isScrollInProgress = messageListState.isScrollInProgress,
+                automaticScroll = automaticScroll,
+            )
+            if (!following) { hold(); return@collect }
+            if (measured < shown) {
+                replyGrowth.shown = measured
+                return@collect
+            }
+            if (follower?.isActive == true) return@collect
+            follower = launch {
+                val motion = ReplyFollower(replyGrowth.shown.toFloat())
+                var last = androidx.compose.runtime.withFrameNanos { it }
+                while (true) {
+                    val now = androidx.compose.runtime.withFrameNanos { it }
+                    val dt = ((now - last) / 1e9f).coerceIn(0.001f, 0.05f)
+                    last = now
+                    if (!isViewportFollowing(followLatest, pointerHolding, messageListState.isScrollInProgress, automaticScroll)) {
+                        follower = null
+                        hold()
+                        break
+                    }
+                    val shownNow = motion.step(replyGrowth.measured, dt) ?: run {
+                        replyGrowth.shown = replyGrowth.measured
+                        null
+                    } ?: break
+                    replyGrowth.shown = shownNow
+                }
+            }
         }
     }
     // Older history arrives ahead of the reader: scrolling up to within a few
@@ -3143,12 +4351,20 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val taskExecuting = isRunningStatus(executionStatus) || mobileRunning
     val hasUploadingAttachment = threadAttachments.any { it.state == "uploading" }
     val uploadedAttachments = threadAttachments.filter { it.state == "uploaded" }
+    val hasAntigravityQueue = thread.backend == "antigravity" && queued.any { it.state in setOf("desktop_queued", "pending") }
+    val queueModeActive = shouldOfferQueueSendToggle(thread.backend, executionStatus, hasAntigravityQueue)
+    val codexOpenAnswer = pendingCodexQuestion?.questions?.singleOrNull()?.takeIf { thread.backend == "codex" }
     val submitInstruction: (Boolean) -> Boolean = { sendNow ->
         if (hermesImageCannotSteer(thread.backend, turnBusy, sendNow, uploadedAttachments)) {
             android.widget.Toast.makeText(context, "Hermes 运行中请使用排队发送图片", android.widget.Toast.LENGTH_LONG).show()
             false
         } else when {
-            !turnBusy -> vm.send(thread.id, thread.title, text, uploadedAttachments)
+            // Codex waiting on one question: what is typed is the answer. As a
+            // queued message it waited for the turn, which waits on the answer,
+            // and never went (reported 2026-12-10).
+            codexOpenAnswer != null && uploadedAttachments.isEmpty() && text.isNotBlank() ->
+                vm.answerCodexQuestion(thread, codexOpenAnswer, text.trim())
+            !queueModeActive -> vm.send(thread.id, thread.title, text, uploadedAttachments)
             sendNow -> vm.steer(thread.id, thread.title, text, uploadedAttachments)
             else -> vm.queue(thread.id, thread.title, text, uploadedAttachments)
         }
@@ -3158,6 +4374,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
         if (thread.backend == "codex") vm.capabilities()
         if (backendHasThreadSettings(thread.backend)) vm.loadSettings(thread.id, refresh = thread.backend == "antigravity")
     }
+    val shownDurationMs = (if (thread.backend == "claude" || thread.backend == "pi") lastTurnDurationFromHistory(displayMessages) else null) ?: turnDuration?.durationMs ?: 0L
+    val studioSpeedText = outputSpeed?.let { "最近请求${outputSpeedLabel(it)}" } ?: liveTextRate
     Scaffold(Modifier.sharedThreadCard(thread.id), containerColor = Paper, topBar = {
         Column(Modifier.fillMaxWidth().background(if (ChatLayout) Paper else SurfaceBase).statusBarsPadding()) {
             Row(
@@ -3166,7 +4384,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             ) {
                 if (!CodexLayout) IconButton(back, Modifier.size(48.dp)) {
                     if (ChatLayout) Icon(Icons.AutoMirrored.Filled.ArrowBackIos, "返回", Modifier.size(20.dp), tint = Ink)
-                    else Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                    else Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = Ink)
                 }
                 // WeChat's title bar is the name alone, centered. The line with
                 // the connection and the model stays folded until the title is
@@ -3175,7 +4393,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     Spacer(Modifier.width(10.dp))
                     Icon(Icons.Outlined.Folder, null, Modifier.size(19.dp), tint = Ink)
                     Spacer(Modifier.width(10.dp))
-                } else if (!ChatLayout && !StudioLayout) { AgentLogo(thread.backend, 24.dp); Spacer(Modifier.width(8.dp)) }
+                } else if (!ChatLayout) { AgentLogo(thread.backend, 24.dp); Spacer(Modifier.width(8.dp)) }
                 Box(
                     Modifier.weight(1f).then(
                         if (ChatLayout || CodexLayout) Modifier.clickable(interactionSource = null, indication = null) { haptics.tick(); headerDetails = !headerDetails }
@@ -3194,6 +4412,10 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                             fontWeight = if (ChatLayout || CodexLayout) FontWeight.Medium else FontWeight.SemiBold,
                             color = Ink,
                         )
+                        if (isMuted) {
+                            Spacer(Modifier.width(5.dp))
+                            Icon(Icons.Outlined.NotificationsOff, "已关闭更新提醒", Modifier.size(15.dp), tint = Muted.copy(alpha = 0.75f))
+                        }
                         if (ChatLayout || CodexLayout) { Spacer(Modifier.width(6.dp)); HeaderLight(connection, taskStatus) }
                     }
                 }
@@ -3211,9 +4433,22 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                         color = when (currentSettings.modeSyncState) { "pending" -> Warm; "failed" -> Danger; else -> Accent },
                     )
                 }
+
                 Box {
                     IconButton({ more = true }, Modifier.size(48.dp)) { Icon(if (ChatLayout || CodexLayout) Icons.Default.MoreHoriz else Icons.Default.MoreVert, "更多", tint = Ink) }
                     DropdownMenu(more, { more = false }) {
+                    DropdownMenuItem(
+                        { Text(if (isMuted) "开启更新提醒" else "不再提醒更新") },
+                        {
+                            val nextMuted = !isMuted
+                            vm.setThreadMuted(thread.id, nextMuted)
+                            more = false
+                            vm.showToast(if (nextMuted) "已关闭此对话的更新提醒" else "已开启此对话的更新提醒")
+                        },
+                        leadingIcon = {
+                            Icon(if (isMuted) Icons.Filled.NotificationsActive else Icons.Outlined.NotificationsOff, null)
+                        },
+                    )
                     DropdownMenuItem({ Text("Token 用量") }, { showTokenUsage = true; more = false }, leadingIcon = { Icon(Icons.Default.BarChart, null) })
                     if (thread.backend == "codex" || thread.backend == "claude") {
                         val mode = if (thread.backend == "claude") claudePermissionValue(activeMode) else activeMode.ifBlank { "manual" }
@@ -3226,6 +4461,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     }
                     // Claude Code and Antigravity expose none of Codex's context/fork/rollback ops.
                     if (thread.backend == "codex") {
+                        DropdownMenuItem({ Text("Codex 运行方式") }, { more = false; showCodexDriver = true },
+                            leadingIcon = { Icon(Icons.Default.Devices, null) })
                         DropdownMenuItem({ Text("整理上下文") }, { vm.compact(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.Compress, null) })
                         DropdownMenuItem({ Text("分叉任务") }, { vm.fork(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.CallSplit, null) })
                         DropdownMenuItem({ Text("回滚一轮") }, { vm.rollback(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.Refresh, null) })
@@ -3236,7 +4473,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                         val archiving = !thread.archived
                         vm.archive(thread.id, archiving, thread.title); more = false
                         // The computer confirms (or says why not) a moment later; go back to the list meanwhile.
-                        if (archiving) { vm.showMessage("正在归档「${thread.title.take(20)}」…"); back() }
+                        if (archiving) { vm.showToast("正在归档「${thread.title.take(20)}」…"); back() }
                     }, leadingIcon = { Icon(Icons.Default.Archive, null) })
                     }
                     }
@@ -3246,7 +4483,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             var lastStatus by remember(thread.id) { mutableStateOf(taskStatus) }
             LaunchedEffect(taskStatus) {
                 val before = lastStatus; lastStatus = taskStatus
-                if (before == taskStatus) return@LaunchedEffect
+                if (before == taskStatus || isMuted) return@LaunchedEffect
                 when {
                     isWaitingStatus(taskStatus) && !isWaitingStatus(before) -> haptics.attention()
                     isRunningStatus(before) && (taskStatus.contains("fail", true) || taskStatus.contains("error", true)) -> haptics.reject()
@@ -3260,13 +4497,13 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             ) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 34.dp)
-                    .then(if (StudioLayout) Modifier else Modifier.clickable(onClick = openThreadSettings))
+                    .clickable(onClick = openThreadSettings)
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ConnectionBadge(connection, connectionStatus)
                 Spacer(Modifier.width(10.dp))
-                if (StudioLayout) Spacer(Modifier.weight(1f)) else Text(
+                Text(
                     when (thread.backend) {
                         "claude" -> claudeSettingsSummary(currentSettings, claudeModels)
                         "pi" -> "Pi · " + shortModelName(thread.model.substringAfter('/')).ifBlank { "默认模型" }
@@ -3296,7 +4533,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     Text("切换中…", color = Accent, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     Spacer(Modifier.width(4.dp))
                 }
-                if (!StudioLayout) Icon(Icons.Default.ExpandMore, "设置模型、强度和速度", Modifier.size(20.dp), tint = if (ChatLayout) Muted else Accent)
+                Icon(Icons.Default.ExpandMore, "设置模型、强度和速度", Modifier.size(20.dp), tint = if (ChatLayout) Muted else Accent)
                 AnimatedVisibility(
                     visible = showTaskStatusInToolbar(taskStatus),
                     enter = fadeIn(tween(160)) + scaleIn(KhMotion.pop(), initialScale = 0.7f),
@@ -3304,7 +4541,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 ) {
                     Row { Spacer(Modifier.width(10.dp)); StatusBadge(taskStatus) }
                 }
-                val shownDurationMs = (if (thread.backend == "claude" || thread.backend == "pi") lastTurnDurationFromHistory(displayMessages) else null) ?: turnDuration?.durationMs ?: 0L
                 if (!taskExecuting && shownDurationMs > 0L) {
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -3316,7 +4552,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 }
             }
             }
-            (outputSpeed?.let { "最近请求${outputSpeedLabel(it)}" } ?: liveTextRate)?.let { speed ->
+            studioSpeedText?.let { speed ->
                 Text(speed, Modifier.fillMaxWidth().clickable { showTokenUsage = true }.padding(horizontal = 14.dp, vertical = 3.dp),
                     color = Muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
@@ -3338,24 +4574,31 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                             Text("等待你回答${if (pending.questions.size > 1) " · ${pending.questions.size} 个问题" else ""}", style = MaterialTheme.typography.labelMedium, color = Ink)
                             Text(pending.questions.first().question, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Muted)
                         }
-                        TextButton({ vm.openCodexQuestion(thread.id) }) { Text("回答") }
+                        TextButton({ showQuestionCard() }) { Text("回答") }
                     }
                 }
             }
             AnimatedVisibility(
-                // A DSH approval answered here folds away at once (promptAnswered).
-                visible = (isDesktopApprovalStatus(taskStatus) && !(thread.backend == "dsh" && thread.waiting?.kind == "permission" && promptAnswered))
+                // A DSH or Codex Desktop approval answered here folds away at once (promptAnswered).
+                visible = (isDesktopApprovalStatus(taskStatus) && !((thread.backend == "dsh" || thread.backend == "codex") && thread.waiting?.kind == "permission" && promptAnswered))
                     || (((thread.backend == "claude" && isWaitingThreadStatus(taskStatus)) || thread.waiting != null) && !promptAnswered),
                 enter = expandVertically(KhMotion.sizeSpring, expandFrom = Alignment.Top) + fadeIn(tween(180)) + slideInVertically(KhMotion.offsetSpring) { -it / 3 },
                 exit = shrinkVertically(tween(200), shrinkTowards = Alignment.Top) + fadeOut(tween(150)),
             ) {
-                // A DSH approval comes with its tool and reason, and the phone can
-                // click 允许一次 / 拒绝 on the desktop card; other approvals
-                // (Codex Desktop) can only be handled on the computer.
-                val phoneApproval = thread.waiting?.takeIf { thread.backend == "dsh" && it.kind == "permission" }
+                // DSH and Codex Desktop approvals carry their tool, title and
+                // decision buttons so the user can approve/deny from the phone;
+                // fallback stays clear when no live card details are attached.
+                val phoneApproval = thread.waiting?.takeIf { (thread.backend == "dsh" || thread.backend == "codex") && it.kind == "permission" }
                 DesktopWaitingBanner(
-                    if (isDesktopApprovalStatus(taskStatus)) (if (phoneApproval != null) "DeepSeek 正在等待批准" else "电脑端正在等待批准，请在电脑上处理。") else thread.note,
+                    if (isDesktopApprovalStatus(taskStatus)) {
+                        when {
+                            phoneApproval != null && thread.backend == "dsh" -> "DeepSeek 正在等待批准"
+                            phoneApproval != null -> "${phoneApproval.tool.ifBlank { "Codex" }} 正在等待批准"
+                            else -> "电脑端正在等待批准，请在电脑上处理。"
+                        }
+                    } else thread.note,
                     if (isDesktopApprovalStatus(taskStatus)) phoneApproval else thread.waiting, thread.id in answering,
+                    backend = thread.backend,
                     // Codex Desktop has no link to open one task; the banner says to answer there.
                     open = if (thread.backend == "claude") ({ vm.openOnDesktop(thread.id) }) else null,
                     readOptions = if (thread.backend == "claude" && taskStatus.equals("desktop_waiting", true)) ({ vm.readDesktopPrompt(thread.id) }) else null,
@@ -3393,87 +4636,149 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 }
             }
             queued.firstOrNull()?.let { first ->
+                var queuedExpanded by rememberSaveable(thread.id) { mutableStateOf(false) }
+                val retryFailedInstruction: (QueuedInstruction) -> Unit = { item ->
+                    haptics.tick()
+                    vm.retryQueued(
+                        threadId = thread.id,
+                        title = thread.title,
+                        instruction = item,
+                        preferQueue = queueModeActive,
+                        onDispatched = { requestJumpToLatest() },
+                    )
+                }
+                val antigravity = thread.backend == "antigravity"
+                val failure = first.state in setOf("uncertain", "failed")
+                val label = when {
+                    first.state == "uncertain" -> "需确认"
+                    failure -> "发送失败"
+                    first.origin == "desktop" -> "电脑待发"
+                    else -> "待发送"
+                }
                 Surface(
                     Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    color = P.surfaceHigh,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Divider.copy(alpha = 0.6f)),
+                    color = if (CodexLayout) P.paper else P.surfaceHigh,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(0.5.dp, Divider),
                 ) {
                     Column {
-                        Row(
-                            Modifier.fillMaxWidth().clickable { queuedExpanded = !queuedExpanded }
-                                .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Default.ScheduleSend, null, Modifier.size(16.dp), tint = Accent)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                when {
-                                    first.state == "uncertain" -> "需确认"
-                                    first.state == "failed" -> "失败"
-                                    first.origin == "desktop" -> "电脑待发"
-                                    first.state == "desktop_queued" -> "待发送"
-                                    else -> "待发送"
-                                } + if (queued.size > 1) " · ${queued.size}条" else "",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (first.state == "uncertain") Danger else Accent,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                queuedInstructionDisplay(first),
-                                Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Ink,
-                            )
-                            IconButton(
-                                onClick = { copyQueuedText(context, displayUploadReferences(first.text).ifBlank { queuedInstructionDisplay(first) }) },
-                                modifier = Modifier.size(36.dp).semantics { contentDescription = "复制待发送内容" },
-                            ) { Icon(Icons.Default.ContentCopy, "复制", Modifier.size(16.dp), tint = Muted) }
-                            if (steerableQueued.isNotEmpty()) TextButton({
-                                if (steerableQueued.size > 1) vm.steerQueuedAll(thread.id, steerableQueued.map { it.id })
-                                else vm.steerQueued(thread.id, steerableQueued.first().id)
-                            }, Modifier.height(36.dp).semantics { contentDescription = if (steerableQueued.size > 1) "全部引导" else "立即引导" }) {
-                                Icon(Icons.Default.AltRoute, null, Modifier.size(16.dp)); Spacer(Modifier.width(3.dp)); Text(if (steerableQueued.size > 1) "全部引导" else "引导", style = MaterialTheme.typography.labelSmall)
+                        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).heightIn(min = 36.dp).clickable { queuedExpanded = !queuedExpanded },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(if (failure) Icons.Default.Error else Icons.Default.ScheduleSend, null, Modifier.size(15.dp), tint = if (failure) Danger else Accent)
+                                Spacer(Modifier.width(6.dp))
+                                Text(label + if (queued.size > 1) " · ${queued.size} 条" else "", style = MaterialTheme.typography.labelMedium, color = if (failure) Danger else Muted)
                             }
-                            Icon(if (queuedExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, if (queuedExpanded) "收起待发送" else "展开待发送", Modifier.size(20.dp), tint = Muted)
-                            if (first.origin != "desktop" || first.state in setOf("failed", "uncertain")) IconButton({ vm.removeQueued(thread.id, first.id) }, Modifier.size(36.dp)) { Icon(Icons.Default.Close, if (first.state in setOf("failed", "uncertain")) "关闭发送提示" else "取消待发送", Modifier.size(16.dp), tint = Muted) }
-                        }
-                        if (queuedExpanded) Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
-                          queued.forEachIndexed { index, instruction ->
-                            Column {
-                            HorizontalDivider(color = Divider.copy(alpha = 0.5f))
-                            Row(Modifier.fillMaxWidth().padding(start = 32.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("${index + 1}", Modifier.width(20.dp), color = Muted, style = MaterialTheme.typography.labelSmall)
-                                Text(queuedInstructionDisplay(instruction), Modifier.weight(1f), maxLines = Int.MAX_VALUE, overflow = TextOverflow.Clip, style = MaterialTheme.typography.bodySmall, color = Ink)
-                                IconButton(
-                                    onClick = { copyQueuedText(context, displayUploadReferences(instruction.text).ifBlank { queuedInstructionDisplay(instruction) }) },
-                                    modifier = Modifier.size(36.dp).semantics { contentDescription = "复制待发送 ${index + 1}" },
-                                ) { Icon(Icons.Default.ContentCopy, "复制", Modifier.size(16.dp), tint = Muted) }
-                                if (canSteerQueuedInstruction(thread.backend, instruction.state, instruction.origin, turnBusy)) TextButton({ vm.steerQueued(thread.id, instruction.id) }, Modifier.height(36.dp).semantics { contentDescription = "立即引导 ${index + 1}" }) {
-                                    Icon(Icons.Default.AltRoute, null, Modifier.size(16.dp)); Spacer(Modifier.width(3.dp)); Text("引导", style = MaterialTheme.typography.labelSmall)
+                            if (steerableQueued.size > 1 || !queuedExpanded && steerableQueued.isNotEmpty()) {
+                                val action = if (antigravity) "立即发送" else "立即引导"
+                                QueueActionIcon(if (antigravity) Icons.AutoMirrored.Filled.Send else Icons.Default.AltRoute,
+                                    if (steerableQueued.size > 1) "全部$action" else action) {
+                                    if (steerableQueued.size == 1) vm.steerQueued(thread.id, steerableQueued.first().id)
+                                    else vm.steerQueuedAll(thread.id, steerableQueued.map { it.id })
                                 }
-                                if (instruction.origin != "desktop" || instruction.state in setOf("failed", "uncertain")) IconButton({ vm.removeQueued(thread.id, instruction.id) }, Modifier.size(36.dp)) { Icon(Icons.Default.Close, if (instruction.state in setOf("failed", "uncertain")) "关闭发送提示 ${index + 1}" else "取消待发送 ${index + 1}", Modifier.size(16.dp), tint = Muted) }
                             }
-                            visibleQueuedInstructionReason(instruction.state, instruction.reason)?.let { reason ->
-                                Text(reason, Modifier.fillMaxWidth().padding(start = 32.dp, end = 8.dp, bottom = 6.dp),
-                                    color = if (instruction.state in setOf("uncertain", "failed")) Danger else Muted,
-                                    style = MaterialTheme.typography.bodySmall)
+                            // A message queued while Codex waits on a question can go as its answer.
+                            val answerText = queuedInstructionBody(first).trim()
+                            if (codexOpenAnswer != null && !failure && first.attachments.isEmpty() && answerText.isNotBlank()) {
+                                QueueActionIcon(Icons.AutoMirrored.Filled.Reply, "作为回答发送") {
+                                    haptics.tick()
+                                    if (vm.answerCodexQuestion(thread, codexOpenAnswer, answerText)) vm.removeQueued(thread.id, first.id)
+                                }
                             }
+                            if (!queuedExpanded && canRetryQueuedInstruction(first)) {
+                                QueueActionIcon(Icons.Default.Refresh, "重新发送", first.id !in retryingQueuedIds && !accountSwitching) { retryFailedInstruction(first) }
                             }
-                          }
+                            if (!queuedExpanded && first.state == "failed") {
+                                QueueActionIcon(Icons.Default.Close, "关闭发送提示", first.id !in retryingQueuedIds) {
+                                    vm.removeQueued(thread.id, first.id)
+                                }
+                            }
+                            QueueActionIcon(if (queuedExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                if (queuedExpanded) "收起待发送" else "展开待发送") { queuedExpanded = !queuedExpanded }
                         }
-                        val queueNotice = if (!queuedExpanded) queued.firstNotNullOfOrNull {
-                            visibleQueuedInstructionReason(it.state, it.reason)?.let { reason -> it.state to reason }
-                        } else null
-                        if (queueNotice != null) {
-                            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(queueNotice.second, Modifier.weight(1f),
-                                    color = if (queueNotice.first in setOf("uncertain", "failed")) Danger else Muted,
-                                    style = MaterialTheme.typography.bodySmall)
+                        val maxQueueHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.32f).coerceAtMost(300.dp)
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = maxQueueHeight)) {
+                            items(if (queuedExpanded) queued.size else 1, key = { queued[it].id }) { index ->
+                                val instruction = queued[index]
+                                val reason = visibleQueuedInstructionReason(instruction.state, instruction.reason)
+                                val displayText = queuedInstructionBody(instruction)
+                                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 7.dp)) {
+                                    if (queuedExpanded) HorizontalDivider(color = Divider.copy(alpha = 0.55f), modifier = Modifier.padding(bottom = 5.dp))
+                                    val fullText = Modifier.fillMaxWidth().then(if (queuedExpanded) Modifier else Modifier.clickable { queuedExpanded = true })
+                                    if (displayText.isNotBlank()) Text(
+                                        displayText, fullText, maxLines = if (queuedExpanded) Int.MAX_VALUE else 2,
+                                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = Ink,
+                                    )
+                                    if (instruction.attachments.isNotEmpty()) {
+                                        QueuedAttachmentStrip(instruction, queuedExpanded, vm, thread.id,
+                                            onLocal = { previewAttachment = it }, onRemote = { previewHistoryImage = it })
+                                    }
+                                    if (reason != null) Text(reason, Modifier.padding(top = 3.dp),
+                                        color = if (instruction.state in setOf("uncertain", "failed")) Danger else Muted,
+                                        style = MaterialTheme.typography.bodySmall, maxLines = if (queuedExpanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                                    if (queuedExpanded) Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                                        QueueActionIcon(Icons.Default.ContentCopy, "复制待发送 ${index + 1}") {
+                                            copyQueuedText(context, displayText.ifBlank { queuedInstructionDisplay(instruction) })
+                                        }
+                                        val retrying = instruction.id in retryingQueuedIds
+                                        if (canRetryQueuedInstruction(instruction)) {
+                                            QueueActionIcon(Icons.Default.Refresh, if (retrying) "重新发送中" else "重新发送 ${index + 1}", !retrying && !accountSwitching) {
+                                                retryFailedInstruction(instruction)
+                                            }
+                                        }
+                                        if (canSteerQueuedInstruction(thread.backend, instruction.state, instruction.origin, turnBusy)) {
+                                            QueueActionIcon(if (antigravity) Icons.AutoMirrored.Filled.Send else Icons.Default.AltRoute,
+                                                if (antigravity) "立即发送 ${index + 1}" else "立即引导 ${index + 1}") {
+                                                vm.steerQueued(thread.id, instruction.id)
+                                            }
+                                        }
+                                        if (instruction.origin != "desktop" || antigravity || instruction.state in setOf("failed", "uncertain")) {
+                                            QueueActionIcon(Icons.Default.Close, if (instruction.state in setOf("failed", "uncertain")) "关闭发送提示 ${index + 1}" else "取消待发送 ${index + 1}", !retrying) {
+                                                vm.removeQueued(thread.id, instruction.id)
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        // The Claude desktop refused because its composer held a draft:
+                        // offer to clear that draft and send, after a confirmation.
+                        val draftBlocked = queued.firstOrNull { thread.backend == "claude" && isDesktopDraftBlocked(it) }
+                        var draftClearTarget by remember { mutableStateOf<QueuedInstruction?>(null) }
+                        if (draftBlocked != null) {
+                            TextButton(
+                                onClick = { haptics.tick(); draftClearTarget = draftBlocked },
+                                enabled = draftBlocked.id !in retryingQueuedIds && !accountSwitching,
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                modifier = Modifier.padding(bottom = 4.dp).semantics { contentDescription = "清除电脑草稿并发送" },
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("清除电脑草稿并发送", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                        draftClearTarget?.let { target ->
+                            AlertDialog(
+                                onDismissRequest = { draftClearTarget = null },
+                                title = { Text("清除电脑上的草稿？") },
+                                text = { Text("电脑上这个会话的输入框里还有没发出的内容。清除后那段草稿会丢失，然后发送你这条消息。") },
+                                confirmButton = {
+                                    TextButton({
+                                        draftClearTarget = null
+                                        vm.retryQueued(
+                                            threadId = thread.id,
+                                            title = thread.title,
+                                            instruction = target,
+                                            preferQueue = false,
+                                            onDispatched = { requestJumpToLatest() },
+                                            replaceDesktopDraft = true,
+                                        )
+                                    }) { Text("清除并发送", color = Danger) }
+                                },
+                                dismissButton = { TextButton({ draftClearTarget = null }) { Text("取消") } },
+                            )
                         }
                     }
                 }
@@ -3481,16 +4786,16 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             val canSend = (text.isNotBlank() || uploadedAttachments.isNotEmpty()) && !hasUploadingAttachment && !accountSwitching
             if (stopping) Text("正在停止…", color = Muted, style = MaterialTheme.typography.labelMedium)
             if (accountSwitching) Text("电脑正在切换 Claude 账号，草稿已保留", color = Muted, style = MaterialTheme.typography.labelMedium)
-            // Running and something to send: choose how it goes.
+            // Running (or Antigravity has queued messages) and something to send: choose how it goes.
             AnimatedVisibility(
-                visible = thread.backend != "antigravity" && turnBusy && canSend,
+                visible = queueModeActive && canSend,
                 enter = expandVertically(KhMotion.sizeSpring) + fadeIn(tween(160)),
                 exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
             ) {
                 SendModeToggle(steerMode, Modifier.padding(start = 44.dp, top = 2.dp)) { haptics.tick(); steerMode = it }
             }
-            if (CodexLayout || StudioLayout) {
-                val sendNow = turnBusy && steerMode
+            if (CodexLayout) {
+                val sendNow = queueModeActive && steerMode
                 val modelLabel = when (thread.backend) {
                     "claude" -> claudeSettingsSummary(currentSettings, claudeModels)
                     "pi" -> shortModelName(thread.model.substringAfter('/')).ifBlank { "默认模型" }
@@ -3507,12 +4812,12 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     modelEnabled = true,
                     openModel = openThreadSettings,
                     attachmentEnabled = !hasUploadingAttachment,
-                    canAttach = thread.backend != "antigravity",
+                    canAttach = true,
                     chooseImage = { imagePicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     chooseFile = { attachment.launch(arrayOf("*/*")) },
-                    busy = turnBusy,
+                    busy = queueModeActive,
                     showStop = turnBusy && !stopping,
-                    queue = turnBusy && !sendNow,
+                    queue = queueModeActive && !sendNow,
                     canSend = canSend,
                     stop = { haptics.tick(); vm.stop(thread.id) },
                     send = {
@@ -3532,9 +4837,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                         else Icon(Icons.Default.Add, "添加图片或文件", tint = Accent)
                     }
                     DropdownMenu(attachMenu, { attachMenu = false }) {
-                      if (thread.backend == "antigravity") {
-                        DropdownMenuItem({ Text("图片与文件请在电脑端操作") }, {}, enabled = false)
-                      } else {
                         DropdownMenuItem(
                             { Text("图片") },
                             { attachMenu = false; imagePicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -3545,7 +4847,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                             { attachMenu = false; attachment.launch(arrayOf("*/*")) },
                             leadingIcon = { Icon(Icons.Default.AttachFile, null, tint = Accent) },
                         )
-                      }
                     }
                 } }
                 if (!ChatLayout) { attachButton(); Spacer(Modifier.width(2.dp)) }
@@ -3588,11 +4889,11 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 // While a turn runs, one send button does what the mode above
                 // the input says: queue it for after this turn (default), or
                 // hand it to the current turn right away.
-                val sendNow = turnBusy && steerMode
+                val sendNow = queueModeActive && steerMode
                 val sendPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                 val sendPressed by sendPress.collectIsPressedAsState()
                 val sendScale by animateFloatAsState(if (sendPressed) 0.86f else 1f, KhMotion.pop(), label = "send-press")
-                val sendColor by animateColorAsState(if (turnBusy && !sendNow) Warm else Accent, tween(220), label = "send-color")
+                val sendColor by animateColorAsState(if (queueModeActive && !sendNow) Warm else Accent, tween(220), label = "send-color")
                 val submit = {
                     if (canSend) {
                         val accepted = submitInstruction(sendNow)
@@ -3631,7 +4932,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                         colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.White),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp),
                         modifier = Modifier.height(36.dp).padding(bottom = 2.dp),
-                    ) { Text(if (turnBusy && !sendNow) "排队" else "发送", fontSize = 15.sp) }
+                    ) { Text(if (queueModeActive && !sendNow) "排队" else "发送", fontSize = 15.sp) }
                 } else FilledIconButton(
                     interactionSource = sendPress,
                     onClick = {
@@ -3671,12 +4972,99 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
         }
     }) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            val executingRoom by androidx.compose.animation.core.animateDpAsState(if (taskExecuting) 66.dp else 10.dp, KhMotion.element(), label = "executing-room")
+            // Room under the list for the running-turn indicator. When the turn
+            // ends it is kept until the reply arrives (or 1.5 s), then given
+            // back slowly: dropping it at once slid the page down just before
+            // the reply pushed it up again (2026-12-09). A reply already in when
+            // the turn ends (antigravity writes it first) gives the room back
+            // when it has finished rising in, in one eased move.
+            val latestBlockKey by androidx.compose.runtime.rememberUpdatedState(historyBlocks.lastOrNull()?.key)
+            val latestIsReply by androidx.compose.runtime.rememberUpdatedState((historyBlocks.lastOrNull() as? HistoryBlock.Single)?.item?.type == "agentMessage")
+            val keepExecutingRoom by androidx.compose.runtime.produceState(taskExecuting, taskExecuting) {
+                if (taskExecuting) { value = true; return@produceState }
+                // A reply still rising in keeps the room until it is all shown,
+                // then the page settles once: given back while the text still
+                // pushed the page up, the two met and the text slid back a
+                // little (2026-12-13).
+                suspend fun untilReplyShown() {
+                    kotlinx.coroutines.withTimeoutOrNull(300) { snapshotFlow { replyGrowing }.first { it } }
+                    kotlinx.coroutines.withTimeoutOrNull(4_000) { snapshotFlow { replyGrowing }.first { !it } }
+                }
+                if (latestIsReply) {
+                    untilReplyShown()
+                    value = false
+                    return@produceState
+                }
+                val keyAtEnd = latestBlockKey
+                kotlinx.coroutines.withTimeoutOrNull(1_500) {
+                    snapshotFlow { latestBlockKey }.first { it != keyAtEnd }
+                }
+                if (latestIsReply) untilReplyShown()
+                value = false
+            }
+            // The room is the list's bottom padding, so changing it moves the
+            // whole page. Scrolled up, the page sank by it when the turn ended
+            // (user 2026-12-10, "生成时控制住位置…还是会抖动"): each frame of the
+            // change is now matched by a scroll of the same amount, in the same
+            // frame, so what is being read stays put.
+            val roomDensity = LocalDensity.current
+            val roomTarget = with(roomDensity) { (if (keepExecutingRoom) 66.dp else 10.dp).toPx() }
+            var roomPx by remember { mutableFloatStateOf(roomTarget) }
+            LaunchedEffect(keepExecutingRoom) {
+                val spec: androidx.compose.animation.core.AnimationSpec<Float> =
+                    if (keepExecutingRoom) KhMotion.element() else tween(420, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                androidx.compose.animation.core.Animatable(roomPx).animateTo(roomTarget, spec) {
+                    val delta = value - roomPx
+                    roomPx = value
+                    if (delta != 0f && !isViewportFollowing(followLatest, pointerHolding, messageListState.isScrollInProgress, automaticScroll)) {
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                        messageListState.dispatchRawDelta(delta)
+                    }
+                }
+            }
+            val executingRoom = with(roomDensity) { roomPx.toDp() }
             val railTab = backendTab(thread.backend)
-            val railWidth = when (railTab) { "claude" -> 20.dp; "codex" -> 16.dp; else -> 0.dp }
-            if (railWidth > 0.dp) QuotaRail(vm, railTab, caps, railWidth, Modifier.align(Alignment.CenterStart).padding(bottom = executingRoom))
+            val railWidth = when (railTab) { "claude", "antigravity" -> 20.dp; "codex" -> 16.dp; else -> 0.dp }
+            // Centred over a fixed room: following the running-turn room made
+            // it slide down each time a turn ended (2026-12-10).
+            if (railWidth > 0.dp) QuotaRail(vm, railTab, caps, railWidth, Modifier.align(Alignment.CenterStart).padding(bottom = 66.dp), model = currentSettings.model ?: thread.model)
+            run {
+                // The newest block, of any kind, shows its height through replyGrowth.
+                // One that has just arrived (a key not seen before in this
+                // conversation, or a fresh reply about to be typed out) starts with
+                // no height and rises in. A reply can first come as an empty block
+                // and get its text a moment later; at full height at once, that
+                // empty block was a 49 px jump (2026-12-09).
+                // What the user sends is shown whole at once: rising in at the
+                // reply's pace made sending feel slow (user 2026-12-09, "不跟手").
+                val newest = historyBlocks.lastOrNull()
+                val ownMessage = (newest as? HistoryBlock.Single)?.item?.type.let { it == "userMessage" || it == "queuedInstruction" }
+                val justArrived = newest != null && !ownMessage && (
+                    (seenHistoryKeys.isNotEmpty() && newest.key !in seenHistoryKeys) ||
+                        (newest as? HistoryBlock.Single)?.item?.let(::typewriterUnrollsFromStart) == true
+                    )
+                replyGrowth.reset(newest?.key, justArrived)
+            }
             LazyColumn(
-                Modifier.fillMaxSize().padding(start = railWidth),
+                Modifier
+                    .fillMaxSize()
+                    .padding(start = railWidth)
+                    .pointerInput(thread.id) {
+                        awaitPointerEventScope {
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                    val holding = event.changes.any { it.pressed }
+                                    if (pointerHolding != holding) {
+                                        pointerHolding = holding
+                                        if (holding) jumpJob?.cancel()
+                                    }
+                                }
+                            } finally {
+                                pointerHolding = false
+                            }
+                        }
+                    },
                 state = messageListState,
                 reverseLayout = true,
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(
@@ -3690,25 +5078,56 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 // In this reversed list the first item sits at the bottom: the line for a compaction now running.
                 if (isCompactingThreadStatus(taskStatus)) item(key = "live-compaction") { LiveCompactionNotice() }
                 items(historyBlocks.reversed(), key = { it.key }) { block ->
-                    Box(Modifier.animateItem(fadeInSpec = null, placementSpec = KhMotion.offsetSpring, fadeOutSpec = tween(120)).riseInIfNew(block.key, seenHistoryKeys).animateContentSize(KhMotion.sizeSpring)) {
+                    // A reply is typed out (typedReply) and grows a line at a time: no
+                    // size spring for it, which made each new chunk swell in. The
+                    // newest one reports its height through replyGrowth instead.
+                    val replyBlock = (block as? HistoryBlock.Single)?.item?.type == "agentMessage"
+                    val sized = when {
+                        block.key == replyGrowth.key -> Modifier.showingReplyGrowth(replyGrowth)
+                        replyBlock -> Modifier
+                        else -> Modifier.animateContentSize(KhMotion.sizeSpring)
+                    }
+                    // While the newest reply grows, everything above moves with it in
+                    // the same frame: a placement spring made those rows trail behind,
+                    // and the reply's first lines were drawn over them ("秋雨过程",
+                    // 2026-12-13).
+                    Box(Modifier.animateItem(fadeInSpec = null, placementSpec = rowPlacement, fadeOutSpec = tween(120)).riseInIfNew(block.key, seenHistoryKeys).then(sized)) {
                     androidx.compose.runtime.CompositionLocalProvider(LocalChatTimeMarks provides chatMarks) {
                     when (block) {
                         is HistoryBlock.Single -> when (block.item.type) {
                             "contextCompaction" -> CompactionNotice(block.item)
-                            "claudeWrapUp" -> ClaudeNextStepCard(block.item, block.item.id in activeNextSteps && !turnBusy, text.isNotBlank()) { action ->
-                                text = claudeNextStepDraft(text, action)
-                                if (draftLoaded) vm.saveDraft(thread.id, text)
-                                requestJumpToLatest()
+                            "modelReroute" -> ModelRerouteNotice(block.item)
+                            "claudeWrapUp" -> ClaudeNextStepCard(
+                                item = block.item,
+                                active = block.item.id in activeNextSteps && !turnBusy,
+                                hasDraft = text.isNotBlank(),
+                                accountSwitching = accountSwitching,
+                            ) { action ->
+                                val reply = claudeNextStepReply(text, action, accountSwitching) ?: return@ClaudeNextStepCard false
+                                haptics.tick()
+                                val accepted = vm.send(thread.id, thread.title, reply, emptyList())
+                                if (accepted) requestJumpToLatest()
+                                accepted
                             }
                             "sentFiles" -> SentFilesBlock(block.item)
                             "toolImages" -> if (block.item.light) LightDetailsNotice("工具返回的图片留在电脑上", block.item.id in lightFetching, lightProgress[block.item.id]) {
                                 vm.fetchLightDetails(thread.id, listOf(block.item))
                             } else MessageBlock(block.item, showGeneratedImages = showGeneratedImagesForItem(block.item.id, previousTurnIds, taskExecuting), tokenUnit = tokenDisplayUnit) { previewHistoryImage = it }
-                            "claudeTaskList" -> block.item.taskList?.let { ClaudeTaskListCard(block.item, it, taskExecuting && block.item.id == liveTaskListId) }
+                            "claudeTaskList" -> block.item.taskList?.let {
+                                val taskListLive = (taskExecuting || isBackgroundTaskStatus(executionStatus) || isWaitingThreadStatus(taskStatus)) && block.item.id == liveTaskListId
+                                ClaudeTaskListCard(block.item, it, taskListLive)
+                            }
                             "codexQuestion" -> CodexQuestionCard(block.item.questions, questionAnswers, pendingAnswers, codexAnswerDrafts,
+                                skippedIds, skippingIds,
+                                if (caps.questionSkip) ({ question, grouped ->
+                                    if (grouped) vm.setCodexAnswerDraft(thread.id, question.id, "")
+                                    else vm.submitQuestionSkips(thread, listOf(question), mapOf(question.id to ""))
+                                }) else null,
                                 { question, answer -> vm.answerCodexQuestion(thread, question, answer) },
                                 { question, answer -> vm.setCodexAnswerDraft(thread.id, question.id, answer) },
-                                { questions -> vm.answerCodexQuestions(thread, questions) })
+                                { questions -> vm.answerCodexQuestions(thread, questions) },
+                                { id -> vm.removeQueued(thread.id, id) },
+                                { question, grouped -> editingGroupedAnswer = grouped; editingQuestionId = question.id })
                             else -> MessageBlock(
                                 block.item,
                                 showGeneratedImages = showGeneratedImagesForItem(block.item.id, previousTurnIds, taskExecuting),
@@ -3736,7 +5155,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 LatestContentAnchor(
                     running = taskExecuting && pendingCodexQuestion == null,
                     preview = pendingCodexQuestion?.let { "等待你回答 · ${it.questions.size} 个问题" } ?: latestPreview,
-                    onClick = { if (pendingCodexQuestion != null) vm.openCodexQuestion(thread.id) else requestJumpToLatest() },
+                    onClick = { if (pendingCodexQuestion != null) showQuestionCard() else requestJumpToLatest() },
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp).semantics {
                         contentDescription = if (pendingCodexQuestion != null) "回答 Codex 的问题" else if (taskExecuting) "跳至最新执行内容并跟随" else "跳至最新内容"
                     },
@@ -3792,12 +5211,15 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             }
         }
     }
-    // A question Codex just asked here; another task's shows as a notification.
-    askedNow?.takeIf { it.threadId == thread.id }?.let { prompt ->
-        CodexQuestionDialog(prompt, questionAnswers, pendingAnswers, codexAnswerDrafts,
-            { question, answer -> vm.answerCodexQuestion(thread, question, answer) },
-            { question, answer -> vm.setCodexAnswerDraft(thread.id, question.id, answer) },
-            { questions -> vm.answerCodexQuestions(thread, questions) }, vm::dismissCodexQuestion)
+    editingQuestionId?.let { id ->
+        val question = historyBlocks.asSequence().filterIsInstance<HistoryBlock.Single>()
+            .flatMap { it.item.questions.asSequence() }.firstOrNull { it.id == id }
+        if (question == null || id in questionAnswers || id in pendingAnswers) {
+            LaunchedEffect(id) { editingQuestionId = null }
+        } else CustomCodexAnswer(question, codexAnswerDrafts[id], editingGroupedAnswer, { editingQuestionId = null }) { value ->
+            if (editingGroupedAnswer) vm.setCodexAnswerDraft(thread.id, id, value) else vm.answerCodexQuestion(thread, question, value)
+            editingQuestionId = null
+        }
     }
     // Only this conversation's request; another task's shows as a notification.
     // Closed as soon as it is answered; it comes back only if the computer does not confirm.
@@ -3808,6 +5230,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             { vm.approve(true, request.rpcId, request.threadId) },
             { answers -> vm.approve(answers, request.rpcId, request.threadId) },
             { vm.approve(true, request.rpcId, request.threadId, forSession = true) },
+            { vm.approve(true, request.rpcId, request.threadId, always = true) },
         )
     }
     if (settings && thread.backend == "claude") ClaudeSettingsDialog(currentSettings, claudeModels, thread.desktopLive, { settings = false }) { model, effort, permissionMode -> vm.claudeSettings(thread.id, thread.title, model, effort, permissionMode); settings = false }
@@ -3818,7 +5241,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
         riskyPermission = "Turbo", note = "在电脑上的反重力里切换，下一条消息起生效；权限只改这个对话。",
     ) { model, effort, permission -> vm.dshSettings(thread.id, model, effort, permission); settings = false }
     else if (settings && thread.backend == "pi") PiSettingsDialog(vm, thread.id) { settings = false }
-    else if (settings) SettingsDialog(caps, currentSettings, { settings = false }) { changes -> vm.settings(thread.id, thread.title, changes); settings = false }
+    else if (settings) SettingsDialog(caps, currentSettings, { settings = false },
+        routeCheck = { model, effort -> ModelRouteSection(vm, thread.id, model, effort) }) { changes -> vm.settings(thread.id, thread.title, changes); settings = false }
     if (dshAnswerOpen) DshAnswerDialog(dshPending, dshPendingLoading, close = { dshAnswerOpen = false }) { option ->
         dshAnswerOpen = false
         vm.answerDsh(thread.id, option)
@@ -3826,12 +5250,96 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     LaunchedEffect(thread.id, thread.backend) { if (thread.backend == "claude") { vm.loadSettings(thread.id); if (claudeModels.isEmpty()) vm.backendCapabilities() } }
     LaunchedEffect(settings, thread.id, thread.backend) { if (settings && thread.backend == "claude" && connection == ConnectionState.Online) vm.backendCapabilities(thread.id) }
     if (rename) RenameDialog(thread.title, { rename = false }) { vm.rename(thread.id, it); rename = false }
+    if (showCodexDriver && thread.backend == "codex") {
+        key(thread.connectorId, thread.id) {
+            CodexDriverDialog(vm.repository, thread, close = { showCodexDriver = false })
+        }
+    }
     if (showTokenUsage) ConversationUsageDialog(thread.id, usageState[thread.id], thread.id in usageLoading, connection == ConnectionState.Online, tokenDisplayUnit,
         textSpeed = liveTextRate ?: messageFooters.values.lastOrNull { it.latestReply }?.textSpeed,
         refresh = { vm.loadConversationUsage(thread.id) }, dismiss = { showTokenUsage = false })
     previewAttachment?.let { AttachmentPreviewDialog(it) { previewAttachment = null } }
     previewHistoryImage?.let { HistoryImagePreviewDialog(it) { previewHistoryImage = null } }
     GlobalMessage(vm)
+}
+
+@Composable
+private fun QueueActionIcon(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    IconButton(onClick, Modifier.size(36.dp), enabled = enabled) {
+        Icon(icon, label, Modifier.size(17.dp), tint = Muted.copy(alpha = if (enabled) 1f else 0.5f))
+    }
+}
+
+@Composable
+private fun QueuedAttachmentStrip(
+    item: QueuedInstruction, expanded: Boolean, vm: BridgeViewModel, threadId: String,
+    onLocal: (AttachmentUpload) -> Unit, onRemote: (HistoryImage) -> Unit,
+) {
+    val pictures = item.attachments.withIndex().filter { isQueuedImageAttachment(it.value) }
+    if (pictures.isNotEmpty()) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            (if (expanded) pictures else pictures.take(1)).forEach { (index, attachment) ->
+                key(threadId, item.id, index, attachment) {
+                    QueuedPicture(attachment, threadId, item.id, index, expanded, vm, onLocal, onRemote)
+                }
+            }
+            if (!expanded && item.attachments.size > 1) {
+                Text(queuedInstructionAttachmentsSummary(item.attachments).orEmpty(), color = Muted, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+    val files = item.attachments.filterNot(::isQueuedImageAttachment)
+    if (files.isNotEmpty() && (expanded || pictures.isEmpty())) {
+        Text(files.joinToString("、") { it.name.ifBlank { "附件" } }, Modifier.padding(top = 3.dp), color = Muted,
+            style = MaterialTheme.typography.bodySmall, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun QueuedPicture(
+    attachment: QueuedAttachment, threadId: String, queueId: String, index: Int, expanded: Boolean, vm: BridgeViewModel,
+    onLocal: (AttachmentUpload) -> Unit, onRemote: (HistoryImage) -> Unit,
+) {
+    data class Preview(val bitmap: ImageBitmap? = null, val remote: HistoryImage? = null, val loading: Boolean = true)
+    val context = LocalContext.current
+    var attempt by remember { mutableIntStateOf(0) }
+    val preview by produceState(Preview(), attempt) {
+        value = Preview()
+        val local = attachment.localUri?.let { withContext(Dispatchers.IO) { decodePreview(context.contentResolver, it, 256) } }
+        value = if (local != null) Preview(local, loading = false) else try {
+            val remote = vm.repository.loadQueuedImage(threadId, queueId, index)
+            Preview(withContext(Dispatchers.Default) { decodeDataUri(remote.data, 256) }, remote, loading = false)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Preview(loading = false)
+        }
+    }
+    val bitmap = preview.bitmap
+    val name = attachment.name.ifBlank { "图片 ${index + 1}" }
+    val label = if (!preview.loading && bitmap == null) "$name，点按重试" else "$name，点击查看"
+    Surface(
+        Modifier.size(if (expanded) 68.dp else 42.dp).clip(MaterialTheme.shapes.small)
+            .clickable(enabled = !preview.loading, onClickLabel = label) {
+                val remote = preview.remote
+                when {
+                    bitmap == null -> attempt++
+                    remote != null -> onRemote(remote)
+                    else -> onLocal(AttachmentUpload(queueId, name, attachment.localUri.orEmpty(), mimeType = attachment.mimeType, state = "uploaded"))
+                }
+            },
+        shape = MaterialTheme.shapes.small, color = P.thumb,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (bitmap != null) Image(bitmap, label, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else if (preview.loading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Muted)
+            else Text(name, Modifier.padding(3.dp), color = Muted, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+        }
+    }
 }
 
 private fun copyQueuedText(context: android.content.Context, text: String) {
@@ -3854,7 +5362,7 @@ private fun LatestContentAnchor(
             indication = null,
             onClick = onClick,
         ).animateContentSize(tween(240)),
-        color = if (running) P.composerRunning else SurfaceBase.copy(alpha = 0.94f),
+        color = (if (running) P.composerRunning else SurfaceBase).copy(alpha = 0.86f),
         shape = if (running) RoundedCornerShape(23.dp) else CircleShape,
         border = BorderStroke(1.dp, if (running) P.composerRunningBorder else Divider.copy(alpha = 0.7f)),
         shadowElevation = if (running) 0.dp else 1.dp,
@@ -3892,6 +5400,17 @@ private fun LatestContentAnchor(
     }
 }
 
+/**
+ * One line of a reply or command as plain words, for the status pill: Markdown
+ * marks showed there as they are ("回复 · **月色** 当日…", 2026-12-13).
+ */
+internal fun plainPreviewText(text: String): String = stripCodexDirectivesForPreview(text)
+    .replace(Regex("!?\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+    .replace(Regex("(?m)^\\s{0,3}(?:#{1,6}\\s+|>\\s?|[-*+]\\s+|\\d+[.)]\\s+)"), "")
+    .replace(Regex("\\*\\*|__|~~|`+"), "")
+    .replace(Regex("\\s+"), " ")
+    .trim()
+
 private fun latestExecutionPreview(items: List<HistoryItem>): String {
     // Only what this turn has produced: before its first output, the previous
     // turn's reply is not what is happening now.
@@ -3911,7 +5430,9 @@ private fun latestExecutionPreview(items: List<HistoryItem>): String {
         "workflow" -> "Workflow"
         else -> "处理中"
     }
-    val detail = item.text.replace(Regex("\\s+"), " ").trim()
+    // Commands and paths keep their characters; prose loses its Markdown marks.
+    val detail = if (item.type in setOf("agentMessage", "reasoning", "plan")) plainPreviewText(item.text)
+        else item.text.replace(Regex("\\s+"), " ").trim()
     return if (detail.isBlank()) prefix else "$prefix · ${detail.take(18)}"
 }
 
@@ -4094,7 +5615,7 @@ private fun ThreadActionDialog(thread: ThreadSummary, close: () -> Unit, rename:
         text = {
             Column {
                 // Rename and pin are done on the desktop, which only some agents have.
-                val desktopActions = backendTab(thread.backend) in setOf("codex", "claude", "dsh", "hermes")
+                val desktopActions = backendTab(thread.backend) in setOf("codex", "claude", "dsh", "hermes", "antigravity")
                 if (desktopActions) Text(
                     if (thread.backend == "dsh") "会同步到 DSH 桌面端。" else if (thread.backend == "hermes") "会同步到 Hermes。" else "会同步到电脑端；电脑端窗口会短暂切到前台。",
                     style = MaterialTheme.typography.bodySmall, color = Muted,
@@ -4184,7 +5705,7 @@ internal fun UserAvatar(name: String, avatarUrl: String?, size: Int, shape: andr
 
 private const val AVATAR_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
-private fun avatarCacheFile(context: android.content.Context, url: String): File {
+internal fun avatarCacheFile(context: android.content.Context, url: String): File {
     val digest = java.security.MessageDigest.getInstance("SHA-256")
         .digest(url.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
@@ -4196,26 +5717,35 @@ private fun decodeAvatarFile(file: File): ImageBitmap? = runCatching {
     file.inputStream().use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
 }.getOrNull()
 
+private val avatarDownloadLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
 private fun refreshAvatarCache(url: String, target: File) {
-    runCatching {
-        target.parentFile?.mkdirs()
-        val connection = java.net.URL(url).openConnection().apply {
-            connectTimeout = 5_000
-            readTimeout = 8_000
-            useCaches = true
-        }
-        val temporary = File(target.parentFile, "${target.name}.tmp")
-        connection.getInputStream().use { input -> FileOutputStream(temporary).use { output -> input.copyTo(output) } }
-        if (temporary.length() > 0L) {
-            if (!temporary.renameTo(target)) {
-                target.delete()
-                temporary.renameTo(target)
+    val lock = avatarDownloadLocks.computeIfAbsent(target.absolutePath) { Any() }
+    synchronized(lock) {
+        runCatching {
+            target.parentFile?.mkdirs()
+            val connection = java.net.URL(url).openConnection().apply {
+                connectTimeout = 5_000
+                readTimeout = 8_000
+                useCaches = true
             }
-        } else temporary.delete()
-    }.onFailure { target.parentFile?.mkdirs() }
+            val temporary = File(target.parentFile, "${target.name}.${java.util.UUID.randomUUID()}.tmp")
+            try {
+                connection.getInputStream().use { input -> FileOutputStream(temporary).use { output -> input.copyTo(output) } }
+                if (temporary.length() > 0L) {
+                    if (!temporary.renameTo(target)) {
+                        target.delete()
+                        temporary.renameTo(target)
+                    }
+                } else temporary.delete()
+            } finally {
+                if (temporary.exists()) temporary.delete()
+            }
+        }.onFailure { target.parentFile?.mkdirs() }
+    }
 }
 
-private fun accountInitials(value: String): String {
+internal fun accountInitials(value: String): String {
     val name = value.trim().ifBlank { "KH" }
     return if (name.all { it.code < 128 }) name.take(2).uppercase() else name.takeLast(2)
 }
@@ -4237,6 +5767,8 @@ internal fun membershipExpiry(value: Long?): String = value?.takeIf { it > 0 }?.
 @Composable
 private fun AccountDialog(
     account: AccountUiState?, v2: Boolean, close: () -> Unit,
+    skyListen: Boolean, skyListenChanged: ((Boolean) -> Unit)?,
+    skyCapture: Boolean, skyCaptureChanged: (Boolean) -> Unit,
     visibleAgents: Set<String>, agentOrder: List<String>, agentSettings: () -> Unit, devices: () -> Unit,
     fetchedFiles: () -> Unit, update: () -> Unit, password: () -> Unit, markAllRead: () -> Unit,
     logout: () -> Unit, direct: () -> Unit, restoreServer: () -> Unit, piSettings: (() -> Unit)? = null,
@@ -4245,11 +5777,15 @@ private fun AccountDialog(
     claudeEnabled: Boolean, claudeNotice: () -> Unit, disableClaude: () -> Unit,
     lightMode: Boolean = false, lightModeChanged: (Boolean) -> Unit = {},
     showPcLoad: Boolean = false, showPcLoadChanged: (Boolean) -> Unit = {},
+    hideGroupedThreads: Boolean = false, hideGroupedThreadsChanged: (Boolean) -> Unit = {},
     claudeStatusline: ClaudeStatuslineState? = null, claudeStatuslineChanged: (Boolean) -> Unit = {},
+    tokenDashboard: () -> Unit = {},
 ) {
     var themeOpen by remember { mutableStateOf(false) }
     var legalDocument by rememberSaveable { mutableStateOf<String?>(null) }
     val guideVm: BridgeViewModel = viewModel()
+    var driverSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    val boundDevices by guideVm.devices.collectAsState()
     val autoDownloadUpdates by guideVm.autoDownloadUpdates.collectAsState()
     val computers by guideVm.computerScreens.collectAsState()
     val selectedComputer by guideVm.selectedConnectorId.collectAsState()
@@ -4261,10 +5797,19 @@ private fun AccountDialog(
         claudeEnabled = claudeEnabled, claudeNotice = claudeNotice, disableClaude = disableClaude,
         lightMode = lightMode, lightModeChanged = lightModeChanged,
         showPcLoad = showPcLoad, showPcLoadChanged = showPcLoadChanged,
+        hideGroupedThreads = hideGroupedThreads, hideGroupedThreadsChanged = hideGroupedThreadsChanged,
         claudeStatusline = claudeStatusline, claudeStatuslineChanged = claudeStatuslineChanged,
         autoDownloadUpdates = autoDownloadUpdates, autoDownloadUpdatesChanged = guideVm::saveAutoDownloadUpdates,
         computerScreen = selectedComputerScreen(selectedComputer, computers), computerOnline = computerConnection == ConnectionState.Online,
-        computerKeepAwakeChanged = guideVm::setComputerKeepAwake)
+        computerKeepAwakeChanged = guideVm::setComputerKeepAwake,
+        skyListen = skyListen, skyListenChanged = skyListenChanged,
+        skyCapture = skyCapture, skyCaptureChanged = skyCaptureChanged,
+        tokenDashboard = tokenDashboard, appDrivers = { driverSettingsOpen = true })
+    if (driverSettingsOpen) {
+        val target = selectedComputer ?: boundDevices.filter { it.type == "connector" && !it.revoked }.singleOrNull()?.id
+        key(target) { AppDriverSettingsDialog(guideVm.repository, target, boundDevices.firstOrNull { it.id == target }?.name,
+            computerConnection == ConnectionState.Online, claudeEnabled, close = { driverSettingsOpen = false }) }
+    }
     if (themeOpen) ThemeDialog { themeOpen = false }
     legalDocument?.let { LegalDocumentDialog(it) { legalDocument = null } }
 }
@@ -4314,7 +5859,6 @@ internal fun MembershipLine(title: String, state: String, detail: String) {
         }
     }
 }
-
 
 @Composable
 private fun ThemeDialog(close: () -> Unit) {
@@ -4392,7 +5936,10 @@ private fun DevicesDialog(vm: BridgeViewModel, agent: String, agents: List<Strin
                     confirmButton = { TextButton({ vm.revokeDevice(target.id); revoking = null }) { Text("撤销", color = Danger) } },
                 )
             }
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 devices.filterNot { it.revoked }.forEach { device ->
                     val type = device.type.lowercase()
                     val isConnector = type == "connector"
@@ -4458,6 +6005,14 @@ private fun PasswordDialog(close: () -> Unit, save: (String) -> Unit) {
 }
 
 @Composable
+private fun GlobalToast(vm: BridgeViewModel) {
+    val toast by vm.toast.collectAsState(); val message by vm.message.collectAsState(); val error by vm.uiError.collectAsState()
+    // A failure dialog replaces a notice that was still waiting for the result.
+    LaunchedEffect(message, error) { if (message != null || error != null) toast?.takeIf { isProgressToast(it.text) }?.let { vm.clearToast(it.id) } }
+    AppToastHost(toast, vm::clearToast)
+}
+
+@Composable
 private fun GlobalMessage(vm: BridgeViewModel) {
     val message by vm.message.collectAsState(); val error by vm.uiError.collectAsState(); val value = error ?: message
     value?.let { AlertDialog(onDismissRequest = { vm.clearError(); vm.clearMessage() }, text = { Text(it) }, confirmButton = { TextButton({ vm.clearError(); vm.clearMessage() }) { Text("知道了") } }) }
@@ -4508,6 +6063,10 @@ private fun MessageBlock(
     }
     if (ChatLayout && !collapsible && !inlineThinking) { ChatBubble(item, user, showGeneratedImages, usageFooter, tokenUnit, onImageClick); return }
     var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
+    // A reply's footer waits until it is typed out (see CodexMessage).
+    val typed = if (!user && !inlineThinking && !isActivityItem(item)) typedReply(item) else null
+    val typing = replyTyping(item, typed)
+    val footerAlpha by androidx.compose.animation.core.animateFloatAsState(if (typing) 0f else 1f, tween(220), label = "replyFooter")
     val label = itemLabel(item, LocalAgentName.current)
     val panelColor = when {
         user -> P.userBubble
@@ -4595,22 +6154,27 @@ private fun MessageBlock(
                                 style = MaterialTheme.typography.bodyMedium,
                                 lineHeight = 20.sp,
                             )
-                        } else {
-                            KhLinkMarkdown(item.text.ifBlank { "（无可见内容）" }, modifier = Modifier.fillMaxWidth())
+                        } else if (typed != null) {
+                            KhLinkMarkdown(typed.text.ifBlank { "（无可见内容）" }, modifier = Modifier.fillMaxWidth(), fade = typed.fade)
                         }
                     }
-                    if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+                    if (user) UserMessagePictures(item, onImageClick)
+                    else {
+                        if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+                        if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
+                    }
                     if (showGeneratedImages && item.generatedImages.isNotEmpty()) {
                         GeneratedImageSection(item.generatedImages, onImageClick)
                     }
+                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
                     if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                 } else {
                     Text(itemPreview(item), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, style = MaterialTheme.typography.bodySmall)
                 }
                 val timestamp = historyItemTimestamp(item)
-                if (timestamp != null || usageFooter != null) {
+                if (!typing && (timestamp != null || usageFooter != null)) {
                     Row(
-                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                        Modifier.fillMaxWidth().padding(top = 4.dp).graphicsLayer { alpha = footerAlpha },
                         horizontalArrangement = if (user) Arrangement.End else Arrangement.Start,
                     ) {
                         if (user && item.status in setOf("sending", "waiting", "sent", "steered")) {
@@ -4646,16 +6210,19 @@ private fun CodexMessage(
 ) {
     if (user) {
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-            val bubbleWidth = maxWidth * 0.87f
+            val bubbleWidth = maxWidth * (0.87f)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 Column(Modifier.widthIn(max = bubbleWidth), horizontalAlignment = Alignment.End) {
-                    Surface(color = P.userBubble, shape = RoundedCornerShape(14.dp)) {
+                    Surface(
+                        color = P.userBubble,
+                        shape = RoundedCornerShape(14.dp),
+                        border = null,
+                    ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             if (item.text.isNotBlank()) SelectionContainer {
                                 Text(item.text, color = Ink, style = MaterialTheme.typography.bodyMedium)
                             }
-                            if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
-                            else if (item.localImages.isNotEmpty()) ChatPictures(item, onImageClick)
+                            UserMessagePictures(item, onImageClick)
                             if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                         }
                     }
@@ -4673,24 +6240,29 @@ private fun CodexMessage(
         }
         return
     }
-    Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-        if (StudioLayout && !inlineThinking) {
-            Text(homeTabLabel(LocalAgentBackend.current, 6), Modifier.padding(bottom = 8.dp),
-                color = Ink, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-        }
+    // While a reply is typed out its footer waits, then fades in: shown at
+    // once it rode along under the half-typed text and then changed to the
+    // turn's totals a moment later (2026-12-13).
+    val typed = if (!inlineThinking && item.text.isNotBlank()) typedReply(item) else null
+    val typing = replyTyping(item, typed)
+    val footerAlpha by androidx.compose.animation.core.animateFloatAsState(if (typing) 0f else 1f, tween(220), label = "replyFooter")
+    Column(Modifier.fillMaxWidth().padding(top = 3.dp, bottom = 3.dp)) {
+
         SelectionContainer {
             if (inlineThinking) Text(item.text, color = Muted, style = MaterialTheme.typography.bodySmall, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)
-            else if (item.text.isNotBlank()) KhLinkMarkdown(item.text, Modifier.fillMaxWidth())
+            else if (typed != null) KhLinkMarkdown(typed.text, Modifier.fillMaxWidth(), fade = typed.fade)
         }
         if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+        if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
         if (showGeneratedImages && item.generatedImages.isNotEmpty()) GeneratedImageSection(item.generatedImages, onImageClick)
+        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
         if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
         item.status?.takeIf { it.contains("fail", true) || it.contains("error", true) || it.contains("cancel", true) }?.let {
             Text(itemStatusLabel(it), color = statusColor(it), style = MaterialTheme.typography.labelSmall)
         }
         val timestamp = historyItemTimestamp(item)
-        if (item.text.isNotBlank() || timestamp != null || usageFooter != null) {
-            Row(Modifier.padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!typing && (item.text.isNotBlank() || timestamp != null || usageFooter != null)) {
+            Row(Modifier.padding(top = 5.dp).graphicsLayer { alpha = footerAlpha }, verticalAlignment = Alignment.CenterVertically) {
                 if (item.text.isNotBlank()) { CopyMessageButton(item.text); Spacer(Modifier.width(4.dp)) }
                 MessageTimeAndUsage(timestamp, usageFooter, tokenUnit)
             }
@@ -4730,13 +6302,13 @@ private fun CodexComposer(
                 value = text,
                 onValueChange = onTextChange,
                 modifier = Modifier.fillMaxWidth().semantics { contentDescription = "输入消息" },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Ink),
+                textStyle = (MaterialTheme.typography.bodyMedium).copy(color = Ink),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(Accent),
                 minLines = 1,
                 maxLines = 5,
                 decorationBox = { field ->
                     Box(Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(horizontal = 10.dp, vertical = 10.dp)) {
-                        if (text.isEmpty()) Text(hint, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                        if (text.isEmpty()) Text(hint, color = Muted.copy(alpha = 1f), style = MaterialTheme.typography.bodyMedium)
                         field()
                     }
                 },
@@ -4768,13 +6340,18 @@ private fun CodexComposer(
                     OutlinedIconButton(stop, Modifier.size(38.dp), shape = CircleShape, border = BorderStroke(1.dp, Danger.copy(alpha = 0.6f))) {
                         Icon(Icons.Default.Stop, "停止", Modifier.size(17.dp), tint = Danger)
                     }
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(6.dp))
                 }
                 FilledIconButton(
                     onClick = send,
                     enabled = canSend,
                     modifier = Modifier.size(40.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Color.White),
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = Accent,
+                        contentColor = Color.White,
+                        disabledContainerColor = Accent.copy(alpha = 0.32f),
+                        disabledContentColor = Color.White.copy(alpha = 0.7f),
+                    ),
                 ) {
                     Icon(if (queue) Icons.Default.ScheduleSend else Icons.Default.ArrowUpward,
                         if (queue) "排队" else if (busy) "立即发送" else "发送", Modifier.size(19.dp))
@@ -4866,6 +6443,10 @@ private fun OutboundProgress(active: Boolean, modifier: Modifier = Modifier) {
 private fun ChatBubble(item: HistoryItem, user: Boolean, showGeneratedImages: Boolean, usageFooter: MessageUsageFooter?, tokenUnit: TokenDisplayUnit, onImageClick: (HistoryImage) -> Unit) {
     val backend = LocalAgentBackend.current
     val showTime = item.id in LocalChatTimeMarks.current
+    // Its usage line waits until the reply is typed out (see CodexMessage).
+    val typed = if (!user) typedReply(item) else null
+    val typing = replyTyping(item, typed)
+    val footerAlpha by androidx.compose.animation.core.animateFloatAsState(if (typing) 0f else 1f, tween(220), label = "replyFooter")
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         if (showTime) historyItemTimestamp(item)?.let { at ->
             Text(wechatTimeLabel(at), Modifier.align(Alignment.CenterHorizontally).padding(top = 4.dp, bottom = 12.dp), color = Color(0xFFB2B2B2), fontSize = 12.sp)
@@ -4877,16 +6458,21 @@ private fun ChatBubble(item: HistoryItem, user: Boolean, showGeneratedImages: Bo
             Column(Modifier.weight(1f, fill = false), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
                 val shape = remember(user) { WeChatBubbleShape(tailOnRight = user) }
                 // Pictures sent alone show as pictures, without a bubble, as in WeChat.
-                if (user && item.text.isBlank() && (item.images.isNotEmpty() || item.localImages.isNotEmpty())) ChatPictures(item, onImageClick)
+                if (user && isPictureOnlyText(item.text) && item.hasMessagePictures) UserMessagePictures(item, onImageClick)
                 else Surface(color = if (user) P.userBubble else Color.White, shape = shape) {
                     // A one-line bubble is as tall as the avatar beside it, as in WeChat.
                     Column(Modifier.padding(start = if (user) 11.dp else 11.dp + WeChatTail, end = if (user) 11.dp + WeChatTail else 11.dp, top = 7.dp, bottom = 7.dp)) {
                         SelectionContainer {
                             if (user) Text(item.text, color = Color(0xFF191919), fontSize = 16.sp, lineHeight = 22.sp)
-                            else KhLinkMarkdown(item.text.ifBlank { "（无可见内容）" })
+                            else if (typed != null) KhLinkMarkdown(typed.text.ifBlank { "（无可见内容）" }, fade = typed.fade)
                         }
-                        if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+                        if (user) UserMessagePictures(item, onImageClick)
+                        else {
+                            if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+                            if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
+                        }
                         if (showGeneratedImages && item.generatedImages.isNotEmpty()) GeneratedImageSection(item.generatedImages, onImageClick)
+                        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
                         if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                     }
                 }
@@ -4894,8 +6480,8 @@ private fun ChatBubble(item: HistoryItem, user: Boolean, showGeneratedImages: Bo
                 if (user && (item.status in setOf("waiting", "steered") || (backend == "codex" && item.status == "sending"))) {
                     Text(itemStatusLabel(item.status!!), Modifier.padding(top = 3.dp, end = WeChatTail), color = Color(0xFFB2B2B2), fontSize = 11.sp)
                 }
-                if (!user && usageFooter != null) {
-                    MessageTimeAndUsage(null, usageFooter, tokenUnit, Modifier.padding(top = 3.dp, start = WeChatTail + 2.dp))
+                if (!user && usageFooter != null && !typing) {
+                    MessageTimeAndUsage(null, usageFooter, tokenUnit, Modifier.padding(top = 3.dp, start = WeChatTail + 2.dp).graphicsLayer { alpha = footerAlpha })
                 }
             }
             if (user) { Spacer(Modifier.width(ChatAvatarGap)); ChatSelfAvatar() } else Spacer(Modifier.width(ChatIndent))
@@ -4903,32 +6489,38 @@ private fun ChatBubble(item: HistoryItem, user: Boolean, showGeneratedImages: Bo
     }
 }
 
-/**
- * Your pictures in the chat layout, each at most 150 x 200 dp with its own
- * proportions: from the history once the computer has them, from this phone
- * while they are on their way.
- */
+/** A caption and its pictures share a bubble. History takes over from the local upload. */
 @Composable
-private fun ChatPictures(item: HistoryItem, onImageClick: (HistoryImage) -> Unit) {
+private fun UserMessagePictures(item: HistoryItem, onImageClick: (HistoryImage) -> Unit) {
+    if (!item.hasMessagePictures) return
     val context = LocalContext.current
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        item.images.forEachIndexed { index, image ->
-            val bitmap by produceState<ImageBitmap?>(null, image.data) { value = withContext(Dispatchers.Default) { decodeDataUri(image.data, 720) } }
-            ChatPicture(bitmap, "你发的图片 ${index + 1}，点击查看") { onImageClick(image) }
+        if (!ChatLayout && item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+        else item.images.forEachIndexed { index, image ->
+            ChatPicture(image.data, "你发的图片 ${index + 1}，点击查看", { onImageClick(image) }) {
+                withContext(Dispatchers.Default) { decodeDataUri(image.data, 720) }
+            }
         }
-        if (item.images.isEmpty()) item.localImages.forEachIndexed { index, uri ->
-            val bitmap by produceState<ImageBitmap?>(null, uri) { value = withContext(Dispatchers.IO) { decodePreview(context.contentResolver, uri, 720) } }
-            ChatPicture(bitmap, "你发的图片 ${index + 1}", null)
+        if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, true, onImageClick)
+        if (item.images.isEmpty() && item.imageRefs.isEmpty()) item.localImages.forEachIndexed { index, uri ->
+            ChatPicture(uri, "你发的图片 ${index + 1}", null) {
+                withContext(Dispatchers.IO) { decodePreview(context.contentResolver, uri, 720) }
+            }
         }
     }
 }
 
 @Composable
-private fun ChatPicture(bitmap: ImageBitmap?, description: String, open: (() -> Unit)?) {
+private fun ChatPicture(source: String, description: String, open: (() -> Unit)?, decode: suspend () -> ImageBitmap?) {
+    var decoded by remember(source) { mutableStateOf<ImageBitmap?>(null) }
+    var loading by remember(source) { mutableStateOf(true) }
+    LaunchedEffect(source) { decoded = decode(); loading = false }
+    val bitmap = decoded
     val shape = RoundedCornerShape(4.dp)
     if (bitmap == null) {
         Box(Modifier.size(120.dp).clip(shape).background(P.chipAlt).semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Accent)
+            if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Accent)
+            else Text("图像加载失败", color = Muted, style = MaterialTheme.typography.labelSmall)
         }
         return
     }
@@ -5112,7 +6704,120 @@ private fun LightDetailsNotice(text: String, fetching: Boolean, progressPercent:
 }
 
 @Composable
-internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, reader: MarkdownReaderConfig? = null) {
+internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, reader: MarkdownReaderConfig? = null, fade: Float? = null) {
+    val chatFiles = LocalComputerFiles.current
+    if (reader == null) {
+        val parts = remember(content, chatFiles != null) {
+            splitChatMarkdownWithCitations(content, linkifyInline = chatFiles != null)
+        }
+        val hasCards = remember(parts) { parts.any { it is ChatMarkdownPart.FileCard } }
+        if (hasCards) {
+            Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val lastIdx = parts.lastIndex
+                parts.forEachIndexed { index, part ->
+                    when (part) {
+                        is ChatMarkdownPart.Markdown -> KhLinkMarkdownBlock(
+                            content = part.text,
+                            modifier = Modifier.fillMaxWidth(),
+                            reader = null,
+                            fade = if (index == lastIdx) fade else null,
+                        )
+                        is ChatMarkdownPart.FileCard -> CodexFileCitationCard(
+                            citation = part.citation,
+                            files = chatFiles,
+                        )
+                    }
+                }
+            }
+            return
+        }
+        val singleText = (parts.firstOrNull() as? ChatMarkdownPart.Markdown)?.text ?: content
+        KhLinkMarkdownBlock(content = singleText, modifier = modifier, reader = null, fade = fade)
+        return
+    }
+    KhLinkMarkdownBlock(content = content, modifier = modifier, reader = reader, fade = fade)
+}
+
+@Composable
+private fun CodexFileCitationCard(citation: CodexFileCitation, files: ComputerFileSource?) {
+    val (badgeIcon, badgeColor) = when {
+        citation.isSpreadsheet -> Icons.Default.TableChart to Color(0xFF1D6F42)
+        citation.isWordDocument -> Icons.Default.Description to Color(0xFF2B579A)
+        citation.isPresentation -> Icons.Default.Slideshow to Color(0xFFD24726)
+        citation.isPdf -> Icons.Default.PictureAsPdf to Color(0xFFC62828)
+        else -> Icons.Default.InsertDriveFile to Accent
+    }
+    val shape = RoundedCornerShape(if (ChatLayout) 8.dp else 12.dp)
+    val resolvedPath = remember(citation.path, files?.cwd) {
+        resolveCitationComputerPath(citation.path, files?.cwd.orEmpty())
+    }
+    androidx.compose.foundation.text.selection.DisableSelection {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .then(
+                    if (files != null) Modifier.clickable {
+                        files.vm.askComputerFile(resolvedPath, files.threadId)
+                    } else Modifier,
+                ),
+            color = if (ChatLayout) SurfaceAlt else SurfaceBase,
+            shape = shape,
+            border = BorderStroke(1.dp, Divider),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .background(badgeColor.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(badgeIcon, null, Modifier.size(21.dp), tint = badgeColor)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        citation.displayName,
+                        color = Ink,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        citation.detailSubtitle,
+                        color = Muted,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (files != null) {
+                    Spacer(Modifier.width(10.dp))
+                    Surface(
+                        color = if (ChatLayout) SurfaceBase else SurfaceAlt,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.75.dp, Divider),
+                    ) {
+                        Text(
+                            "打开",
+                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            color = Ink,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KhLinkMarkdownBlock(content: String, modifier: Modifier = Modifier, reader: MarkdownReaderConfig? = null, fade: Float? = null) {
     val reading = reader?.style
     val body = if (reading == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge.copy(
         color = reading.ink, fontFamily = reading.font, fontSize = 16.sp, lineHeight = 26.sp,
@@ -5144,7 +6849,9 @@ internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, read
                 val path = if (reader != null) resolveMarkdownComputerPath(uri, reader.view.path)
                     else files?.let { computerPathFromLink(uri, it.cwd) }
                 when {
-                    path != null && files != null -> files.vm.askComputerFile(path, files.threadId)
+                    path != null && files != null -> {
+                        if (reader != null || isChatFileTarget(uri)) files.vm.askComputerFile(path, files.threadId)
+                    }
                     files != null && isWebVideoLink(uri) -> files.vm.askWebVideo(uri)
                     else -> runCatching { web.openUri(uri) }
                 }
@@ -5161,10 +6868,10 @@ internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, read
     // Windows line endings (a .md file fetched from the computer) stop the parser from seeing tables.
     val shown = remember(content, files != null, reader != null) {
         val text = content.replace("\r\n", "\n")
-        if (reader != null) fixCjkEmphasis(text)
+        if (reader != null) fixCjkEmphasis(linkifyWebUrls(text))
         else {
             val compact = compactLocalMarkdownImages(text)
-            fixCjkEmphasis(if (files != null) linkifyComputerPaths(linkifyLocalFileLinks(compact)) else compact)
+            fixCjkEmphasis(linkifyWebUrls(if (files != null) linkifyComputerPaths(linkifyLocalFileLinks(compact)) else compact))
         }
     }
     val markdownState = com.mikepenz.markdown.model.rememberMarkdownState(
@@ -5173,16 +6880,26 @@ internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, read
         parser = MarkdownParserShared,
         immediate = reader == null,
     )
+    val colors = if (reading == null) com.mikepenz.markdown.m3.markdownColor() else com.mikepenz.markdown.m3.markdownColor(
+        text = reading.ink, codeBackground = reading.code, inlineCodeBackground = reading.code,
+        dividerColor = reading.divider, tableBackground = reading.table,
+    )
+    // A reply being typed out: its newest characters fade in (typingAlpha).
+    val ink = colors.text.takeIf { it != Color.Unspecified } ?: androidx.compose.material3.LocalContentColor.current
+    val annotator = if (fade == null) com.mikepenz.markdown.model.markdownAnnotator()
+        else remember(fade, ink) { typingFadeAnnotator(fade, ink) }
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalUriHandler provides uriHandler,
         LocalMarkdownReaderStyle provides reading,
     ) {
     Markdown(
         markdownState,
-        colors = if (reading == null) com.mikepenz.markdown.m3.markdownColor() else com.mikepenz.markdown.m3.markdownColor(
-            text = reading.ink, codeBackground = reading.code, inlineCodeBackground = reading.code,
-            dividerColor = reading.divider, tableBackground = reading.table,
-        ),
+        annotator = annotator,
+        // The library animates each paragraph's size by default: a reply being
+        // typed out grew behind its text, so the newest line showed cut in half
+        // under the footer (2026-12-09). Text takes its size at once.
+        animations = com.mikepenz.markdown.model.markdownAnimations(animateTextSize = { this }),
+        colors = colors,
         typography = markdownTypography(
             text = body,
             code = code,
@@ -5208,13 +6925,36 @@ internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, read
         modifier = modifier,
         success = { state, components, innerModifier ->
             if (reader == null) com.mikepenz.markdown.compose.MarkdownSuccess(state, components, innerModifier)
-            else com.mikepenz.markdown.compose.LazyMarkdownSuccess(
-                state, components, innerModifier,
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-            )
+            else SelectableDocument(innerModifier, state.node.children.size, 24, 20.dp, topInset = reader.topInsetDp.dp, onScrollDelta = reader.onScrollDelta) { first, end ->
+                val part = remember(state, first, end) {
+                    val nodes = state.node.children.subList(first, end)
+                    state.copy(node = object : org.intellij.markdown.ast.ASTNode by state.node {
+                        override val children = nodes
+                    })
+                }
+                com.mikepenz.markdown.compose.MarkdownSuccess(part, components, Modifier.fillMaxWidth())
+            }
         },
     )
     }
+}
+
+/**
+ * Draws plain text runs whose last characters are still fading in: each one
+ * [typingAlpha] by how far it is from the end of [content]. Everything else
+ * (links, code, marks) is left to the renderer and shows in full.
+ */
+private fun typingFadeAnnotator(fade: Float, ink: Color) = com.mikepenz.markdown.model.markdownAnnotator { content, child ->
+    val type = child.type
+    if (type != org.intellij.markdown.MarkdownTokenTypes.TEXT && type != org.intellij.markdown.MarkdownTokenTypes.WHITE_SPACE) return@markdownAnnotator false
+    val end = content.length
+    if (end - child.endOffset >= FADE_CHARS) return@markdownAnnotator false
+    for (offset in child.startOffset until child.endOffset) {
+        val alpha = typingAlpha(end - offset, fade)
+        if (alpha >= 1f) append(content[offset])
+        else withStyle(androidx.compose.ui.text.SpanStyle(color = ink.copy(alpha = ink.alpha * alpha))) { append(content[offset]) }
+    }
+    true
 }
 
 // Tables: the library's default gives every column the same width and cuts each
@@ -5452,8 +7192,10 @@ private fun InlineComputerVideo(source: ComputerFileSource, path: String, alt: S
         }
         return
     }
+    var preparing by remember(path, source.threadId) { mutableStateOf<Float?>(null) }
+    var progress by remember(path, source.threadId) { mutableStateOf(0L to 0L) }
     val file by produceState<java.io.File?>(null, path, source.threadId) {
-        try { value = source.vm.loadInlineComputerFile(path, source.threadId) }
+        try { value = source.vm.loadPlayableComputerVideo(path, source.threadId, { preparing = it }) { got, total -> preparing = null; progress = got to total } }
         catch (error: kotlinx.coroutines.CancellationException) {
             if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != true) throw error
             source.vm.forgetInlineVideo(path, source.threadId); failed = "已取消取回，点击重试"; expanded = false
@@ -5466,7 +7208,12 @@ private fun InlineComputerVideo(source: ComputerFileSource, path: String, alt: S
         Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Accent)
             Spacer(Modifier.width(8.dp))
-            Text(if (shared != null && shared.total > 0) "正在取回 ${formatBytes(shared.received)} / ${formatBytes(shared.total)}" else "正在加载视频…", color = Muted, style = MaterialTheme.typography.bodySmall)
+            val (got, total) = shared?.let { it.received to it.total } ?: progress
+            Text(when {
+                preparing != null -> "电脑正在压缩省流量版本 ${((preparing ?: 0f) * 100).toInt()}%"
+                total > 0 -> "正在取回 ${formatBytes(got)} / ${formatBytes(total)}"
+                else -> "正在加载视频…"
+            }, color = Muted, style = MaterialTheme.typography.bodySmall)
         }
     } else {
         InlineVideo(source, loaded, path, RoundedCornerShape(12.dp))
@@ -5513,7 +7260,15 @@ private fun SentFileRow(file: SentFile, source: ComputerFileSource?) {
                 if (file.size > 0) Text(formatBytes(file.size), color = Muted, style = MaterialTheme.typography.labelSmall)
             }
             Spacer(Modifier.width(10.dp))
-            Icon(Icons.Default.InsertDriveFile, null, Modifier.size(36.dp), tint = Accent.copy(alpha = 0.8f))
+            val ext = file.name.substringAfterLast('.', "").lowercase()
+            val (fileIcon, fileTint) = when (ext) {
+                "xlsx", "xlsm", "xls" -> Icons.Default.TableChart to Color(0xFF1D6F42)
+                "docx", "doc" -> Icons.Default.Description to Color(0xFF2B579A)
+                "pptx", "ppt" -> Icons.Default.Slideshow to Color(0xFFD24726)
+                "pdf" -> Icons.Default.PictureAsPdf to Color(0xFFC62828)
+                else -> Icons.Default.InsertDriveFile to Accent.copy(alpha = 0.8f)
+            }
+            Icon(fileIcon, null, Modifier.size(36.dp), tint = fileTint)
         }
     }
 }
@@ -5525,6 +7280,7 @@ private fun SentVideoCard(source: ComputerFileSource, file: SentFile) {
     var progress by remember(file.path, source.threadId) { mutableStateOf(0L to file.size) }
     var loaded by remember(file.path, source.threadId) { mutableStateOf<java.io.File?>(null) }
     var failed by remember(file.path, source.threadId) { mutableStateOf<String?>(null) }
+    var preparing by remember(file.path, source.threadId) { mutableStateOf<Float?>(null) }
     val transfers by source.vm.computerFileTransfers.collectAsState()
     val shared = source.vm.computerFileTransferKey(file.path, source.threadId)?.let { transfers[it] }
     val cached by produceState<java.io.File?>(null, file.path, source.threadId, shared == null) {
@@ -5533,7 +7289,7 @@ private fun SentVideoCard(source: ComputerFileSource, file: SentFile) {
     LaunchedEffect(requested, file.path, source.threadId) {
         if (!requested || loaded != null) return@LaunchedEffect
         failed = null
-        try { loaded = source.vm.loadInlineComputerFile(file.path, source.threadId) { got, total -> progress = got to total } }
+        try { loaded = source.vm.loadPlayableComputerVideo(file.path, source.threadId, { preparing = it }) { got, total -> preparing = null; progress = got to total } }
         catch (error: kotlinx.coroutines.CancellationException) {
             if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != true) throw error
             source.vm.forgetInlineVideo(file.path, source.threadId); failed = "已取消取回"; requested = false
@@ -5554,13 +7310,17 @@ private fun SentVideoCard(source: ComputerFileSource, file: SentFile) {
                     if (total > 0) CircularProgressIndicator({ (got.toFloat() / total).coerceIn(0f, 1f) }, Modifier.size(44.dp), color = Color.White, trackColor = Color.White.copy(alpha = 0.25f), strokeWidth = 3.dp)
                     else CircularProgressIndicator(Modifier.size(44.dp), color = Color.White, strokeWidth = 3.dp)
                     Spacer(Modifier.height(8.dp))
-                    Text(if (total > 0) "正在取回 ${formatBytes(got)} / ${formatBytes(total)}" else "正在取回视频…", color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
+                    Text(when {
+                        preparing != null -> "电脑正在压缩省流量版本 ${((preparing ?: 0f) * 100).toInt()}%"
+                        total > 0 -> "正在取回 ${formatBytes(got)} / ${formatBytes(total)}"
+                        else -> "正在取回视频…"
+                    }, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
                 } else {
                     Box(Modifier.size(56.dp).background(Color.White.copy(alpha = 0.18f), CircleShape).border(1.5.dp, Color.White.copy(alpha = 0.85f), CircleShape), contentAlignment = Alignment.Center) {
                         Icon(Icons.Default.PlayArrow, "加载并播放", Modifier.size(34.dp), tint = Color.White)
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text(failed ?: if (cached != null) "点击播放" else "点击加载播放", color = if (failed != null) Color(0xFFFF8A80) else Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
+                    Text(failed ?: if (cached != null) "点击播放" else if (file.size >= 20L * 1024 * 1024) "点击播放（省流量版）" else "点击加载播放", color = if (failed != null) Color(0xFFFF8A80) else Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
                 }
             }
             Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Color.Black.copy(alpha = 0.35f)).padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -5582,14 +7342,22 @@ private fun SentVideoCard(source: ComputerFileSource, file: SentFile) {
 private fun InlineVideo(source: ComputerFileSource, file: java.io.File, path: String, shape: androidx.compose.ui.graphics.Shape, modifier: Modifier = Modifier) {
     val viewing by source.vm.computerFileView.collectAsState()
     var aspect by remember(file) { mutableFloatStateOf(16f / 9f) }
-    KhVideoPlayer(
-        file,
-        modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(0.75f, 2.4f)).clip(shape),
-        autoPlay = true,
-        suspended = viewing?.file?.absolutePath == file.absolutePath,
-        onFullscreen = { source.vm.showFetchedFile(FetchedFile(file, path, System.currentTimeMillis())) },
-        onAspect = { aspect = it },
-    )
+    Column(modifier.fillMaxWidth()) {
+        KhVideoPlayer(
+            file,
+            Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(0.75f, 2.4f)).clip(shape),
+            autoPlay = true,
+            suspended = viewing?.file?.absolutePath == file.absolutePath,
+            onFullscreen = { source.vm.showFetchedFile(FetchedFile(file, path, System.currentTimeMillis())) },
+            onAspect = { aspect = it },
+        )
+        // The small copy plays here; the full render is one tap away.
+        if (isComputerVideoPreview(file.name)) Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("省流量版 720p · ${formatBytes(file.length())}", Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.labelSmall)
+            Text("看原片", Modifier.clip(RoundedCornerShape(6.dp)).clickable { source.vm.askComputerFile(path, source.threadId) }.padding(horizontal = 8.dp, vertical = 4.dp),
+                color = Accent, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+        }
+    }
 }
 
 private fun decodeInlineBitmap(file: java.io.File): Bitmap? {
@@ -5603,7 +7371,7 @@ private fun decodeInlineBitmap(file: java.io.File): Bitmap? {
 
 private val KhLinkMarkdownComponents = com.mikepenz.markdown.compose.components.markdownComponents(
     table = { model -> KhLinkMarkdownTable(model) },
-    codeFence = { model -> KhLinkCodeBlock(markdownCodeText(model.node, model.content), model.typography.code) },
+    codeFence = { model -> KhLinkCodeBlock(markdownCodeText(model.node, model.content), model.typography.code, markdownFenceLanguage(model.node, model.content)) },
     codeBlock = { model -> KhLinkCodeBlock(markdownCodeText(model.node, model.content), model.typography.code) },
 )
 
@@ -5613,12 +7381,25 @@ private val KhLinkMarkdownComponents = com.mikepenz.markdown.compose.components.
  * right copies the code alone, without the fences.
  */
 @Composable
-private fun KhLinkCodeBlock(code: String, style: androidx.compose.ui.text.TextStyle) {
+private fun KhLinkCodeBlock(code: String, style: androidx.compose.ui.text.TextStyle, language: String? = null) {
     val context = LocalContext.current
+    // Shell blocks in a reply can be run on the computer (phone-shell-2026-11.md).
+    val shellRunner = LocalShellRunner.current?.takeIf { isShellLanguage(language) && code.isNotBlank() }
+    var shellDialog by remember { mutableStateOf(false) }
     val readerStyle = LocalMarkdownReaderStyle.current
     val ink = readerStyle?.ink ?: Ink
-    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(8.dp)).background(readerStyle?.code ?: P.codeBlock)) {
-        Text(code, Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 34.dp), style = style, color = ink, softWrap = true)
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape)
+            .background(readerStyle?.code ?: P.codeBlock)
+            .then(Modifier),
+    ) {
+        Text(code, Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = if (shellRunner != null) 68.dp else 36.dp), style = style, color = ink, softWrap = true)
+        if (shellRunner != null) Icon(
+            Icons.Default.PlayArrow, "在电脑上运行",
+            Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 32.dp).size(30.dp).clip(CircleShape).clickable { shellDialog = true }.padding(5.dp),
+            tint = readerStyle?.muted ?: Accent,
+        )
         Icon(
             Icons.Default.ContentCopy, "复制代码",
             Modifier.align(Alignment.TopEnd).padding(2.dp).size(30.dp).clip(CircleShape).clickable {
@@ -5629,6 +7410,7 @@ private fun KhLinkCodeBlock(code: String, style: androidx.compose.ui.text.TextSt
             tint = readerStyle?.muted ?: Muted,
         )
     }
+    if (shellDialog && shellRunner != null) ShellRunDialog(shellRunner, code, language) { shellDialog = false }
 }
 
 private val MarkdownFlavour = org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor()
@@ -5706,9 +7488,11 @@ private fun ActivityRow(
                         if (output.images.isNotEmpty()) HistoryImageStrip(output.images, onImageClick)
                     }
                     if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
+                    if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
                     if (showGeneratedImages && item.generatedImages.isNotEmpty()) {
                         GeneratedImageSection(item.generatedImages, onImageClick)
                     }
+                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
                     if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                 }
             }
@@ -5838,6 +7622,15 @@ private fun CompactionNotice(item: HistoryItem) {
     }
 }
 
+/** Codex's official notice that the server answered this turn with another model. */
+@Composable
+private fun ModelRerouteNotice(item: HistoryItem) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.SwapHoriz, null, Modifier.padding(end = 6.dp).size(14.dp), tint = Danger)
+        Text(item.text.ifBlank { "本轮由其他模型回答" }, color = Danger, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
 /** A context compaction running now: the line a finished one leaves, with a spinner until it ends. */
 @Composable
 private fun LiveCompactionNotice() {
@@ -5850,10 +7643,18 @@ private fun LiveCompactionNotice() {
     }
 }
 
-/** Claude's next-step box: suggestions fill the ordinary composer for review. */
+/** Claude's next-step box: tapping an option sends its reply directly. */
 @Composable
-private fun ClaudeNextStepCard(item: HistoryItem, active: Boolean, hasDraft: Boolean, choose: (ClaudeNextStepAction) -> Unit) {
+private fun ClaudeNextStepCard(
+    item: HistoryItem,
+    active: Boolean,
+    hasDraft: Boolean,
+    accountSwitching: Boolean,
+    choose: (ClaudeNextStepAction) -> Boolean,
+) {
     val step = item.nextStep
+    var submitting by remember(item.id, active) { mutableStateOf(false) }
+    val canChoose = active && !hasDraft && !accountSwitching && !submitting
     Surface(
         Modifier.fillMaxWidth().padding(start = if (ChatLayout) ChatIndent else 2.dp, end = 2.dp, top = 3.dp, bottom = 3.dp),
         shape = RoundedCornerShape(14.dp), color = SurfaceBase,
@@ -5867,12 +7668,23 @@ private fun ClaudeNextStepCard(item: HistoryItem, active: Boolean, hasDraft: Boo
                 if (step.recap.isNotBlank()) Text(step.recap, color = Muted, style = MaterialTheme.typography.bodyMedium)
                 if (step.ask.isNotBlank()) Text(step.ask, color = Ink, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
                 step.actions.forEach { action ->
-                    OutlinedButton(onClick = { choose(action) }, enabled = active && !hasDraft, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            if (active && !hasDraft && !accountSwitching && !submitting) {
+                                submitting = true
+                                if (!choose(action)) submitting = false
+                            }
+                        },
+                        enabled = canChoose,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Text(action.label)
                     }
                 }
-                if (active) Text(if (hasDraft) "按你的想法修改下方内容，再点发送。" else if (step.actions.isEmpty()) "可在下方输入回复，再点发送。" else "可点选填入，也可直接在下方输入反馈，再点发送。",
-                    color = Muted, style = MaterialTheme.typography.labelMedium)
+                if (active) Text(
+                    claudeNextStepHint(step, hasDraft, accountSwitching),
+                    color = Muted, style = MaterialTheme.typography.labelMedium,
+                )
                 else if (item.status == "failed") Text("卡片未显示成功，可在输入框继续对话。", color = Muted, style = MaterialTheme.typography.labelMedium)
             }
         }
@@ -5880,23 +7692,50 @@ private fun ClaudeNextStepCard(item: HistoryItem, active: Boolean, hasDraft: Boo
 }
 
 /**
- * Claude Desktop's task list for a turn. Open while that turn runs, folded to
- * one line (progress and the step now running) otherwise; a tap toggles it.
+ * Desktop task list for a turn (Claude Code / Antigravity). Open while that
+ * turn runs, folded to one line (progress and the step now running) otherwise;
+ * a tap toggles it.
  */
 @Composable
 private fun ClaudeTaskListCard(item: HistoryItem, list: ClaudeTaskList, running: Boolean) {
     var expanded by rememberSaveable(item.id, running) { mutableStateOf(running) }
     val progress by animateFloatAsState(list.done.toFloat() / list.steps.size, KhMotion.element(), label = "task-progress")
+    val headerSummary = when {
+        expanded && running && list.currentNumber != null -> "正在执行第 ${list.currentNumber} 步"
+        expanded && !running && list.hasFailed -> "有步骤失败"
+        expanded && list.finished -> "全部完成"
+        expanded -> ""
+        list.current != null && list.currentNumber != null -> "第${list.currentNumber}步 · ${list.current!!.content}"
+        list.hasFailed -> "有步骤失败"
+        list.finished -> "全部完成"
+        else -> ""
+    }
+    val headerSummaryColor = when {
+        expanded && running && list.currentNumber != null -> Warm
+        list.hasFailed && !running -> Danger
+        list.finished -> Accent
+        else -> Muted
+    }
     Surface(
         Modifier.fillMaxWidth().padding(start = if (ChatLayout) ChatIndent else 2.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
         shape = RoundedCornerShape(14.dp), color = SurfaceBase,
-        border = BorderStroke(if (running) 1.dp else 0.5.dp, if (running) Accent.copy(alpha = 0.35f) else Divider),
+        border = BorderStroke(
+            if (running) 1.dp else 0.5.dp,
+            when {
+                running -> Accent.copy(alpha = 0.35f)
+                list.hasFailed -> Danger.copy(alpha = 0.35f)
+                else -> Divider
+            },
+        ),
     ) {
         Column(Modifier.clickable { expanded = !expanded }.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-                    if (list.finished) Icon(Icons.Default.CheckCircle, null, Modifier.size(18.dp), tint = Accent)
-                    else CircularProgressIndicator(progress = { progress }, modifier = Modifier.size(15.dp), color = Accent, trackColor = Divider, strokeWidth = 2.dp)
+                    when {
+                        list.finished -> Icon(Icons.Default.CheckCircle, null, Modifier.size(18.dp), tint = Accent)
+                        !running && list.hasFailed -> Icon(Icons.Default.Error, null, Modifier.size(18.dp), tint = Danger)
+                        else -> CircularProgressIndicator(progress = { progress }, modifier = Modifier.size(15.dp), color = Accent, trackColor = Divider, strokeWidth = 2.dp)
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Text("任务清单", color = Ink, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
@@ -5904,8 +7743,8 @@ private fun ClaudeTaskListCard(item: HistoryItem, list: ClaudeTaskList, running:
                 Text("${list.done}/${list.steps.size}", color = Muted, style = MaterialTheme.typography.labelMedium)
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (expanded) "" else list.current?.content ?: if (list.finished) "全部完成" else "",
-                    Modifier.weight(1f), color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
+                    headerSummary,
+                    Modifier.weight(1f), color = headerSummaryColor, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
                 )
                 Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, if (expanded) "收起任务清单" else "展开任务清单", Modifier.size(18.dp), tint = Muted)
             }
@@ -5929,24 +7768,42 @@ private fun ClaudeTaskStepRow(step: ClaudeTaskStep, running: Boolean) {
                     val alpha by pulse.animateFloat(0.35f, 1f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "task-step-alpha")
                     Box(Modifier.size(9.dp).graphicsLayer { this.alpha = alpha }.background(Warm, CircleShape))
                 } else Icon(Icons.Default.RadioButtonChecked, null, Modifier.size(15.dp), tint = Warm)
+                "failed" -> Icon(Icons.Default.Error, null, Modifier.size(15.dp), tint = Danger)
+                "skipped" -> Icon(Icons.Default.Close, null, Modifier.size(14.dp), tint = Muted.copy(alpha = 0.55f))
                 else -> Icon(Icons.Default.RadioButtonUnchecked, null, Modifier.size(15.dp), tint = Muted.copy(alpha = 0.45f))
             }
         }
         Spacer(Modifier.width(8.dp))
         Text(
             step.content,
-            color = when (step.status) { "in_progress" -> Ink; "completed" -> Muted; else -> Muted.copy(alpha = 0.85f) },
+            Modifier.weight(1f),
+            color = when (step.status) {
+                "in_progress" -> Ink
+                "failed" -> Danger
+                "completed", "skipped" -> Muted
+                else -> Muted.copy(alpha = 0.85f)
+            },
             fontWeight = if (step.status == "in_progress") FontWeight.SemiBold else FontWeight.Normal,
+            textDecoration = if (step.status == "skipped") TextDecoration.LineThrough else TextDecoration.None,
             style = MaterialTheme.typography.bodySmall,
         )
+        if (step.status == "in_progress") {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (running) "进行中" else "当前",
+                color = Warm,
+                fontWeight = FontWeight.Medium,
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
     }
 }
 
 /** A non-blocking Codex question, answered with the desktop's original reply format. */
 @Composable
-private fun CodexQuestionCard(questions: List<CodexQuestion>, answers: Map<String, String>, pending: Map<String, String>,
-    drafts: Map<String, String>, answer: (CodexQuestion, String) -> Unit, draft: (CodexQuestion, String) -> Unit,
-    submit: (List<CodexQuestion>) -> Unit) {
+private fun CodexQuestionCard(questions: List<CodexQuestion>, answers: Map<String, String>, pending: Map<String, PendingCodexAnswer>,
+    drafts: Map<String, String>, skipped: Set<String>, skipping: Set<String>, skip: ((CodexQuestion, Boolean) -> Unit)?, answer: (CodexQuestion, String) -> Unit, draft: (CodexQuestion, String) -> Unit,
+    submit: (List<CodexQuestion>) -> Unit, clearFailed: (String) -> Unit, write: (CodexQuestion, Boolean) -> Unit) {
     if (questions.isEmpty()) return
     Surface(
         Modifier.fillMaxWidth().padding(start = if (ChatLayout) ChatIndent else 2.dp, end = 2.dp, top = 3.dp, bottom = 3.dp),
@@ -5962,26 +7819,35 @@ private fun CodexQuestionCard(questions: List<CodexQuestion>, answers: Map<Strin
                 Spacer(Modifier.weight(1f))
                 Text("不影响任务继续执行", color = Muted, style = MaterialTheme.typography.labelSmall)
             }
-            CodexQuestionGroups(questions, answers, pending, drafts, answer, draft, submit)
+            CodexQuestionGroups(questions, answers, pending, drafts, skipped, skipping, skip, answer, draft, submit, clearFailed, write)
         }
     }
 }
 
 @Composable
-private fun CodexQuestionGroups(questions: List<CodexQuestion>, answers: Map<String, String>, pending: Map<String, String>,
-    drafts: Map<String, String>, answer: (CodexQuestion, String) -> Unit, draft: (CodexQuestion, String) -> Unit,
-    submit: (List<CodexQuestion>) -> Unit) {
+private fun CodexQuestionGroups(questions: List<CodexQuestion>, answers: Map<String, String>, pending: Map<String, PendingCodexAnswer>,
+    drafts: Map<String, String>, skipped: Set<String>, skipping: Set<String>, skip: ((CodexQuestion, Boolean) -> Unit)?, answer: (CodexQuestion, String) -> Unit, draft: (CodexQuestion, String) -> Unit,
+    submit: (List<CodexQuestion>) -> Unit, clearFailed: (String) -> Unit, write: (CodexQuestion, Boolean) -> Unit) {
     codexQuestionGroups(questions).forEach { group ->
         val grouped = group.size > 1
-        val blocked = group.any { it.id in answers || it.id in pending }
+        val blocked = group.any { it.id in answers || it.id in pending || it.id in skipped || it.id in skipping }
         group.forEach { question ->
-            CodexQuestionBody(question, answers[question.id], pending[question.id], if (grouped) drafts[question.id] else null, grouped) {
+            val progress = when {
+                question.id in skipped -> "已跳过"
+                question.id in skipping -> "正在提交…"
+                else -> pending[question.id]?.label
+            }
+            CodexQuestionBody(question, answers[question.id], progress, skip?.takeUnless { blocked }?.let { { it(question, grouped) } }, if (grouped) drafts[question.id] else null, grouped, { write(question, grouped) }) {
                 if (grouped) draft(question, it) else answer(question, it)
             }
         }
+        val waiting = group.mapNotNull { pending[it.id] }
+        if (group.none { it.id in answers } && waiting.isNotEmpty() && waiting.all { it.failedIds.isNotEmpty() }) {
+            TextButton({ waiting.flatMap { it.failedIds }.distinct().forEach(clearFailed) }) { Text("重新选择") }
+        }
         if (grouped && !blocked) {
-            val count = group.count { !drafts[it.id].isNullOrBlank() }
-            Text("已填写 $count / ${group.size}，全部填写后一起发送", color = Muted, style = MaterialTheme.typography.bodySmall)
+            val count = group.count { it.id in drafts }
+            Text("已处理 $count / ${group.size}", color = Muted, style = MaterialTheme.typography.bodySmall)
             Button(onClick = { submit(group) }, enabled = count == group.size, modifier = Modifier.fillMaxWidth()) {
                 Text("提交全部回答")
             }
@@ -5991,8 +7857,7 @@ private fun CodexQuestionGroups(questions: List<CodexQuestion>, answers: Map<Str
 
 @Composable
 private fun CodexQuestionBody(question: CodexQuestion, answered: String?, pending: String? = null,
-    selected: String? = null, draftMode: Boolean = false, answer: (String) -> Unit) {
-    var writing by remember(question.id) { mutableStateOf(false) }
+    skip: (() -> Unit)?, selected: String? = null, draftMode: Boolean, write: () -> Unit, answer: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(question.question, color = Ink, style = MaterialTheme.typography.bodyMedium)
         if (answered != null) {
@@ -6004,61 +7869,60 @@ private fun CodexQuestionBody(question: CodexQuestion, answered: String?, pendin
         } else if (pending != null) {
             Text(pending, color = Muted, style = MaterialTheme.typography.bodySmall)
         } else {
-            if (draftMode && selected != null) Text("已选择：$selected", color = Accent, style = MaterialTheme.typography.bodySmall)
+            if (draftMode && selected != null) Text(if (selected.isEmpty()) "提交时跳过" else "已选择：$selected", color = Accent, style = MaterialTheme.typography.bodySmall)
             question.options.forEach { option ->
                 OutlinedButton({ answer(option) }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, if (selected == option) Accent else Divider)) {
                     Text(option, Modifier.fillMaxWidth(), color = Ink, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            TextButton({ writing = true }) { Text(if (question.options.isEmpty()) "回答" else "其他回答…") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(write) { Text(if (question.options.isEmpty()) "回答" else "其他回答…") }
+                if (skip != null) TextButton(skip) { Text("跳过", color = Muted) }
+            }
         }
-    }
-    if (writing) {
-        var text by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { writing = false },
-            title = { Text("回答 Codex") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(question.question, color = Muted, style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), placeholder = { Text("你的回答") })
-                }
-            },
-            confirmButton = { TextButton({ writing = false; answer(text.trim()) }, enabled = text.isNotBlank()) { Text(if (draftMode) "确定" else "发送") } },
-            dismissButton = { TextButton({ writing = false }) { Text("取消") } },
-        )
     }
 }
 
-/** Codex has just asked something: its options, offered at once over the conversation. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CodexQuestionDialog(prompt: CodexQuestionPrompt, answers: Map<String, String>, pending: Map<String, String>,
-    drafts: Map<String, String>, answer: (CodexQuestion, String) -> Unit, draft: (CodexQuestion, String) -> Unit,
-    submit: (List<CodexQuestion>) -> Unit, dismiss: () -> Unit) {
-    // An answer on its way counts: the dialog closes at once, the card in the chat shows how sending goes.
-    val open = codexQuestionGroups(prompt.questions).filter { group ->
-        group.any { !answers.containsKey(it.id) && !pending.containsKey(it.id) }
-    }.flatten()
-    if (open.isEmpty()) { LaunchedEffect(prompt) { dismiss() }; return }
-    AlertDialog(
+private fun CustomCodexAnswer(question: CodexQuestion, selected: String?, draftMode: Boolean, dismiss: () -> Unit, answer: (String) -> Unit) {
+    var text by rememberSaveable(question.id) { mutableStateOf(selected.orEmpty().takeUnless { it in question.options }.orEmpty()) }
+    val density = LocalDensity.current
+    var liftPx by remember(question.id) { mutableFloatStateOf(0f) }
+    val maxLiftPx = with(density) { 144.dp.toPx() }
+    val drag = rememberDraggableState { delta -> liftPx = (liftPx - delta).coerceIn(0f, maxLiftPx) }
+    androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = dismiss,
-        icon = { Icon(Icons.AutoMirrored.Filled.HelpOutline, null, tint = Accent) },
-        title = { Text("Codex 在问你") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Codex 需要你回答。可以现在填写，也可以稍后从对话里的“回答”按钮打开；稍后不会清除待回答提示。", color = Muted, style = MaterialTheme.typography.bodySmall)
-                CodexQuestionGroups(open, answers, pending, drafts, answer, draft, submit)
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        dragHandle = {
+            Box(Modifier.fillMaxWidth().draggable(drag, Orientation.Vertical)
+                .semantics { contentDescription = "上下拖动回复框" }, contentAlignment = Alignment.Center) {
+                BottomSheetDefaults.DragHandle()
             }
         },
-        confirmButton = { TextButton(dismiss) { Text("稍后") } },
-    )
+        contentWindowInsets = { WindowInsets.ime.union(WindowInsets.navigationBars) },
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).padding(bottom = with(density) { liftPx.toDp() })) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("回答 Codex", style = MaterialTheme.typography.titleLarge)
+                Text(question.question, color = Muted, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), placeholder = { Text("你的回答") }, minLines = 2, maxLines = 5)
+            }
+            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.End) {
+                TextButton(dismiss) { Text("取消") }
+                Button({ answer(text.trim()) }, enabled = text.isNotBlank()) { Text(if (draftMode) "确定" else "发送") }
+            }
+        }
+    }
 }
 
 // Name of the agent that owns the open thread ("Codex" / "Claude"), for message labels.
 // Use the backend identity for artwork; translated display names are not IDs.
 private val LocalAgentBackend = androidx.compose.runtime.staticCompositionLocalOf { "codex" }
 private val LocalAgentName = androidx.compose.runtime.staticCompositionLocalOf { "Codex" }
+
+private const val BACKGROUND_FETCH_HINT = "取完会自动打开。不想等可以点「后台取回」，屏幕边上的小圆圈会显示进度，变成绿色对勾后点它就能打开。"
 
 /** Links in the conversation on screen that point at computer files, relative to its folder. */
 private class ComputerFileSource(val threadId: String?, val cwd: String, val vm: BridgeViewModel)
@@ -6074,8 +7938,11 @@ internal fun ComputerFileDialog(vm: BridgeViewModel) {
     val load = state ?: return
     val name = computerFileName(load.path)
     val loading = load.confirmed && load.error == null
+    // A video can be watched as the computer's small 720p copy instead of fetching the whole render.
+    val video = computerFileKind(name) == ComputerFileKind.VIDEO && !isComputerVideoPreview(name)
+    val asking = !load.confirmed && load.legacyFile == null && load.error == null
     AlertDialog(
-        onDismissRequest = vm::dismissComputerFile,
+        onDismissRequest = { if (loading) vm.minimizeComputerFileToBackground() else vm.dismissComputerFile() },
         // A stray tap outside must not throw away a long download (a video).
         properties = DialogProperties(dismissOnClickOutside = !loading),
         title = { Text(if (load.error != null) "没能打开" else if (load.confirmed) "正在从电脑取回" else if (load.legacyFile != null) "找到以前取回的文件" else "打开电脑上的文件？") },
@@ -6085,25 +7952,35 @@ internal fun ComputerFileDialog(vm: BridgeViewModel) {
                 Text(load.path, color = Muted, style = MaterialTheme.typography.bodySmall)
                 when {
                     load.error != null -> Text(load.error, color = Danger, style = MaterialTheme.typography.bodySmall)
+                    load.confirmed && load.preparing != null -> {
+                        LinearProgressIndicator({ load.preparing.coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
+                        Text("电脑正在压缩省流量版本 ${(load.preparing * 100).toInt()}%", color = Muted, style = MaterialTheme.typography.labelSmall)
+                        Text(BACKGROUND_FETCH_HINT, color = Muted, style = MaterialTheme.typography.bodySmall)
+                    }
                     load.confirmed -> {
                         if (load.total > 0) LinearProgressIndicator({ (load.received.toFloat() / load.total).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
                         else LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(if (load.total > 0) "${imageSizeLabel(load.received)} / ${imageSizeLabel(load.total)}" + (if (load.bytesPerSecond > 0) " · ${imageSizeLabel(load.bytesPerSecond)}/s" else "") else "连接中…", color = Muted, style = MaterialTheme.typography.labelSmall)
+                        Text(BACKGROUND_FETCH_HINT, color = Muted, style = MaterialTheme.typography.bodySmall)
                     }
                     load.legacyFile != null -> Text("旧版本没有记录文件来自哪台电脑。确认是当前电脑的文件后，可以直接打开本机副本；以后会自动打开。", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    video -> Text("省流量播放：电脑先压成 720p 小视频再传过来，通常只有原片的几分之一。要看原画质，选「下载并打开」：原片取回手机后在 khLink 里打开，也可以再保存到手机或用其他应用打开。", color = Muted, style = MaterialTheme.typography.bodySmall)
                     else -> Text("文件会从电脑取回到手机，在 khLink 里打开；也可以保存到手机或用其他应用打开。", color = Muted, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
         confirmButton = {
             if (load.legacyFile != null && !load.confirmed && load.error == null) TextButton({ vm.openLegacyComputerFile(load) }) { Text("打开本机副本") }
+            else if (asking && video) TextButton({ vm.openComputerVideoPreview(load.path, load.threadId) }) { Text("省流量播放") }
+            else if (load.error != null && load.preview) TextButton({ vm.openComputerVideoPreview(load.path, load.threadId) }) { Text("重试") }
             else if (!load.confirmed || load.error != null) TextButton({ vm.openComputerFile(load.path, load.threadId, load.force) }) { Text(if (load.error != null) "重试" else "下载并打开") }
         },
         dismissButton = { Row {
             if (load.legacyFile != null && !load.confirmed && load.error == null) TextButton({ vm.openComputerFile(load.path, load.threadId, force = true) }) { Text("重新取回") }
+            if (asking && video) TextButton({ vm.openComputerFile(load.path, load.threadId, load.force) }) { Text("下载并打开") }
             if (loading) {
-                TextButton(vm::dismissComputerFile) { Text("后台取回") }
-                TextButton(vm::cancelComputerFile) { Text("取消取回") }
+                TextButton(vm::minimizeComputerFileToBackground) { Text("后台取回") }
+                TextButton(vm::cancelComputerFile) { Text(if (load.preview) "取消" else "取消取回") }
             } else TextButton(vm::dismissComputerFile) { Text("关闭") }
         } },
     )
@@ -6125,18 +8002,26 @@ internal fun imageSizeLabel(bytes: Long): String = when {
  * them all; each loads with one tap and is then kept for this app session.
  */
 @Composable
-private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Unit) {
+private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Unit) =
+    ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
+
+/**
+ * Images kept on the computer (Claude tool screenshots, Codex screenshots and
+ * generated pictures from connector 0.2.187). Ones already on this phone show
+ * at once; the rest load when [autoLoad] (generated pictures, images in a
+ * reply) or with one tap (tool screenshots), so syncing a conversation never
+ * downloads pictures nobody looks at.
+ */
+@Composable
+private fun ImageRefsCard(key: String, refs: List<HistoryImageRef>, autoLoad: Boolean, onImageClick: (HistoryImage) -> Unit, title: String? = null) {
     val source = LocalToolImages.current
     val scope = rememberCoroutineScope()
-    val loaded = remember(item.id) { androidx.compose.runtime.mutableStateMapOf<String, HistoryImage>() }
-    val loading = remember(item.id) { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
-    var error by remember(item.id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(item.id, source) {
-        if (source != null) item.imageRefs.forEach { ref -> source.vm.cachedClaudeImage(source.threadId, ref.ref)?.let { loaded[ref.ref] = it } }
-    }
-    fun load(refs: List<HistoryImageRef>) {
+    val loaded = remember(key) { androidx.compose.runtime.mutableStateMapOf<String, HistoryImage>() }
+    val loading = remember(key) { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    var error by remember(key) { mutableStateOf<String?>(null) }
+    fun load(targets: List<HistoryImageRef>) {
         val target = source ?: return
-        refs.filter { it.ref !in loaded && loading[it.ref] != true }.forEach { ref ->
+        targets.filter { it.ref !in loaded && loading[it.ref] != true }.forEach { ref ->
             loading[ref.ref] = true; error = null
             scope.launch {
                 runCatching { target.vm.loadClaudeImage(target.threadId, ref) }
@@ -6146,16 +8031,22 @@ private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Un
             }
         }
     }
-    Surface(Modifier.fillMaxWidth(), color = P.activity, shape = RoundedCornerShape(12.dp), border = BorderStroke(0.5.dp, Divider)) {
+    LaunchedEffect(key, refs, source) {
+        if (source == null) return@LaunchedEffect
+        refs.forEach { ref -> source.vm.diskCachedImage(source.threadId, ref)?.let { loaded[ref.ref] = it } }
+        if (autoLoad) load(refs)
+    }
+    Surface(Modifier.fillMaxWidth().padding(top = 6.dp), color = P.activity, shape = RoundedCornerShape(12.dp), border = BorderStroke(0.5.dp, Divider)) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val pending = item.imageRefs.filter { it.ref !in loaded }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            val pending = refs.filter { it.ref !in loaded }
+            if (title != null || pending.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.AttachFile, null, Modifier.size(15.dp), tint = Muted)
                 Spacer(Modifier.width(6.dp))
-                val total = item.imageRefs.sumOf { it.bytes }
+                val total = refs.sumOf { it.bytes }
                 Text(
-                    "工具返回了 ${item.imageRefs.size} 张图片" + imageSizeLabel(total).takeIf { it.isNotEmpty() }?.let { "（共 $it）" }.orEmpty(),
-                    Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.labelMedium,
+                    title ?: ("${refs.size} 张图片在电脑上" + imageSizeLabel(total).takeIf { it.isNotEmpty() }?.let { "（共 $it）" }.orEmpty()),
+                    Modifier.weight(1f), color = if (title != null) Accent else Muted, style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (title != null) FontWeight.SemiBold else null,
                 )
                 if (pending.isNotEmpty()) {
                     val busy = pending.any { loading[it.ref] == true }
@@ -6164,7 +8055,7 @@ private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Un
                     }
                 }
             }
-            val shown = item.imageRefs.mapNotNull { loaded[it.ref] }
+            val shown = refs.mapNotNull { loaded[it.ref] }
             if (shown.isNotEmpty()) HistoryImageStrip(shown, onImageClick)
             error?.let { Text(it, color = Danger, style = MaterialTheme.typography.labelSmall) }
         }
@@ -6294,6 +8185,7 @@ private fun ApprovalDialog(
     accept: () -> Unit,
     answer: (Map<String, UserInputAnswer>) -> Unit,
     acceptForSession: () -> Unit = {},
+    acceptAlways: () -> Unit = {},
 ) {
     var answers by remember(request.threadId, request.rpcId) { mutableStateOf<Map<String, UserInputAnswer>>(emptyMap()) }
     val dynamic = request.questions.isNotEmpty()
@@ -6323,7 +8215,10 @@ private fun ApprovalDialog(
                     }
                 }
                 if (!dynamic && request.allowSession) TextButton(acceptForSession, Modifier.fillMaxWidth(), enabled = !request.submitting) {
-                    Text(if (request.kind == "file") "本会话内修改文件都允许" else "本会话内同类命令都允许")
+                    Text(request.sessionLabel.ifBlank { if (request.kind == "file") "本会话内修改文件都允许" else "本会话内同类命令都允许" })
+                }
+                if (!dynamic && request.allowAlways) OutlinedButton(acceptAlways, Modifier.fillMaxWidth(), enabled = !request.submitting) {
+                    Text(request.alwaysLabel.ifBlank { "始终允许" })
                 }
                 if (dynamic) request.questions.forEach { question ->
                     val value = answers[question.id] ?: UserInputAnswer()
@@ -6365,18 +8260,116 @@ private fun ApprovalDialog(
                 } else if (request.detail.isBlank()) Text(request.method, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
         },
-        dismissButton = { OutlinedButton(decline, enabled = !request.submitting) { Text("拒绝") } },
+        dismissButton = {
+            OutlinedButton(decline, enabled = !request.submitting) {
+                Text(if (dynamic && request.method == "item/tool/requestUserInput") "跳过" else request.declineLabel.ifBlank { "拒绝" })
+            }
+        },
         confirmButton = {
             Button(
                 { if (dynamic) answer(answers) else accept() },
                 enabled = !request.submitting && (!dynamic || request.questions.all(::valid)),
-            ) { Text(if (request.submitting) "提交中…" else if (dynamic) "提交" else "允许") }
+            ) { Text(if (request.submitting) "提交中…" else if (dynamic) "提交" else request.acceptLabel.ifBlank { "允许" }) }
         },
     )
 }
 
 @Composable
-private fun SettingsDialog(caps: CapabilityState, current: ThreadSettings, close: () -> Unit, save: (CodexSettingsChanges) -> Unit) {
+internal fun WorkbenchThreadSettings(vm: BridgeViewModel, threadId: String, driverMode: String?, close: () -> Unit) {
+    val threads by vm.threads.collectAsState()
+    val settings by vm.threadSettings.collectAsState()
+    val caps by vm.capabilities.collectAsState()
+    val claudeModels by vm.claudeModels.collectAsState()
+    val dshCatalog by vm.dshCatalog.collectAsState()
+    val hermesCatalog by vm.hermesCatalog.collectAsState()
+    val antigravityCatalog by vm.antigravityCatalog.collectAsState()
+    val thread = threads.firstOrNull { it.id == threadId }
+    var loadTimedOut by remember(threadId) { mutableStateOf(false) }
+    var retryTick by remember(threadId) { mutableStateOf(0) }
+    LaunchedEffect(threadId, thread?.backend, retryTick) {
+        loadTimedOut = false
+        if (thread != null) {
+            if (thread.backend == "codex") vm.capabilities(showError = false)
+            if (thread.backend == "claude") vm.backendCapabilities(threadId)
+            if (backendHasThreadSettings(thread.backend)) {
+                vm.loadSettings(threadId, refresh = thread.backend == "antigravity" || retryTick > 0)
+                delay(12_000)
+                if (vm.threadSettings.value[threadId] == null) loadTimedOut = true
+            }
+        }
+    }
+    val current = settings[threadId]
+    if (thread == null) {
+        AlertDialog(onDismissRequest = close, title = { Text("无法打开会话设置") },
+            text = { Text("请刷新对话列表后重试。") }, confirmButton = { TextButton(onClick = close) { Text("关闭") } })
+    } else if (thread.backend != "pi" && !backendHasThreadSettings(thread.backend)) {
+        AlertDialog(onDismissRequest = close, title = { Text("暂不支持会话设置") },
+            text = { Text("当前智能体暂不提供单独的会话设置。") }, confirmButton = { TextButton(onClick = close) { Text("关闭") } })
+    } else if (thread.backend != "pi" && current == null) {
+        if (loadTimedOut) {
+            AlertDialog(onDismissRequest = close, title = { Text("读取会话设置超时") },
+                text = { Text("电脑端暂未返回该会话的设置，请确认连接在线后重试。") },
+                confirmButton = { TextButton(onClick = { retryTick++ }) { Text("重试") } },
+                dismissButton = { TextButton(onClick = close) { Text("关闭") } })
+        } else {
+            AlertDialog(onDismissRequest = close, title = { Text("正在读取会话设置") },
+                confirmButton = { TextButton(onClick = close) { Text("取消") } })
+        }
+    } else if (thread.backend == "claude") {
+        ClaudeSettingsDialog(current!!, claudeModels, thread.desktopLive, close) { model, effort, permission ->
+            vm.claudeSettings(thread.id, thread.title, model, effort, permission, driverMode); close()
+        }
+    } else if (thread.backend == "dsh") {
+        DshSettingsDialog(current!!, dshCatalog, close) { model, effort, permission ->
+            vm.dshSettings(thread.id, model, effort, permission); close()
+        }
+    } else if (thread.backend == "hermes") {
+        DshSettingsDialog(current!!, hermesCatalog, close, title = "Hermes 模型与专家会诊", loading = "正在读取 Hermes 模型…") { model, effort, _ ->
+            vm.dshSettings(thread.id, model, effort); close()
+        }
+    } else if (thread.backend == "antigravity") {
+        DshSettingsDialog(current!!, antigravityCatalog, close, title = "反重力模型与权限",
+            loading = "正在读取电脑上反重力的设置…", riskyPermission = "Turbo",
+            note = "在电脑上的反重力里切换，下一条消息起生效；权限只改这个对话。") { model, effort, permission ->
+            vm.dshSettings(thread.id, model, effort, permission); close()
+        }
+    } else if (thread.backend == "pi") {
+        PiSettingsDialog(vm, thread.id, close)
+    } else {
+        SettingsDialog(caps, current!!, close, routeCheck = { model, effort -> ModelRouteSection(vm, thread.id, model, effort) }) { changes ->
+            vm.settings(thread.id, thread.title, changes, driverMode); close()
+        }
+    }
+}
+
+/** 实际模型: one tiny read-only probe on the computer, and this conversation's reroute notices. */
+@Composable
+private fun ModelRouteSection(vm: BridgeViewModel, threadId: String, model: String?, effort: String?) {
+    val route by vm.modelRoute.collectAsState()
+    LaunchedEffect(threadId) { vm.readModelRoute(threadId) }
+    SheetSection("实际模型") {
+        val last = route.last
+        SheetActionRow(
+            label = if (route.running) "检测中" else "路由检测",
+            busy = route.running,
+            text = modelRouteLine(route),
+            tone = if (!route.running && (route.error != null || last?.verdict == "rerouted")) SheetTone.Danger else SheetTone.Info,
+            positive = !route.running && route.error == null && last?.verdict == "ok",
+        ) { vm.checkModelRoute(threadId, model, effort) }
+        route.notices[threadId]?.lastOrNull()?.let { notice ->
+            Spacer(Modifier.height(8.dp))
+            SheetNote("${notice.text} · ${routeAgo(notice.at, System.currentTimeMillis())}", SheetTone.Waiting)
+        }
+    }
+}
+
+@Composable
+private fun SettingsDialog(
+    caps: CapabilityState, current: ThreadSettings, close: () -> Unit,
+    // Shown under 推理强度 with the model and effort picked in this sheet.
+    routeCheck: @Composable (model: String?, effort: String?) -> Unit = { _, _ -> },
+    save: (CodexSettingsChanges) -> Unit,
+) {
     var model by remember(current.model) { mutableStateOf(current.model) }
     var effort by remember(current.effort) { mutableStateOf(current.effort) }
     // Codex records fast mode as "priority"; the model list calls it "fast".
@@ -6411,6 +8404,7 @@ private fun SettingsDialog(caps: CapabilityState, current: ThreadSettings, close
         SheetSection("推理强度", defaultEffort?.let { "默认为$it" }) {
             SheetSegments(listOf(SheetOption("", "默认")) + availableEfforts.map { SheetOption(it, reasoningEffortLabel(it)) }, effort.orEmpty()) { effort = it.ifBlank { null } }
         }
+        routeCheck(model ?: defaultModel, effort ?: caps.codexEffectiveEffort(model, null))
         val speeds = caps.codexSpeedTiers(model)
         if (speeds.isNotEmpty() || tier != null) SheetSection("速度") {
             SheetSegments(listOf(SheetOption("", "标准")) + speeds.map { SheetOption(it, serviceTierLabel(it)) }, tier.orEmpty()) { tier = it.ifBlank { null } }
@@ -6542,19 +8536,30 @@ private data class SettingOption(val id: String, val label: String)
 // ---- Permission modes, named exactly as each desktop app names them ----
 private data class PermissionModeOption(val id: String, val label: String, val detail: String, val risky: Boolean = false)
 
-private fun permissionModeOptions(backend: String): List<PermissionModeOption> = if (backend == "claude") listOf(
-    // Claude desktop (Code tab) permission modes.
-    PermissionModeOption("default", "Manual", "每次改文件、跑命令前都先问你"),
-    PermissionModeOption("acceptEdits", "Accept edits", "自动接受文件修改，其他操作仍然询问"),
-    PermissionModeOption("plan", "Plan", "只调研和出方案，不改动任何东西"),
-    PermissionModeOption("auto", "Auto", "由 Claude 判断哪些操作需要你确认"),
-    PermissionModeOption("bypassPermissions", "Bypass permissions", "跳过所有确认，完全放手执行", risky = true),
-) else listOf(
-    // Codex desktop approval modes.
-    PermissionModeOption("manual", "请求批准", "每次操作前都先问你"),
-    PermissionModeOption("auto", "帮我批准", "常规操作自动批准，敏感操作仍询问"),
-    PermissionModeOption("yolo", "完全访问权限", "不再询问，完全信任 Codex", risky = true),
-)
+private fun permissionModeOptions(backend: String): List<PermissionModeOption> = when (backend) {
+    "claude" -> listOf(
+        // Claude desktop (Code tab) permission modes.
+        PermissionModeOption("default", "Manual", "每次改文件、跑命令前都先问你"),
+        PermissionModeOption("acceptEdits", "Accept edits", "自动接受文件修改，其他操作仍然询问"),
+        PermissionModeOption("plan", "Plan", "只调研和出方案，不改动任何东西"),
+        PermissionModeOption("auto", "Auto", "由 Claude 判断哪些操作需要你确认"),
+        PermissionModeOption("bypassPermissions", "Bypass permissions", "跳过所有确认，完全放手执行", risky = true),
+    )
+    "antigravity" -> listOf(
+        // Antigravity per-conversation permission presets.
+        PermissionModeOption("", "使用电脑默认", "沿用反重力新建对话的默认权限"),
+        PermissionModeOption("Request Review", "逐条审批", "每条命令都要你批准"),
+        PermissionModeOption("Default", "默认", "敏感操作前先问你"),
+        PermissionModeOption("Auto", "自动", "由反重力判断命令能否直接执行"),
+        PermissionModeOption("Turbo", "全自动", "所有命令直接执行，不做限制", risky = true),
+    )
+    else -> listOf(
+        // Codex desktop approval modes.
+        PermissionModeOption("manual", "请求批准", "每次操作前都先问你"),
+        PermissionModeOption("auto", "帮我批准", "常规操作自动批准，敏感操作仍询问"),
+        PermissionModeOption("yolo", "完全访问权限", "不再询问，完全信任 Codex", risky = true),
+    )
+}
 
 // Older KH Link values for Claude threads (manual / yolo) -> desktop modes.
 private fun claudePermissionValue(value: String?): String = when (value) {
@@ -6600,6 +8605,7 @@ private fun DesktopWaitingBanner(
     note: String,
     waiting: DesktopWaiting?,
     busy: Boolean,
+    backend: String,
     open: (() -> Unit)?,
     answer: (choice: String?, answers: List<QuestionAnswer>?, feedback: String?) -> Unit,
     readOptions: (() -> Unit)? = null,
@@ -6650,15 +8656,39 @@ private fun DesktopWaitingBanner(
                             if (waiting.description.isNotBlank() && waiting.description != waiting.summary) Text(waiting.description, color = Muted, style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    if (waiting.answerable) WaitingActions(busy) {
-                        OutlinedButton({ answer("deny", null, null) }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text("拒绝") }
-                        Button({ confirm = "allow" }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text("允许一次") }
-                    }
-                    if (waiting.answerable && waiting.autoOption) TextButton({ confirm = "allow_auto" }, Modifier.align(Alignment.End), enabled = !busy) {
-                        Text("允许并切到自动模式", color = WaitingInk, style = MaterialTheme.typography.labelMedium)
+                    if (waiting.answerable) {
+                        val dynamicChoices = waiting.choices.filter { it.isNotBlank() }
+                        if (dynamicChoices.isNotEmpty()) {
+                            val denyChoice = dynamicChoices.firstOrNull(::isDenyApprovalChoice)
+                            val allowChoices = dynamicChoices.filterNot(::isDenyApprovalChoice)
+                            val primaryAllow = allowChoices.firstOrNull { !isAlwaysApprovalChoice(it) } ?: allowChoices.firstOrNull()
+                            val secondaryAllows = allowChoices.filter { it != primaryAllow }
+                            WaitingActions(busy) {
+                                if (denyChoice != null) {
+                                    OutlinedButton({ answer(denyChoice, null, null) }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text(denyChoice) }
+                                }
+                                if (primaryAllow != null) {
+                                    Button({ confirm = primaryAllow }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text(primaryAllow) }
+                                }
+                            }
+                            secondaryAllows.forEach { extraChoice ->
+                                TextButton({ confirm = extraChoice }, Modifier.align(Alignment.End), enabled = !busy) {
+                                    Text(extraChoice, color = WaitingInk, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        } else {
+                            WaitingActions(busy) {
+                                OutlinedButton({ answer("deny", null, null) }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text("拒绝") }
+                                Button({ confirm = "allow" }, enabled = !busy, shape = RoundedCornerShape(10.dp)) { Text("允许一次") }
+                            }
+                            if (waiting.autoOption) TextButton({ confirm = "allow_auto" }, Modifier.align(Alignment.End), enabled = !busy) {
+                                Text("允许并切到自动模式", color = WaitingInk, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
                 "question" -> {
+                    fun tapSubmits() = waiting.submitOnOptionTap(backend, otherOn.values.any { it })
                     waiting.questions.forEachIndexed { index, question ->
                         Text(question.question, Modifier.padding(top = 6.dp, end = 6.dp), color = Ink, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                         if (question.multiSelect) Text("可多选", color = Muted, style = MaterialTheme.typography.labelSmall)
@@ -6667,7 +8697,16 @@ private fun DesktopWaitingBanner(
                             // "Choose <label>" is the desktop's filler, not a real description.
                             WaitingChoice(option.label, option.description.takeUnless { it.equals("Choose ${option.label}", ignoreCase = true) }.orEmpty(), selected, question.multiSelect, enabled = waiting.answerable && !busy) {
                                 if (question.multiSelect) picked[index] = if (selected) picked[index].orEmpty() - option.label else picked[index].orEmpty() + option.label
-                                else { picked[index] = setOf(option.label); otherOn[index] = false }
+                                else {
+                                    picked[index] = setOf(option.label)
+                                    otherOn[index] = false
+                                    if (tapSubmits()) {
+                                        val answers = waiting.questions.indices.map(::answerOf)
+                                        if (waiting.questions.indices.all { isCompleteAnswer(waiting.questions[it], answers[it]) }) {
+                                            answer(null, answers, null)
+                                        }
+                                    }
+                                }
                             }
                         }
                         val otherSelected = otherOn[index] == true
@@ -6682,7 +8721,8 @@ private fun DesktopWaitingBanner(
                         )
                     }
                     if (waiting.answerable) WaitingActions(busy) {
-                        Button(
+                        if (waiting.canSkip) TextButton({ answer("skip", null, null) }, enabled = !busy) { Text("跳过") }
+                        if (!tapSubmits()) Button(
                             { answer(null, waiting.questions.indices.map(::answerOf), null) },
                             enabled = !busy && waiting.questions.indices.all { isCompleteAnswer(waiting.questions[it], answerOf(it)) },
                             shape = RoundedCornerShape(10.dp),
@@ -6737,21 +8777,32 @@ private fun DesktopWaitingBanner(
     }
     if (confirm != null && waiting != null) {
         val choice = confirm!!
-        val (title, body) = when (choice) {
-            "allow" -> "在电脑上允许执行？" to "只允许这一次：\n${waiting.tool}\n${waiting.summary}"
-            "allow_auto" -> "允许并切到自动模式？" to "允许这一次：\n${waiting.tool}\n${waiting.summary}\n\n之后这个会话切到自动模式，由自动审核决定，不再逐个问你。"
-            "accept_auto" -> "接受计划并切到自动模式？" to "Claude 会按计划开始执行，之后的操作不再逐个询问你。"
-            else -> "接受这个计划？" to "Claude 会按计划开始执行，需要批准的操作仍会先问你。"
+        val (title, body) = when {
+            choice == "allow" -> "在电脑上允许执行？" to "只允许这一次：\n${waiting.tool}\n${waiting.summary}"
+            choice == "allow_auto" -> "允许并切到自动模式？" to "允许这一次：\n${waiting.tool}\n${waiting.summary}\n\n之后这个会话切到自动模式，由自动审核决定，不再逐个问你。"
+            choice == "accept_auto" -> "接受计划并切到自动模式？" to "Claude 会按计划开始执行，之后的操作不再逐个询问你。"
+            choice == "accept" -> "接受这个计划？" to "Claude 会按计划开始执行，需要批准的操作仍会先问你。"
+            isAlwaysApprovalChoice(choice) -> "在电脑上始终允许？" to "将在电脑上点击「$choice」，之后同类请求自动允许：\n${waiting.tool}\n${waiting.summary}"
+            else -> "在电脑上确认批准？" to "将在电脑上点击「$choice」：\n${waiting.tool}\n${waiting.summary}"
         }
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text(title) },
             text = {
                 Surface(Modifier.fillMaxWidth(), color = P.planBody, shape = RoundedCornerShape(8.dp)) {
-                    Text(body, Modifier.padding(10.dp).heightIn(max = 240.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall, fontFamily = if (choice.startsWith("allow")) FontFamily.Monospace else FontFamily.Default)
+                    Text(body, Modifier.padding(10.dp).heightIn(max = 240.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall, fontFamily = if (choice.startsWith("allow") || waiting.kind == "permission") FontFamily.Monospace else FontFamily.Default)
                 }
             },
-            confirmButton = { Button({ confirm = null; answer(choice, null, null) }, shape = RoundedCornerShape(10.dp)) { Text(when (choice) { "allow" -> "允许一次"; "allow_auto" -> "允许并切换"; else -> "接受" }) } },
+            confirmButton = {
+                Button({ confirm = null; answer(choice, null, null) }, shape = RoundedCornerShape(10.dp)) {
+                    Text(when (choice) {
+                        "allow" -> "允许一次"
+                        "allow_auto" -> "允许并切换"
+                        "accept", "accept_auto" -> "接受"
+                        else -> choice
+                    })
+                }
+            },
             dismissButton = { TextButton({ confirm = null }) { Text("取消") } },
         )
     }
@@ -6787,7 +8838,6 @@ private fun WaitingChoice(label: String, description: String, selected: Boolean,
         }
     }
 }
-
 
 // ---- Claude Code (second agent backend) ----
 // Fallback when the computer has not reported its catalogue yet.
@@ -6826,6 +8876,7 @@ private fun claudeSettingsSummary(settings: ThreadSettings, models: List<ClaudeM
 }
 
 internal fun homeTabLabel(id: String, tabCount: Int) = when (id) {
+    WORKBENCH_TAB -> "协作工作台"
     "claude" -> if (tabCount > 2) "Claude" else "Claude Code"
     "pi" -> "Pi"
     "antigravity" -> "反重力"
@@ -6912,9 +8963,10 @@ private fun AgentClosedNote(id: String, hermesLocal: Boolean = false) {
 }
 
 @Composable
-private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String, HomeAgentState>, threads: List<ThreadSummary>, liveStatuses: Map<String, String>, settings: () -> Unit, choose: (String) -> Unit) {
-    // Per tab: how many wait for you and how many have something new.
+private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String, HomeAgentState>, threads: List<ThreadSummary>, liveStatuses: Map<String, String>, failedThreadIds: Set<String> = emptySet(), settings: () -> Unit, choose: (String) -> Unit) {
+    // Per tab: how many have failed sends, wait for you, or have something new.
     fun ofTab(id: String) = threads.filter { backendTab(it.backend) == id }
+    fun failedIn(id: String) = ofTab(id).count { it.id in failedThreadIds }
     fun waitingIn(id: String) = ofTab(id).count { isWaitingThreadStatus(liveStatuses[it.id] ?: it.status) }
     fun unreadIn(id: String) = ofTab(id).count { homeTabHasUnread(it, liveStatuses[it.id] ?: it.status) }
     fun unavailable(id: String) = states[id] in setOf(HomeAgentState.Closed, HomeAgentState.Offline)
@@ -6922,7 +8974,7 @@ private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String
     val selectedIndex = tabs.indexOf(selected).coerceAtLeast(0)
     // Logos only (asked 2026-11-01): the logo says which agent it is. One
     // segmented track; a raised thumb slides to the chosen agent, and the
-    // amber (waiting for you) or unread dot sits on the logo's corner.
+    // red (failed send), amber (waiting for you), or unread dot sits on the logo's corner.
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
     androidx.compose.foundation.layout.BoxWithConstraints(
         Modifier.weight(1f).height(36.dp).background(SurfaceAlt.copy(alpha = 0.75f), RoundedCornerShape(11.dp)).padding(3.dp),
@@ -6938,15 +8990,16 @@ private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String
         Row(Modifier.fillMaxSize()) {
             tabs.forEach { id ->
                 val isSelected = selected == id
-                val waitingCount = waitingIn(id); val unreadCount = unreadIn(id)
-                val count = ofTab(id).size
+                val failedCount = failedIn(id); val waitingCount = waitingIn(id); val unreadCount = unreadIn(id)
+                val count = if (id == WORKBENCH_TAB) threads.size else ofTab(id).size
                 val logoScale by animateFloatAsState(if (isSelected) 1f else 0.88f, KhMotion.pop(), label = "tab-logo")
                 Box(
                     Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp))
-                        .clickable { if (!isSelected) { haptics.tick(); choose(id) } }
+                        .clickable(role = Role.Tab) { if (!isSelected) { haptics.tick(); choose(id) } }
                         .semantics {
                             contentDescription = buildString {
                                 append(homeTabLabel(id, 3)); append("，$count 个会话")
+                                if (failedCount > 0) append("，$failedCount 个发送失败")
                                 if (waitingCount > 0) append("，$waitingCount 个等你处理")
                                 if (unreadCount > 0) append("，$unreadCount 个未读")
                                 if (unavailable(id)) append("，电脑上未开启")
@@ -6960,9 +9013,10 @@ private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String
                     // corner dot of every unselected tab in half.
                     Box {
                         Box(Modifier.graphicsLayer { scaleX = logoScale; scaleY = logoScale; alpha = if (isSelected || unavailable(id)) 1f else 0.82f }) {
-                            AgentLogo(id, 20.dp, dimmed = unavailable(id))
+                            if (id == WORKBENCH_TAB) Icon(Icons.Default.Group, null, Modifier.size(20.dp), tint = if (isSelected) Accent else Muted)
+                            else AgentLogo(id, 20.dp, dimmed = unavailable(id))
                         }
-                        val dot = when { waitingCount > 0 -> P.waitingDot; unreadCount > 0 -> if (id == "claude") P.unreadClaude else P.unreadCodex; else -> null }
+                        val dot = when { failedCount > 0 -> P.danger; waitingCount > 0 -> P.waitingDot; unreadCount > 0 -> if (id == "claude") P.unreadClaude else P.unreadCodex; else -> null }
                         androidx.compose.animation.AnimatedVisibility(dot != null, Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp), enter = fadeIn(tween(140)) + scaleIn(KhMotion.pop(), initialScale = 0.5f), exit = fadeOut(tween(120))) {
                             Box(Modifier.size(10.dp).background(SurfaceBase, CircleShape).padding(1.5.dp).background(dot ?: Color.Transparent, CircleShape))
                         }
@@ -6979,12 +9033,13 @@ private fun BackendTabs(selected: String, tabs: List<String>, states: Map<String
 
 // ---- Chat-app layout (the WeChat-like theme) ----
 
-/** Sessions of a tab that want attention: waiting for you, unread, or just finished. */
-private fun attentionCount(threads: List<ThreadSummary>, liveStatuses: Map<String, String>, tab: String): Int =
+/** Sessions of a tab that want attention: failed send, waiting for you, unread, or just finished. */
+private fun attentionCount(threads: List<ThreadSummary>, liveStatuses: Map<String, String>, tab: String, failedThreadIds: Set<String> = emptySet(), mutedIds: Set<String> = emptySet()): Int =
     threads.count { thread ->
         val status = liveStatuses[thread.id] ?: thread.status
+        val muted = thread.id in mutedIds
         backendTab(thread.backend) == tab && !thread.archived &&
-            (isWaitingThreadStatus(status) || wantsRedDot(thread, status))
+            (thread.id in failedThreadIds || (!muted && (isWaitingThreadStatus(status) || wantsRedDot(thread, status))))
     }
 
 /** A red count badge (a dot when there is no number to show). */
@@ -7014,12 +9069,6 @@ private fun ChatPeerAvatar(size: Int = 40) {
 /** An agent's logo as a rounded tile (Codex, Claude Code, Pi, Antigravity). */
 @Composable
 private fun AgentLogo(backend: String, size: androidx.compose.ui.unit.Dp, dimmed: Boolean = false, dimAlpha: Float = 0.45f) {
-    if (StudioLayout && backendTab(backend) == "claude") {
-        Box(Modifier.size(size).background(P.surfaceAlt, RoundedCornerShape(size * 0.22f)), contentAlignment = Alignment.Center) {
-            Icon(Icons.Outlined.Code, "Claude", Modifier.size(size * 0.65f), tint = Ink.copy(alpha = if (dimmed) dimAlpha else 1f))
-        }
-        return
-    }
     val (image, name) = when (backendTab(backend)) {
         "claude" -> R.drawable.agent_claude to "Claude"
         "pi" -> R.drawable.agent_pi to "Pi"
@@ -7074,6 +9123,7 @@ private fun ChatSelectionBar(count: Int, action: String, cancel: () -> Unit, act
 
 /** Chinese labels are kept short enough to fit even when every agent is visible. */
 internal fun chatAgentTabLabel(id: String): String = when (id) {
+    WORKBENCH_TAB -> "协作"
     "codex" -> "代码"
     "claude" -> "克劳德"
     "pi" -> "派"
@@ -7088,7 +9138,7 @@ private val ChatTabIconSize = 23.dp
 
 /** Bottom navigation: one entry per agent, plus "我" for the account. */
 @Composable
-private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<String, HomeAgentState>, threads: List<ThreadSummary>, liveStatuses: Map<String, String>, choose: (String) -> Unit, openMe: () -> Unit) {
+private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<String, HomeAgentState>, threads: List<ThreadSummary>, liveStatuses: Map<String, String>, failedThreadIds: Set<String> = emptySet(), mutedIds: Set<String> = emptySet(), choose: (String) -> Unit, openMe: () -> Unit) {
     val haptics = rememberHaptics()
     Column(Modifier.fillMaxWidth().background(P.surfaceAlt).navigationBarsPadding()) {
         HorizontalDivider(color = Divider)
@@ -7098,8 +9148,9 @@ private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<Str
                 val active = id == selected
                 val state = states[id] ?: HomeAgentState.Unknown
                 val unavailable = id != "me" && state in setOf(HomeAgentState.Closed, HomeAgentState.Offline)
-                val tint = if (unavailable) Muted.copy(alpha = 0.6f) else if (active) Ink else Muted
+                val tint = if (unavailable) Muted.copy(alpha = 0.6f) else if (active) Accent else Muted
                 val icon = when (id) {
+                    WORKBENCH_TAB -> Icons.Default.Group
                     "codex" -> Icons.Outlined.Code
                     "claude" -> Icons.Outlined.Forum
                     "pi" -> Icons.Outlined.Calculate
@@ -7120,7 +9171,7 @@ private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<Str
                 ) {
                     Box {
                         Icon(icon, null, Modifier.size(ChatTabIconSize), tint = tint)
-                        if (id != "me") ChatBadge(attentionCount(threads, liveStatuses, id), Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-5).dp))
+                        if (id != "me") ChatBadge(attentionCount(threads, liveStatuses, id, failedThreadIds, mutedIds), Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-5).dp))
                     }
                     Spacer(Modifier.height(3.dp))
                     Text(chatAgentTabLabel(id), color = tint, fontSize = 10.sp, lineHeight = 12.sp,
@@ -7135,16 +9186,18 @@ private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<Str
  * A session as a chat-list row: avatar, title and time, then one gray line
  * with the state in brackets, as a chat app shows "[草稿]".
  */
-/** The thread list's status light: breathing while running or waiting, lit when finished. */
+/** The thread list's status light: breathing while running, background task or waiting, lit when finished. */
 private val DoneDotGreen = Color(0xFF22D35E)
+private val BackgroundTaskColor = Color(0xFF0284C7)
 
 @Composable
-private fun ThreadStatusLight(running: Boolean, waiting: Boolean, failed: Boolean = false, unknown: Boolean = false) {
-    val label = when { waiting -> "等你处理"; running -> "运行中"; failed -> "运行失败"; unknown -> "状态待确认"; else -> "已完成" }
+private fun ThreadStatusLight(running: Boolean, waiting: Boolean, failed: Boolean = false, unknown: Boolean = false, background: Boolean = false) {
+    val label = when { waiting -> "等你处理"; running -> "运行中"; background -> "后台运行中"; failed -> "运行失败"; unknown -> "状态待确认"; else -> "已完成" }
     Box(Modifier.semantics { contentDescription = label }) {
         when {
             waiting -> BreathingDot(P.waitingDot, 9.dp)
-            running -> BreathingDot(P.warm, 9.dp)
+            running -> BreathingDot(P.runningDot, 9.dp)
+            background -> BreathingDot(BackgroundTaskColor, 9.dp)
             failed -> Box(Modifier.size(9.dp).background(P.danger, CircleShape))
             unknown -> Box(Modifier.size(9.dp).background(Muted, CircleShape))
             // Done: a vivid green, brighter than the theme's text green.
@@ -7154,14 +9207,16 @@ private fun ThreadStatusLight(running: Boolean, waiting: Boolean, failed: Boolea
 }
 
 @Composable
-private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: (() -> Unit)? = null, gray: Boolean = thread.pinned, open: () -> Unit) {
+private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: (() -> Unit)? = null, gray: Boolean = thread.pinned, sending: Boolean = false, sendFailure: ThreadSendFailure? = null, muted: Boolean = false, open: () -> Unit) {
     val running = isRunningStatus(status)
     val waiting = isWaitingThreadStatus(status)
+    val backgroundTask = !running && !waiting && isBackgroundTaskStatus(status)
     val unknown = isUnknownThreadStatus(status)
-    val finished = !running && !waiting && isFinishedHighlight(thread, status)
+    val hasSendFailure = sendFailure != null
+    val finished = !muted && !hasSendFailure && !sending && !running && !waiting && !backgroundTask && isFinishedHighlight(thread, status)
     val returned = LocalReturnedThreadId.current == thread.id
     val flash by animateColorAsState(if (returned) Color(0x14000000) else Color.Transparent, tween(if (returned) 260 else 900), label = "chat-row-return")
-    val background = if (gray) P.surfaceAlt else SurfaceBase
+    val background = if (hasSendFailure) P.danger.copy(alpha = 0.06f) else if (gray) P.surfaceAlt else SurfaceBase
     val rowInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Column(Modifier.fillMaxWidth().pressScale(rowInteraction, 0.985f).background(background).background(flash)
         .combinedClickable(interactionSource = rowInteraction, indication = LocalIndication.current, onLongClick = onLongPress, onClick = open)) {
@@ -7172,8 +9227,14 @@ private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: ((
             Box {
                 SessionAvatar(thread.id, thread.title, 38.dp)
                 when {
-                    waiting -> ChatBadge(1, Modifier.align(Alignment.TopEnd).offset(x = 6.dp, y = (-6).dp))
-                    wantsRedDot(thread, status) -> Box(Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp).size(10.dp).background(P.danger, CircleShape))
+                    hasSendFailure -> Box(
+                        Modifier.align(Alignment.TopEnd).offset(x = 6.dp, y = (-6).dp).size(17.dp).background(P.danger, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("!", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, lineHeight = 12.sp)
+                    }
+                    !muted && waiting -> ChatBadge(1, Modifier.align(Alignment.TopEnd).offset(x = 6.dp, y = (-6).dp))
+                    !muted && !sending && wantsRedDot(thread, status) -> Box(Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp).size(10.dp).background(P.danger, CircleShape))
                 }
             }
             Spacer(Modifier.width(11.dp))
@@ -7185,16 +9246,35 @@ private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: ((
                     Text(wechatListTime(thread.updatedAt), color = Color(0xFFB2B2B2), fontSize = 12.sp, maxLines = 1)
                 }
                 Spacer(Modifier.height(1.dp))
-                val waitingLine = if (waiting) waitingPreview(thread.waiting) ?: thread.note else ""
+                val waitingLine = if (!muted && waiting) waitingPreview(thread.waiting) ?: thread.note else ""
                 val failed = status.contains("failed", true)
                 // The folder by its name, as a chat app shows a short preview line.
-                val line = if (unknown) "状态待确认" else waitingLine.ifBlank { thread.cwd.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/').ifBlank { thread.cwd } }
+                val line = when {
+                    hasSendFailure -> sendFailure!!.detail
+                    !muted && unknown -> "状态待确认"
+                    else -> waitingLine.ifBlank { thread.cwd.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/').ifBlank { thread.cwd } }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (waiting || running || finished || failed || unknown) {
-                        ThreadStatusLight(running, waiting, failed, unknown)
+                    if (hasSendFailure) {
+                        Text("[${sendFailure!!.label}]", color = P.danger, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Spacer(Modifier.width(4.dp))
+                    } else if (sending) {
+                        Text("发送中", color = Accent, fontSize = 13.sp, maxLines = 1)
                         Spacer(Modifier.width(6.dp))
                     }
-                    Text(line, color = Color(0xFF999999), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!muted && !hasSendFailure && (waiting || running || backgroundTask || finished || (!sending && (failed || unknown)))) {
+                        ThreadStatusLight(running, waiting, failed, unknown, backgroundTask)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    if (!muted && !hasSendFailure && backgroundTask && !sending) {
+                        Text("后台运行中", color = BackgroundTaskColor, fontSize = 12.sp, maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(line, Modifier.weight(1f), color = if (hasSendFailure) P.danger.copy(alpha = 0.85f) else Color(0xFF999999), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (muted) {
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.Outlined.NotificationsOff, "已关闭更新提醒", Modifier.size(14.dp), tint = Color(0xFFB2B2B2))
+                    }
                 }
             }
         }
@@ -7212,6 +9292,27 @@ private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: ((
 internal val LocalThemePreview = staticCompositionLocalOf { false }
 
 @Composable
+private fun ComputerUpdateNotice(computer: String?, reason: String, platform: String?) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().background(Accent.copy(alpha = 0.09f)).clickable { details = true }
+        .padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(20.dp), tint = Accent)
+        Text("请更新电脑连接器", Modifier.weight(1f).padding(horizontal = 10.dp), color = Ink, style = MaterialTheme.typography.bodyMedium)
+        Text("查看方法", color = Accent, style = MaterialTheme.typography.labelLarge)
+    }
+    if (details) {
+        val steps = when (platform) {
+            "win32" -> "在这台电脑打开 khLink 控制台，点击「检查更新」，再点「更新」。"
+            "darwin" -> "在这台 Mac 上使用 khLink 安装脚本的 update 命令更新连接器。"
+            else -> "请在这台电脑上按原安装方式更新 khLink 连接器。Windows 一体安装包用户可以在 khLink 控制台点击「检查更新」。"
+        }
+        AlertDialog(onDismissRequest = { details = false }, title = { Text(computer?.takeIf { it.isNotBlank() } ?: "更新电脑连接器") },
+            text = { Text("$reason\n\n$steps") },
+            confirmButton = { TextButton({ details = false }) { Text("知道了") } })
+    }
+}
+
+@Composable
 private fun BackgroundRunNote() {
     if (LocalThemePreview.current) return
     // The demo build has no computer to keep a connection to.
@@ -7221,25 +9322,27 @@ private fun BackgroundRunNote() {
     val power = remember { context.getSystemService(android.os.PowerManager::class.java) }
     fun allowed() = runCatching { power?.isIgnoringBatteryOptimizations(context.packageName) == true }.getOrDefault(true)
     var ok by remember { mutableStateOf(allowed()) }
-    var hidden by remember { mutableStateOf(prefs.getBoolean("hidden", false)) }
+    val vendorStep = ok && showPowerGuide
+    val key = if (vendorStep) "powerGuideHidden" else "hidden"
+    var hidden by remember(key) { mutableStateOf(prefs.getBoolean(key, false)) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) ok = allowed() }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    if (ok || hidden) return
+    if ((ok && !vendorStep) || hidden) return
     Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), color = P.surfaceHigh, shape = RoundedCornerShape(12.dp), border = BorderStroke(0.5.dp, Warm.copy(alpha = 0.6f))) {
         Column(Modifier.padding(12.dp)) {
-            Text("手机会在后台暂停 khLink", fontWeight = FontWeight.SemiBold, color = Ink, style = MaterialTheme.typography.bodyMedium)
-            Text("离开 khLink 后收不到「已完成」提醒，排队的消息也要等再打开才发。请允许它在后台运行；ColorOS 还需要在应用设置的「耗电管理」里打开「允许后台行为」。",
+            Text(if (vendorStep) "锁屏消息提醒" else "后台运行可能受限", fontWeight = FontWeight.SemiBold, color = Ink, style = MaterialTheme.typography.bodyMedium)
+            Text(if (vendorStep) POWER_GUIDE else "允许 khLink 在后台运行，以便离开应用后及时收到任务提醒和发送排队消息。",
                 color = Muted, style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton({ prefs.edit().putBoolean("hidden", true).apply(); hidden = true }) { Text("不再提示", color = Muted) }
+                TextButton({ prefs.edit().putBoolean(key, true).apply(); hidden = true }) { Text("不再提示", color = Muted) }
                 TextButton({
                     runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }) { Text("应用设置") }
-                TextButton({
+                if (!ok) TextButton({
                     runCatching {
                         @Suppress("BatteryLife")
                         context.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -7777,6 +9880,7 @@ private fun TaskStatusIcon(status: String, modifier: Modifier = Modifier, tintOv
     val image = when {
         isUnknownThreadStatus(status) -> Icons.Default.MoreHoriz
         status.contains("queued", true) -> Icons.Default.ScheduleSend
+        isBackgroundTaskStatus(status) -> Icons.Default.Autorenew
         isRunningStatus(status) -> Icons.Default.Autorenew
         isWaitingStatus(status) -> Icons.Default.NotificationsActive
         status.contains("fail", true) || status.contains("error", true) -> Icons.Default.Error
@@ -7792,6 +9896,7 @@ private fun StatusBadge(status: String) {
     val container = when {
         isUnknownThreadStatus(status) -> P.surfaceAlt
         isWaitingStatus(status) || status.contains("queued", true) -> P.waitingChip
+        isBackgroundTaskStatus(status) -> BackgroundTaskColor.copy(alpha = 0.14f)
         isRunningStatus(status) -> P.runningChip
         status.contains("fail", true) || status.contains("error", true) -> P.dangerContainer
         status.contains("cancel", true) || status.contains("abort", true) || status.contains("interrupt", true) -> P.stoppedContainer
@@ -7815,8 +9920,8 @@ private fun StatusBadge(status: String) {
             Modifier.padding(horizontal = 8.dp, vertical = 3.dp).animateContentSize(KhMotion.sizeSpring),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isRunningStatus(status)) {
-                BreathingDot(color, 8.dp)
+            if (isRunningStatus(status) || isBackgroundTaskStatus(status)) {
+                BreathingDot(if (isBackgroundTaskStatus(status)) BackgroundTaskColor else P.runningDot, 8.dp)
             } else if (done) {
                 DrawnCheck(color, drawCheck.value, Modifier.size(12.dp))
             } else {
@@ -7831,20 +9936,21 @@ private fun StatusBadge(status: String) {
 /**
  * The light after a conversation's title in the WeChat layout, while the line
  * with the connection and the model is folded: orange and breathing while a
- * turn runs, red when the computer waits for you or is offline, amber while
- * connecting, green when all is well.
+ * turn runs, sky blue while a background task runs, red when the computer waits
+ * for you or is offline, amber while connecting, green when all is well.
  */
 @Composable
 private fun HeaderLight(connection: ConnectionState, status: String) {
     val (color, label) = when {
         connection == ConnectionState.Offline -> Danger to "电脑离线"
         isWaitingStatus(status) -> Danger to "等你回复"
-        isRunningStatus(status) || isMobileRunningStatus(status) -> P.warm to "正在运行"
+        isRunningStatus(status) || isMobileRunningStatus(status) -> P.runningDot to "正在运行"
+        isBackgroundTaskStatus(status) -> BackgroundTaskColor to "后台运行中"
         connection == ConnectionState.Connecting -> P.warm to "连接中"
         else -> P.success to "电脑在线"
     }
     Box(Modifier.semantics { contentDescription = label }) {
-        if (isRunningStatus(status) || isMobileRunningStatus(status)) BreathingDot(color, 7.dp)
+        if (isRunningStatus(status) || isMobileRunningStatus(status) || isBackgroundTaskStatus(status)) BreathingDot(color, 7.dp)
         else Box(Modifier.size(7.dp).background(color, CircleShape))
     }
 }
@@ -7874,6 +9980,7 @@ private fun showTaskStatusInToolbar(status: String) =
         status.contains("compact", true) ||
         status.contains("queued", true) ||
         isWaitingStatus(status) ||
+        isBackgroundTaskStatus(status) ||
         isRunningStatus(status) ||
         status.contains("fail", true) ||
         status.contains("error", true) ||
@@ -7891,6 +9998,7 @@ private fun statusLabel(status: String) = when {
     status.contains("queued", true) -> "待发送"
     status.contains("desktop_waiting", true) || status.contains("desktop_input", true) -> "电脑端需要输入"
     status.contains("mobile_waiting", true) || status.contains("mobile_input", true) -> "手机端需要输入"
+    isBackgroundTaskStatus(status) -> "后台运行中"
     status.contains("desktop_running", true) -> "电脑端运行中"
     status.contains("mobile_running", true) -> "手机端运行中"
     isWaitingStatus(status) -> "需要输入"
@@ -7905,6 +10013,7 @@ private fun statusColor(status: String) = when {
     status.contains("compact", true) -> P.compaction
     status.contains("queued", true) -> P.queued
     isWaitingStatus(status) -> P.queued
+    isBackgroundTaskStatus(status) -> BackgroundTaskColor
     isRunningStatus(status) -> Warm
     status.contains("fail", true) || status.contains("error", true) -> Danger
     status.contains("cancel", true) || status.contains("abort", true) || status.contains("interrupt", true) -> Color.Gray
@@ -7942,7 +10051,6 @@ private fun SendModeChip(label: String, hint: String, selected: Boolean, tint: C
         }
     }
 }
-
 
 // Running: a soft pulse instead of a spinner.
 @Composable

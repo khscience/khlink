@@ -82,7 +82,16 @@ function dshConversation(records, threadId, truncated) {
 
 async function readDshDistribution(client, meta, periods, threadId) {
   if (!client || !meta?.sessionId) return { status: 'unavailable', reason: '暂时找不到 DSH 对话记录' };
-  const page = await client.sessionPage(meta.sessionId, Math.max(0, Number(meta.syncedSeq) || 0), 800);
+  let page;
+  try {
+    page = await client.sessionPage(meta.sessionId, Math.max(0, Number(meta.syncedSeq) || 0), 800);
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    if (/not found|404/i.test(msg)) {
+      return { status: 'unavailable', reason: '暂时找不到 DSH 对话记录' };
+    }
+    throw err;
+  }
   const records = Array.isArray(page?.records) ? page.records : [];
   // Different DSH versions expose the page boundary differently. Treat a full
   // page as incomplete unless the Host explicitly proves otherwise.

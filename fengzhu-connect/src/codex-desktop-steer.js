@@ -18,7 +18,7 @@ class CodexDesktopSteer {
   }
 
   /** Resolves {code, delivery, message}: delivery is not_sent, confirmed or uncertain. */
-  steer({ threadId, title, text, mode = 'steer', canSubmit }) {
+  steer({ threadId, title, text, mode = 'steer', canSubmit, sharedTitle = false, minimizeAfter = false }) {
     if (!threadId || !String(title || '').trim() || !String(text || '').trim()) {
       return Promise.resolve({ code: 'missing_input', delivery: 'not_sent', message: '缺少任务标题或消息' });
     }
@@ -29,6 +29,8 @@ class CodexDesktopSteer {
     fs.writeFileSync(file, text, 'utf8');
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.script,
       '-ThreadId', threadId, '-TitleB64', Buffer.from(String(title).trim(), 'utf8').toString('base64'), '-TextFile', file, '-Mode', mode];
+    if (sharedTitle) args.push('-SharedTitle');
+    if (minimizeAfter) args.push('-MinimizeAfter');
     return new Promise((resolve) => {
       if (canSubmit) args.push('-CheckReceipt');
       const child = this.execFileFn('powershell.exe', args, { windowsHide: true, timeout: this.timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout) => {

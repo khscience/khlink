@@ -22,10 +22,21 @@ function Initialize-KhClaudeDesktopNative {
 # Get-Process.MainWindowHandle can point at Electron's untitled tooltip after
 # hovering a file/approval (reproduced on Desktop 2.42304). Match the official
 # app process and its named top-level window instead; never type into a popup.
+function Test-KhClaudeDesktopAppPath([string]$path) {
+  # Store (MSIX) build under WindowsApps, or the standalone installer build under
+  # %LOCALAPPDATA%\AnthropicClaude\app-<version> (this PC switched to it 2026-12-06).
+  return ($path -like '*\WindowsApps\Claude_*\*') -or ($path -like '*\AnthropicClaude\app-*\claude.exe')
+}
 function Select-KhClaudeDesktopWindow($processes, $windows) {
-  $ids = @($processes | Where-Object { $_.Path -like '*\WindowsApps\Claude_*\*' } | ForEach-Object { $_.Id })
+  $ids = @($processes | Where-Object { Test-KhClaudeDesktopAppPath $_.Path } | ForEach-Object { $_.Id })
   $matches = @($windows | Where-Object {
-    try { $c=$_.Current; $ids -contains $c.ProcessId -and $c.Name -eq 'Claude' -and $c.NativeWindowHandle -ne 0 } catch { $false }
+    try {
+      $c = $_.Current
+      # Desktop 19 adds a session name and em dash. Use ASCII for Windows PowerShell 5.1.
+      $title = ([string]$c.Name).Trim()
+      $ids -contains $c.ProcessId -and $c.NativeWindowHandle -ne 0 -and
+        ($title -eq 'Claude' -or ($c.ClassName -ceq 'Chrome_WidgetWin_1' -and $title -cmatch '^.+ \u2014 Claude$'))
+    } catch { $false }
   })
   if ($matches.Count -ne 1) { return $null }
   $current = $matches[0].Current

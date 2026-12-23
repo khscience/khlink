@@ -42,3 +42,14 @@ current-phone.png
 .tmp*
 .desktop-*.png
 current-image-failure.png
+
+# Local trial bundles, Python caches, and editor launch files.
+__pycache__/
+*.pyc
+.claude/
+releases/*.dmg
+releases/local-trials/
+releases/screens-*/
+/fengzhu-connect/scripts/khLink-SkydiveMic.exe
+/fengzhu-connect/scripts/khLink-SkydiveShare.dll
+/fengzhu-connect/scripts/khLink-SkydiveShare.dll.sha256

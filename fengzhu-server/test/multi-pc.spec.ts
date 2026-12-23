@@ -123,4 +123,26 @@ describe('one account, several computers', () => {
     // Logging in again later does not ask for a key any more.
     expect((await controller.complete(desktop('pc-b', keyB)) as any).keyPending).toBeUndefined()
   })
+
+  it('a revoked computer returning to an active multi-computer account must wait for the current key', async () => {
+    const first = await controller.complete(desktop('pc-a', keyA)) as any
+    const accountId = first.session.accountId
+    database.upsertAccountDevice({ accountId, id: 'pc-a.connector', name: 'A', type: 'connector' })
+    expect((await controller.complete(desktop('pc-b', keyB)) as any).keyPending).toBe(true)
+    controller.provideKey(reqFor({ sub: accountId, deviceId: 'pc-a.connector', type: 'connector' }), { deviceId: 'pc-b', keyEnvelope: sealed })
+
+    // B is revoked; A is replaced by C (which rotates the account key).
+    database.revokeAccountDevice(accountId, 'pc-b')
+    database.revokeAccountDevice(accountId, 'pc-a')
+    database.revokeAccountDevice(accountId, 'pc-a.connector')
+    const keyC = Buffer.alloc(32, 0xc3).toString('base64')
+    const c = await controller.complete(desktop('pc-c', keyC)) as any
+    expect(c.keyPending).toBeUndefined()
+    database.upsertAccountDevice({ accountId, id: 'pc-c.connector', name: 'C', type: 'connector' })
+
+    // When revoked B signs back in with its old keypair while C is active, B must re-enter keyPending.
+    const returningB = await controller.complete(desktop('pc-b', keyB)) as any
+    expect(returningB.keyPending).toBe(true)
+    expect(database.getAccountDevice(accountId, 'pc-b')?.keyEnvelope).toBe(KEY_PENDING)
+  })
 })

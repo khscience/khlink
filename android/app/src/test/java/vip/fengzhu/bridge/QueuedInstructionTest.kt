@@ -138,6 +138,40 @@ class QueuedInstructionTest {
     }
 
     @Test
+    fun aStartedMessageNotYetMatchedSitsAboveItsAnswerNotBelowIt() {
+        // Claude orders rows by transcript line (×16); a send-time order put the
+        // bubble below the whole answer (2026-11-27 "修复吧").
+        val sentAt = 1_795_000_000_000L
+        val before = HistoryItem("q", 3_008, "agentMessage", "要修吗？", null, false, createdAt = sentAt - 60_000)
+        val answer = HistoryItem("a", 3_200, "agentMessage", "已经修好了", null, false, createdAt = sentAt + 600_000)
+        val started = QueuedInstruction("fix", "修复吧", sentAt, "started", startedAt = sentAt, historyAfterOrder = 3_008)
+        val shown = mergeTransientUserInstructions(listOf(answer, before), listOf(started), sentAt + 60_000)
+        assertEquals(listOf("q", "outbound:fix", "a"), shown.map { it.id })
+        // Two sends after the same row keep their send order.
+        val second = QueuedInstruction("more", "顺便看看日志", sentAt + 1, "started", startedAt = sentAt + 1, historyAfterOrder = 3_008)
+        assertEquals(listOf("q", "outbound:fix", "outbound:more", "a"),
+            mergeTransientUserInstructions(listOf(before, answer), listOf(started, second), sentAt + 60_000).map { it.id })
+    }
+
+    @Test
+    fun anOldStartedMessageAboveTheLoadedPageNoLongerSitsAtTheBottom() {
+        val sentAt = 1_794_000_000_000L
+        val started = QueuedInstruction("zh", "用中文", sentAt - 1_000, "started", startedAt = sentAt, historyAfterOrder = 1_537_000)
+        // The latest page holds only later replies and tool rows, hours after it.
+        val page = (0 until 30).map { HistoryItem("r$it", 1_540_000L + it, "agentMessage", "回复 $it", null, false, createdAt = sentAt + 9 * 3600_000L + it) }
+        val now = sentAt + 10 * 3600_000L
+        assertTrue(isQueuedInstructionDelivered(started, page, now))
+        assertTrue(mergeTransientUserInstructions(page, listOf(started), now).none { it.id.startsWith("outbound:") })
+        // Just sent, or a page that still reaches back to it: wait for its own row.
+        assertFalse(isQueuedInstructionDelivered(started, page, sentAt + 60_000))
+        val reachesBack = page + HistoryItem("before", 1_536_990, "agentMessage", "之前", null, false, createdAt = sentAt - 30_000)
+        assertFalse(isQueuedInstructionDelivered(started, reachesBack, now))
+        // Not confirmed by the computer: never assumed delivered.
+        assertFalse(isQueuedInstructionDelivered(started.copy(state = "sending"), page, now))
+        assertFalse(isQueuedInstructionDelivered(started.copy(state = "uncertain"), page, now))
+    }
+
+    @Test
     fun pendingInstructionIsRemovedOnlyAfterRealUserHistoryAppears() {
         val real = HistoryItem("real-3", 122000, "userMessage", "已送达", null, false, createdAt = 122)
         assertTrue(isQueuedInstructionDelivered(QueuedInstruction("request-5", "已送达", 100, "pending"), listOf(real)))

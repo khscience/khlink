@@ -3,7 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { home, protect, unprotect } = require('./config');
 const { requestMarkerId, stripRequestMarker } = require('./request-marker');
-const { sanitizeUploadReferences, publicAttachments } = require('./attachment-privacy');
+const { publicQueueText, publicAttachments } = require('./attachment-privacy');
 
 class FollowupStore {
   constructor(file = path.join(home, 'followups.dat')) {
@@ -141,9 +141,11 @@ function matchesStartedText(candidate, actual) {
 
 function publicItem(item) {
   return {
-    id: item.id, requestId: item.requestId, threadId: item.threadId, title: item.title || null, text: sanitizeUploadReferences(item.displayText || item.text || ''),
+    id: item.id, requestId: item.requestId, threadId: item.threadId, title: item.title || null, text: publicQueueText(item),
     attachments: publicAttachments(item.attachments),
     mode: item.mode, state: item.state, reason: item.reason || null, createdAt: item.createdAt,
+    ...(waitingForCodexWriter(item) ? { waitingForCodexWriter: true } : {}),
+    ...(item.driverMode === 'background' && item.queueTransport === 'codex' && item.state === 'desktop_queued' ? { queuedInOriginalCodex: true } : {}),
     stateVersion: item.stateVersion || 0,
     origin: item.origin || 'mobile',
     queueRequested: item.queueRequested === true,
@@ -155,4 +157,10 @@ function publicItem(item) {
   };
 }
 
-module.exports = { FollowupStore, normalizeText, publicItem };
+// Recognize rows saved by 0.3.45 before the structured wait flag existed.
+function waitingForCodexWriter(item) {
+  return item?.driverMode === 'background' && item.state === 'pending' &&
+    (item.waitingForCodexWriter === true || /^其他 Codex 窗口正在(?:执行|使用)此对话/.test(item.reason || ''));
+}
+
+module.exports = { FollowupStore, normalizeText, publicItem, waitingForCodexWriter };

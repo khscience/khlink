@@ -31,7 +31,9 @@ function processIsConnector(pid, lockStartedAt, describe = describeWindowsProces
   const name = String(info.name || '').toLowerCase();
   const cmd = String(info.cmd || '').toLowerCase();
   if (name !== 'node.exe' && name !== 'node') return false;
-  if (info.cmd != null && !cmd.includes('fengzhu-connect')) return false;
+  const isConnectorCmd = cmd.includes('fengzhu-connect')
+    || (/[\\/]src[\\/]cli\.js\b/.test(cmd) && /\bstart\b/.test(cmd));
+  if (info.cmd != null && !isConnectorCmd) return false;
   const startedAt = Number(lockStartedAt);
   const created = Number(info.created);
   // A process created after the lock was written cannot be its owner.

@@ -10,15 +10,20 @@ const { BridgeApi } = require('./api');
 const { loadConfig, relayEnabled } = require('./config');
 const { wrapAccountKey } = require('./device-key');
 const { CodexClient } = require('./codex-client');
+const { checkModelRoute, routeNoticeFromNotification, routeNoticeFromRollout, routeNoticeText } = require('./model-route-check');
 const { CodexBackend } = require('./backends/codex-backend');
 const { ClaudeBackend, normalizePermissionMode } = require('./backends/claude-backend');
 const claudeDesktopSync = require('./backends/claude-desktop-sync');
 const piSync = require('./backends/pi-sync');
 const antigravitySync = require('./backends/antigravity-sync');
+const usageSummary = require('./usage-summary');
+const usageDashboard = require('./usage-dashboard');
+const { WorkbenchApi } = require('./workbench-api');
 const dshSync = require('./backends/dsh-sync');
 const hermesSync = require('./backends/hermes-sync');
 const { encryptJson, decryptJson, blobFields, FILE_BLOB } = require('./crypto');
 const { LightMode, accountThreadTag } = require('./light-mode');
+const { MutedThreadsStore } = require('./muted-threads');
 const { ClaudeStatusline, rateLimitInfo } = require('./claude-statusline');
 // Mobile turn/queue actions a Claude thread handles itself (never via the Codex/Desktop queue).
 const CLAUDE_QUEUE_ACTIONS = new Set(['turn.start', 'turn.steer', 'followup.enqueue', 'followup.cancel', 'followup.steer', 'followup.steer_all']);
@@ -29,27 +34,32 @@ const CLAUDE_QUEUE_ACTIONS = new Set(['turn.start', 'turn.steer', 'followup.enqu
 const CLAUDE_ACCOUNT_SWITCH_ENABLED = process.env.KH_LINK_CLAUDE_ACCOUNT_SWITCH === '1';
 const { DesktopAdapter } = require('./desktop-adapter');
 const { CodexDesktopSteer } = require('./codex-desktop-steer');
+const { MacCodexDesktopSteer } = require('./mac-codex-desktop-steer');
 const { CodexDesktopAnswer, canAnswerDesktopQuestion, desktopQuestionAnswer, questionRolloutState, questionAnswerMatches, pendingDesktopQuestion } = require('./codex-desktop-answer');
+const { resolveCodexStateFile, openCodexStateDb, tableColumns } = require('./codex-state');
 const { AttachmentStore, isImageAttachment } = require('./attachment-store');
-const { FollowupStore, normalizeText, publicItem } = require('./followup-store');
-const { runSidebarScript, sidebarError, waitUntil } = require('./desktop-sidebar');
+const { FollowupStore, normalizeText, publicItem, waitingForCodexWriter } = require('./followup-store');
+const { runSidebarScript, sidebarError, waitUntil, isPinAlreadyInPosition, pinReorderApplied, pinOrderMap } = require('./desktop-sidebar');
 const { ThreadOwnershipStore } = require('./thread-ownership-store');
+const { CodexSettingsStore } = require('./codex-settings-store');
+const { nativeCodexPolicy, nativePermissionParams } = require('./codex-native-permissions');
 const { ProcessLock } = require('./process-lock');
+const { killChildTree } = require('./process-tree');
 const files = require('./files');
 const { takeSyncTally } = require('./sync-probe');
 const { PcLoad } = require('./pc-load');
 const { ScreenMonitor } = require('./screen-monitor');
 const { LatestFileWriter } = require('./latest-file-writer');
 const { SendReceipts, UNCERTAIN: SEND_RECEIPT_UNCERTAIN } = require('./send-receipts');
-const { clip, extractInlineImages, hasGeneratedImageMarker, stripLocalImageMarkup, stripProposedPlanMarkup, isInternalContextText, normalizeThread, normalizeItems, readDesktopPinState, applyDesktopPin } = require('./history');
-const { sanitizeUploadReferences, publicAttachments } = require('./attachment-privacy');
+const { clip, extractInlineImages, hasGeneratedImageMarker, stripLocalImageMarkup, stripProposedPlanMarkup, isInternalContextText, normalizeThread, normalizeItems, mergeServerPinState, readDesktopPinState, applyDesktopPin } = require('./history');
+const { sanitizeUploadReferences, publicAttachments, attachmentContextNote } = require('./attachment-privacy');
 const { LightDetailTransfers, LEGACY_DETAIL_JSON_BYTES } = require('./light-detail-transfer');
 const { readConversationActivityAt } = require('./codex-activity');
-const { withRequestMarker, requestMarkerId, stripRequestMarker } = require('./request-marker');
+const { withRequestMarker, requestMarkerId, stripRequestMarker, encodeAnswerTag, answerTag } = require('./request-marker');
 const { ConversationUsageReader, validPeriodStarts } = require('./conversation-usage');
 const { readDshDistribution } = require('./usage-distribution');
 const { CodexQuestionTracker, questionEvent, isCodexQuestionReply, normalizeDesktopQuestionReply } = require('./codex-questions');
-const { parseAsyncAnswers, prepareAsyncAnswers, nativeAsyncAnswerAfter } = require('./codex-desktop-async-answer');
+const { parseAsyncAnswers, recordedAsyncAnswers, pendingAsyncCall, prepareAsyncAnswers, nativeAsyncAnswerAfter, nativeAsyncAnswerReceipt } = require('./codex-desktop-async-answer');
 const { transcriptPath: usageTranscriptPath } = require('./backends/claude-desktop');
 
 const STALE_ACTIVE_ROLLOUT_MS = 24 * 60 * 60_000;
@@ -76,6 +86,7 @@ const HISTORY_BACKFILL_VERSION = 9;   // 9: restore visible proposed_plan output
 // the previous one-megabyte tail started in the middle of the JSON line and
 // silently dropped the image until a manual full-history reload.
 const LIVE_ROLLOUT_TAIL_BYTES = 8 * 1024 * 1024;
+const WORKBENCH_LIVE_TAIL_BYTES = 1024 * 1024;
 // Never allocate a buffer for the whole unread rollout. A single old Codex
 // session can grow to several gigabytes; reading that range synchronously
 // blocks the connector event loop and can exhaust its memory before the phone
@@ -121,6 +132,51 @@ function isAuthFailure(error) {
 }
 
 const LOG_REPEAT_WINDOW_MS = 10 * 60_000;
+const USAGE_HEARTBEAT_MS = 15 * 60_000;
+const MAX_INLINE_IMAGE_CHARS = 6_000_000;
+
+function roundUsageReset(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return value ?? null;
+  const bucket = n > 1e11 ? 60_000 : 60;
+  return Math.round(n / bucket) * bucket;
+}
+
+function normalizeRateLimitBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object') return bucket ?? null;
+  const out = {};
+  for (const [k, v] of Object.entries(bucket)) {
+    if (/reset/i.test(k) && (typeof v === 'number' || (typeof v === 'string' && /^\d+$/.test(v)))) {
+      out[k] = roundUsageReset(v);
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = normalizeRateLimitBucket(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function codexUsageSignature(result) {
+  if (!result || typeof result !== 'object') return String(result);
+  const { snapshotAt, updatedAt, observedAt, rateLimits, ...rest } = result;
+  return JSON.stringify({
+    ...rest,
+    ...(rateLimits !== undefined ? { rateLimits: normalizeRateLimitBucket(rateLimits) } : {}),
+  });
+}
+
+function clipClaudeItemInput(input, maxBytes = 32 * 1024) {
+  if (input === undefined) return undefined;
+  if (typeof input === 'string') return clip(input, maxBytes).text;
+  try {
+    const serialized = JSON.stringify(input);
+    if (!serialized || Buffer.byteLength(serialized, 'utf8') <= maxBytes) return input;
+    return { _truncated: true, preview: clip(serialized, maxBytes).text };
+  } catch {
+    return undefined;
+  }
+}
 
 class Connector {
   constructor(config) {
@@ -142,6 +198,19 @@ class Connector {
       },
     });
     try { this.lightMode.prune(); } catch { /* best effort */ }
+    this.mutedThreads = new MutedThreadsStore(
+      process.env.NODE_TEST_CONTEXT
+        ? fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-muted-'))
+        : (config?.configFile ? path.dirname(config.configFile) : require('./config').home),
+    );
+    // Large history images live here instead of inside rows (history-images.js).
+    {
+      const { HistoryImages, ImageRefPhones } = require('./history-images');
+      const home = process.env.NODE_TEST_CONTEXT ? fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-images-')) : require('./config').home;
+      this.historyImages = new HistoryImages(path.join(home, 'history-images'));
+      this.imageRefPhones = new ImageRefPhones(path.join(home, 'image-ref-phones.json'));
+      if (!process.env.NODE_TEST_CONTEXT) setTimeout(() => { try { this.historyImages.prune(); } catch { /* best effort */ } }, 180_000).unref?.();
+    }
     // Shrink detail files bloated before 0.2.152 (rows re-appended on every
     // restart), in the background once the connector has settled.
     if (!process.env.NODE_TEST_CONTEXT) {
@@ -153,6 +222,8 @@ class Connector {
     this.defaultBackendId = this.backend.id;
     this.ws = null;
     this.threadState = new Map();
+    this.codexSettingsStore = new CodexSettingsStore(path.dirname(config.configFile), config.accountKey);
+    this.codexSettingsStore.restore(this.threadState);
     // Persisted thread -> backend map + Claude thread metadata (id, title, workdir,
     // sessionId, settings), so Claude threads survive a connector restart.
     this.claudeThreadsFile = path.join(path.dirname(config.configFile), 'claude-threads.json');
@@ -219,8 +290,11 @@ class Connector {
     this.bridgeInstanceId = crypto.randomUUID();
     this.questionLiveSince = Date.now();
     this.desktopAdapter = new DesktopAdapter({ ...config, log: (message) => this.log(message) }); this.followupRetryRunning = false;
-    this.codexDesktopSteer = process.platform === 'win32' ? new CodexDesktopSteer() : null;
+    this.codexDesktopSteer = process.platform === 'win32' ? new CodexDesktopSteer()
+      : process.platform === 'darwin' && this.codexDesktopUiDriven() ? new MacCodexDesktopSteer(() => this.desktopAdapter) : null;
     this.codexDesktopAnswer = process.platform === 'win32' ? new CodexDesktopAnswer() : null;
+    // Codex's own task index: tells when another active task shares a title.
+    this.codexStateFile = resolveCodexStateFile();
     // `null` means the first lightweight desktop-window scan has not completed
     // yet. Android renders that as Unknown instead of briefly claiming that a
     // closed application is definitely available.
@@ -232,7 +306,10 @@ class Connector {
     this.mobileOwnedThreads = new Set();
     const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
     this.desktopStateFile = path.join(codexHome, '.codex-global-state.json');
-    this.desktopPins = null; this.desktopPinSignature = null; this.desktopStatuses = new Map(); this.desktopActiveThreads = new Set();
+    this.desktopPins = null; this.desktopPinSignature = null; this.desktopAppServerPins = null;
+    this._codexPinnedSectionId = null; this._codexThreadSectionsHostKey = null; this._codexThreadSectionsSupported = null;
+    this._codexAppServerPinsPromise = null;
+    this.desktopStatuses = new Map(); this.desktopActiveThreads = new Set();
     this.desktopStatusAt = new Map(); this.desktopLastActiveAt = new Map();
     this.desktopActivitySnapshotAt = 0; this.desktopActivitySnapshotHealthy = false;
     // A pre-boot rollout without an end record may be replayed as "running"
@@ -260,8 +337,154 @@ class Connector {
     }
   }
 
+  // ---- Codex model route (user 2026-12-18) ----
+  // Last probe results and the official per-turn reroute notices, kept in a
+  // small file so a reopened conversation still shows them. Model names only.
+  codexRouteState() {
+    if (this._codexRoute) return this._codexRoute;
+    const dir = this.config?.configFile ? path.dirname(this.config.configFile) : null;
+    const file = dir ? path.join(dir, 'codex-model-route.json') : null;
+    let saved = {};
+    try { if (file) saved = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch {}
+    this._codexRoute = { file, checks: Array.isArray(saved.checks) ? saved.checks.slice(0, 20) : [],
+      notices: saved.notices && typeof saved.notices === 'object' ? saved.notices : {} };
+    return this._codexRoute;
+  }
+
+  saveCodexRouteState() {
+    const state = this.codexRouteState();
+    if (!state.file) return;
+    try { require('./atomic-file').writeFileAtomic(state.file, JSON.stringify({ checks: state.checks, notices: state.notices })); } catch (error) { this.log(error); }
+  }
+
+  async checkCodexModelRoute(args = {}) {
+    const state = this.codexRouteState();
+    const model = String(args.model || '').trim(), effort = String(args.effort || '').trim().toLowerCase();
+    if (this._codexRouteRunning) return this._codexRouteRunning;
+    const cooldown = this.codexRouteCooldownMs ?? 60_000;
+    const last = state.checks[0];
+    const wait = last ? cooldown - (Date.now() - Number(last.checkedAt || 0)) : 0;
+    if (wait > 0) {
+      // A second tap right after a check shows that result instead of spending quota again.
+      if ((last.requested === model || !model) && (last.effort || '') === effort) return { ...last, cached: true, retryAfterMs: wait };
+      throw new Error(`刚检测过，请 ${Math.ceil(wait / 1000)} 秒后再试`);
+    }
+    const { listMcpServers } = require('./group-planner');
+    this._codexRouteRunning = (this.codexRouteProbe || checkModelRoute)({ codexBin: this.config?.codexBin, model, effort, listMcpServers })
+      .then((result) => {
+        state.checks.unshift(result);
+        state.checks.length = Math.min(state.checks.length, 20);
+        this.saveCodexRouteState();
+        this.log(`codex route check: ${result.requested || '?'} -> ${result.served.join(',') || '-'} (${result.verdict}, ${result.durationMs} ms)`);
+        this.emit('codex.route.check', null, result);
+        return result;
+      })
+      .finally(() => { this._codexRouteRunning = null; });
+    return this._codexRouteRunning;
+  }
+
+  readCodexModelRoute(args = {}) {
+    const state = this.codexRouteState();
+    const threadId = String(args.threadId || '');
+    return { lastCheck: state.checks[0] || null, running: Boolean(this._codexRouteRunning),
+      notices: threadId ? (state.notices[threadId] || []).slice(-10) : [] };
+  }
+
+  noteCodexModelRoute(threadId, method, params = {}) {
+    const notice = routeNoticeFromNotification(method, params);
+    if (!notice) return;
+    const state = this.codexRouteState();
+    const turnId = params.turnId || null;
+    const list = state.notices[threadId] || [];
+    if (list.some((n) => n.turnId === turnId && n.kind === notice.kind && n.toModel === notice.toModel)) return;
+    const row = { ...notice, threadId, turnId, text: routeNoticeText(notice), at: Date.now() };
+    list.push(row);
+    delete state.notices[threadId];
+    state.notices[threadId] = list.slice(-30);
+    const ids = Object.keys(state.notices);
+    for (const id of ids.slice(0, Math.max(0, ids.length - 300))) delete state.notices[id];
+    this.saveCodexRouteState();
+    this.log(`codex model route ${String(threadId).slice(0, 8)}: ${notice.kind} ${notice.fromModel} -> ${notice.toModel}`);
+    this.emit('codex.model.route', threadId, row);
+  }
+
+  onCodexNotification(m) {
+    if (/^account\/(updated|rateLimits\/updated)$/.test(m.method || '')) {
+      this.codexAccountUsage?.invalidate();
+      this.pushCodexUsage(false).catch((e) => this.log(e));
+    }
+    const threadId = m.params?.threadId || m.params?.thread?.id || null;
+    const turnId = m.params?.turn?.id || m.params?.turnId;
+    if (threadId && /^turn\//i.test(m.method || '') && (m.params?.willRetry === true || m.params?.will_retry === true)) return;
+    const liveStatus = notificationStatus(m.method, m.params);
+    const terminal = isTerminalRolloutStatus(liveStatus);
+    if (threadId && terminal && turnId) {
+      const active = this.threadState.get(threadId)?.activeTurnId;
+      // Reject stale events before either the status or the raw event reaches clients.
+      if ((active && active !== turnId) || this.protocolTerminalTurns?.get(threadId) === turnId) return;
+    }
+    if (threadId && liveStatus === 'running' && turnId) {
+      this.protocolTerminalTurns?.delete(threadId);
+      this.threadState.set(threadId, { ...(this.threadState.get(threadId) || {}), activeTurnId: turnId });
+    }
+    // The app-server can announce the end before fs.watch reads it. Check
+    // only known scheduled turns, never scan a rollout for ordinary messages.
+    const heartbeatFile = turnId && liveStatus === 'completed' &&
+      this.runningHeartbeatTurns?.get(threadId) === turnId && this.rolloutFilesByThread?.get(threadId);
+    const end = heartbeatFile && readRolloutEvidence(heartbeatFile);
+    if (threadId && terminal) this.rememberProtocolTerminalTurn(threadId, turnId);
+    if (threadId && liveStatus) this.publishThreadStatus(threadId, this.turnStatus(threadId, liveStatus), false, {
+      turnId: m.params?.turn?.id || m.params?.turnId || null,
+      silentHeartbeat: end?.silentHeartbeat === true && end.statusTurnId === turnId,
+    });
+    const compactionStatus = contextCompactionStatus(m.method, m.params);
+    if (threadId && compactionStatus) this.noteCodexCompaction(threadId, compactionStatus, m.params);
+    if (threadId && liveStatus === 'failed') {
+      const error = notificationErrorText(m);
+      if (error) this.emit('codex.error', threadId, { threadId, error, terminal: true,
+        turnId: m.params?.turn?.id || m.params?.turnId || null, updatedAt: Date.now() });
+    }
+    if (threadId && /thread\/settings\/updated$/i.test(m.method || '')) {
+      const settings = publicThreadSettings(m.params?.threadSettings || m.params?.settings);
+      if (settings) this.emit('thread.settings', threadId, { threadId, settings, updatedAt: Date.now(), source: 'codex' });
+    }
+    if (/^item\/started$/i.test(m.method || '') && m.params?.item?.id) {
+      this.codexItems.set(String(m.params.item.id), m.params.item);
+      if (this.codexItems.size > 200) this.codexItems.delete(this.codexItems.keys().next().value);
+    }
+    if (/^serverRequest\/resolved$/i.test(m.method || '')) {
+      const rpcId = m.params?.requestId ?? m.params?.id;
+      if (rpcId !== undefined) this.emit('approval.resolved', threadId, { rpcId: String(rpcId), threadId });
+    }
+    // The phone only reads turn-level methods; token/output deltas would
+    // flood the relay and its replay log. Forward deltas ONLY to the local
+    // desktop workbench (127.0.0.1, throttled, never sent to the relay).
+    if (threadId && this.workbenchApi) {
+      if (/^item\/agentMessage\/delta$/i.test(m.method || '') && typeof m.params?.delta === 'string') {
+        this.workbenchApi.onStreamDelta(threadId, { channel: 'text', delta: m.params.delta, itemId: m.params?.itemId || m.params?.item?.id || null });
+      } else if (/^item\/reasoning\/(summaryTextDelta|textDelta)$/i.test(m.method || '') && typeof m.params?.delta === 'string') {
+        this.workbenchApi.onStreamDelta(threadId, { channel: 'reasoning', delta: m.params.delta, itemId: m.params?.itemId || null });
+      } else if (/^item\/completed$/i.test(m.method || '') && m.params?.item?.type === 'agentMessage') {
+        this.workbenchApi.clearStream(threadId);
+      }
+    }
+    if (threadId && /^model\/(rerouted|safetyBuffering\/updated)$/.test(m.method || '')) this.noteCodexModelRoute(threadId, m.method, m.params);
+    // A late raw turn/completed would undo the silent reset on older phones.
+    const silentEnd = liveStatus === 'completed' && turnId && this.silentHeartbeatTurns?.get(threadId) === turnId;
+    if (!silentEnd && /^(turn|thread)\//i.test(m.method || '')) this.emit('codex.event', threadId, m);
+    if (threadId && terminal) {
+      this.emit('approval.resolved', threadId, { rpcId: null, threadId });
+      this.threadState.set(threadId, { ...(this.threadState.get(threadId) || {}), activeTurnId: null });
+      this.emit('control.release', threadId, { reason: m.method });
+      this.withThreadTurnLock(threadId, () => this.afterMobileTurn(threadId)).catch((e) => this.log(e));
+      this.pushCodexUsage().catch((e) => this.log(e));
+    }
+  }
+
   async start() {
     this.lifecycle = 'starting';
+    // Workbench settings reads for Antigravity / Pi / Hermes / DSH wait on this.
+    this.agentSyncsPending = true;
     this.processLock.acquire();
     if (this.prebootStatusHints?.size) this.log(`preboot status recovery: ${this.prebootStatusHints.size} unverified hint(s)`);
     try {
@@ -279,129 +502,102 @@ class Connector {
         throw error;
       }
     }
-    this.writeStatus(false, 'starting');
-    this.cleanUploads();
-    this.attachmentStore.clean();
-    this.codex.on('notification', (m) => {
-      if (/^account\/(updated|rateLimits\/updated)$/.test(m.method || '')) {
-        this.codexAccountUsage?.invalidate();
-        this.pushCodexUsage(true).catch((e) => this.log(e));
-      }
-      const threadId = m.params?.threadId || m.params?.thread?.id || null;
-      if (threadId && /turn\/started$/i.test(m.method || '')) {
-        this.protocolTerminalTurns?.delete(threadId);
-        this.threadState.set(threadId, { ...(this.threadState.get(threadId) || {}), activeTurnId: m.params?.turn?.id || m.params?.turnId });
-      }
-      const liveStatus = notificationStatus(m.method, m.params);
-      if (threadId && liveStatus && isTerminalRolloutStatus(liveStatus)) this.rememberProtocolTerminalTurn(threadId, m.params?.turn?.id || m.params?.turnId);
-      if (threadId && liveStatus) this.publishThreadStatus(threadId, this.turnStatus(threadId, liveStatus), false, {
-        turnId: m.params?.turn?.id || m.params?.turnId || null,
+    try {
+      this.writeStatus(false, 'starting');
+      this.cleanUploads();
+      this.attachmentStore.clean();
+      this.uploadSweepTimer = setInterval(() => this.sweepStaleUploads(), 60 * 60_000);
+      this.uploadSweepTimer.unref?.();
+      this.codex.on('notification', (m) => this.onCodexNotification(m));
+      this.codexItems = new Map();
+      this.codex.on('approval', (m) => this.onApproval(m));
+      this.codex.on('diagnostic', (error) => { this.codexLastError = String(error?.message || error || 'Codex app-server error'); this.writeStatus(this.ws?.readyState === WebSocket.OPEN); });
+      this.codex.on('offline', (m) => {
+        this.codexLastError = String(m?.reason || 'Codex app-server disconnected');
+        this.emit('connector.offline', null, { ...m, reason: this.codexLastError, relayOnline: this.ws?.readyState === WebSocket.OPEN });
+        if (typeof this.codex?.restart === 'function') this.recoverCodex(m).catch((error) => this.log(error));
       });
-      const compactionStatus = contextCompactionStatus(m.method, m.params);
-      if (threadId && compactionStatus) this.noteCodexCompaction(threadId, compactionStatus, m.params);
-      if (threadId && liveStatus === 'failed') {
-        const error = notificationErrorText(m);
-        if (error) this.emit('codex.error', threadId, { threadId, error, terminal: true,
-          turnId: m.params?.turn?.id || m.params?.turnId || null, updatedAt: Date.now() });
+      // A failed first connection used to reject start(): main() then gave up while
+      // the Codex host and timers kept the process alive, so it never connected
+      // and the scheduler never replaced it. Treat it like any later disconnect.
+      if (!process.env.NODE_TEST_CONTEXT) {
+        const { DirectHistory } = require('./direct-history');
+        const namespace = crypto.createHash('sha256').update(this.config.accountKey).digest('hex').slice(0, 16);
+        this.directHistory = new DirectHistory(path.join(path.dirname(this.config.configFile), 'direct-history', namespace), this.config);
+        this.api.localHistory = this.directHistory;
+        if (this.directHistory.fresh) { this.threadDigests.clear(); this.threadItemDigests.clear(); this.historyBackfills.clear(); this.historyUploadDigests()?.forget(); }
+        // A damaged conversation file was dropped: forget what was already
+        // mirrored so the next sync writes every conversation again.
+        this.directHistory.onDamage = () => { this.threadItemDigests.clear(); this.historyBackfills.clear(); this.historyUploadDigests()?.forget(); this.syncHistory().catch((e) => this.log(e)); };
+        this.workbenchApi = new WorkbenchApi(this);
+        this.directHistory.onItemsWritten = (tid, count) => this.workbenchApi?.onHistoryWritten(tid, count);
+        const { DirectHub } = require('./direct-hub');
+        this.direct = new DirectHub(this); await this.direct.start();
       }
-      if (threadId && /thread\/settings\/updated$/i.test(m.method || '')) {
-        const settings = publicThreadSettings(m.params?.threadSettings || m.params?.settings);
-        if (settings) this.emit('thread.settings', threadId, { threadId, settings, updatedAt: Date.now(), source: 'codex' });
+      this.prepareRelayGap();
+      if (this.api) this.api.relayStandby = () => this.relayStandby();
+      try { await this.connect(); }
+      catch (error) { this.noteConnectFailure(error); this.scheduleReconnect(); }
+      this.followupRetryTimer = setInterval(() => this.retryFollowups().catch((e) => this.log(e)), 3000);
+      this.followupRetryTimer.unref();
+      // Deliver the account key to any phone that logged in with the khsci.com
+      // account and is waiting for it (see device-key.js). Runs on a slow poll
+      // plus once right after each (re)connect.
+      this.phoneKeyTimer = setInterval(() => this.provisionPhoneKeys().catch((e) => this.log(e)), 10_000);
+      this.phoneKeyTimer.unref();
+      this.startStallWatch();
+      // CPU / GPU / memory for the phone's load rings (cheap; see pc-load.js).
+      if (!this.pcLoad && !process.env.NODE_TEST_CONTEXT) { this.pcLoad = new PcLoad({ log: (e) => this.log(e) }); this.pcLoad.start(); }
+      if (!this.screenMonitor && !process.env.NODE_TEST_CONTEXT) {
+        this.screenMonitor = new ScreenMonitor(path.dirname(this.config.configFile), {
+          onChange: () => {
+            if (this.stopping) return;
+            this.presenceFullDue = true;
+            if (this.isConnected()) {
+              try { this.publishPresence({ full: true }); }
+              catch (error) { this.presenceFullDue = true; this.log(error); }
+            }
+          },
+        });
+        this.screenMonitor.start();
       }
-      if (/^item\/started$/i.test(m.method || '') && m.params?.item?.id) {
-        this.codexItems.set(String(m.params.item.id), m.params.item);
-        if (this.codexItems.size > 200) this.codexItems.delete(this.codexItems.keys().next().value);
+      this.watchCodexInstall();
+      this.startCodexUsageWatch();
+      this.startRealtimeSync();
+      this.startSessionWatcher();
+      this.recoverFailedCodexAnswers().catch(error => this.log(error));
+      this.startAgentAvailabilityWatch();
+      // Claude backend: subscribe to its events and start its idle reaper. No
+      // claude process is spawned until a Claude turn actually runs.
+      this.wireClaudeBackend();
+      this.claude?.start?.().catch?.((e) => this.log(e));
+      // Claude desktop app: same binary / model list, sessions + pins, transcripts.
+      if (this.claude) {
+        this.useDesktopClaudeBinary();
+        this.startClaudeModelRefresh();
+        this.startClaudeDesktopSync();
       }
-      if (/^serverRequest\/resolved$/i.test(m.method || '')) {
-        const rpcId = m.params?.requestId ?? m.params?.id;
-        if (rpcId !== undefined) this.emit('approval.resolved', threadId, { rpcId: String(rpcId), threadId });
-      }
-      // The phone only reads turn-level methods; token/output deltas would
-      // flood the relay and its replay log.
-      if (/^(turn|thread)\//i.test(m.method || '')) this.emit('codex.event', threadId, m);
-      if (threadId && /turn\/(completed|failed|cancelled|aborted)$/i.test(m.method || '')) {
-        this.emit('approval.resolved', threadId, { rpcId: null, threadId });
-        this.threadState.set(threadId, { ...(this.threadState.get(threadId) || {}), activeTurnId: null });
-        this.emit('control.release', threadId, { reason: m.method });
-        this.afterMobileTurn(threadId).catch((e) => this.log(e));
-        this.pushCodexUsage().catch((e) => this.log(e));
-      }
-    });
-    this.codexItems = new Map();
-    this.codex.on('approval', (m) => this.onApproval(m));
-    this.codex.on('diagnostic', (error) => { this.codexLastError = String(error?.message || error || 'Codex app-server error'); this.writeStatus(this.ws?.readyState === WebSocket.OPEN); });
-    this.codex.on('offline', (m) => {
-      this.codexLastError = String(m?.reason || 'Codex app-server disconnected');
-      this.emit('connector.offline', null, { ...m, reason: this.codexLastError, relayOnline: this.ws?.readyState === WebSocket.OPEN });
-      if (typeof this.codex?.restart === 'function') this.recoverCodex(m).catch((error) => this.log(error));
-    });
-    // A failed first connection used to reject start(): main() then gave up while
-    // the Codex host and timers kept the process alive, so it never connected
-    // and the scheduler never replaced it. Treat it like any later disconnect.
-    if (!process.env.NODE_TEST_CONTEXT) {
-      const { DirectHistory } = require('./direct-history');
-      const namespace = crypto.createHash('sha256').update(this.config.accountKey).digest('hex').slice(0, 16);
-      this.directHistory = new DirectHistory(path.join(path.dirname(this.config.configFile), 'direct-history', namespace), this.config);
-      this.api.localHistory = this.directHistory;
-      if (this.directHistory.fresh) { this.threadDigests.clear(); this.threadItemDigests.clear(); this.historyBackfills.clear(); this.historyUploadDigests()?.forget(); }
-      // A damaged conversation file was dropped: forget what was already
-      // mirrored so the next sync writes every conversation again.
-      this.directHistory.onDamage = () => { this.threadItemDigests.clear(); this.historyBackfills.clear(); this.historyUploadDigests()?.forget(); this.syncHistory().catch((e) => this.log(e)); };
-      const { DirectHub } = require('./direct-hub');
-      this.direct = new DirectHub(this); await this.direct.start();
+      // Pi Coding Agent, through the local PI WEB server.
+      this.startPiSync();
+      // DeepSeek Harness desktop Host, through the KH Link bridge plugin.
+      this.startDshSync();
+      // Hermes Agent (Linux/WSL), through `hermes acp` and its session store.
+      this.startHermesSync();
+      setTimeout(() => this.archiveRolloutPageRows().catch((error) => this.log(error)), 60_000).unref?.();
+      // Google Antigravity: read-only mirror of its local conversations.
+      this.startAntigravitySync();
+      this.agentSyncsPending = false;
+      this.startClaudeStatusline();
+      this.startUsageSummary();
+    } catch (error) {
+      this.agentSyncsPending = false;
+      clearInterval(this.uploadSweepTimer); this.uploadSweepTimer = null;
+      try { await this.direct?.close?.(); } catch {}
+      try { await this.codex?.stop?.(); } catch {}
+      try { this.processLock?.release?.(); } catch {}
+      this.lifecycle = 'offline';
+      throw error;
     }
-    this.prepareRelayGap();
-    if (this.api) this.api.relayStandby = () => this.relayStandby();
-    try { await this.connect(); }
-    catch (error) { this.noteConnectFailure(error); this.scheduleReconnect(); }
-    this.followupRetryTimer = setInterval(() => this.retryFollowups().catch((e) => this.log(e)), 3000);
-    this.followupRetryTimer.unref();
-    // Deliver the account key to any phone that logged in with the khsci.com
-    // account and is waiting for it (see device-key.js). Runs on a slow poll
-    // plus once right after each (re)connect.
-    this.phoneKeyTimer = setInterval(() => this.provisionPhoneKeys().catch((e) => this.log(e)), 10_000);
-    this.phoneKeyTimer.unref();
-    this.startStallWatch();
-    // CPU / GPU / memory for the phone's load rings (cheap; see pc-load.js).
-    if (!this.pcLoad && !process.env.NODE_TEST_CONTEXT) { this.pcLoad = new PcLoad({ log: (e) => this.log(e) }); this.pcLoad.start(); }
-    if (!this.screenMonitor && !process.env.NODE_TEST_CONTEXT) {
-      this.screenMonitor = new ScreenMonitor(path.dirname(this.config.configFile), {
-        onChange: () => {
-          if (this.stopping) return;
-          this.presenceFullDue = true;
-          if (this.isConnected()) {
-            try { this.publishPresence({ full: true }); }
-            catch (error) { this.presenceFullDue = true; this.log(error); }
-          }
-        },
-      });
-      this.screenMonitor.start();
-    }
-    this.watchCodexInstall();
-    this.startCodexUsageWatch();
-    this.startRealtimeSync();
-    this.startSessionWatcher();
-    this.startAgentAvailabilityWatch();
-    // Claude backend: subscribe to its events and start its idle reaper. No
-    // claude process is spawned until a Claude turn actually runs.
-    this.wireClaudeBackend();
-    this.claude?.start?.().catch?.((e) => this.log(e));
-    // Claude desktop app: same binary / model list, sessions + pins, transcripts.
-    if (this.claude) {
-      this.useDesktopClaudeBinary();
-      this.startClaudeModelRefresh();
-      this.startClaudeDesktopSync();
-    }
-    // Pi Coding Agent, through the local PI WEB server.
-    this.startPiSync();
-    // DeepSeek Harness desktop Host, through the KH Link bridge plugin.
-    this.startDshSync();
-    // Hermes Agent (Linux/WSL), through `hermes acp` and its session store.
-    this.startHermesSync();
-    setTimeout(() => this.archiveRolloutPageRows().catch((error) => this.log(error)), 60_000).unref?.();
-    // Google Antigravity: read-only mirror of its local conversations.
-    this.startAntigravitySync();
-    this.startClaudeStatusline();
   }
 
   // Quota from terminal Claude Code's statusLine, when the user turned that on
@@ -439,7 +635,18 @@ class Connector {
     }
   }
 
-  createWebSocket(url, options) { return new WebSocket(url, options); }
+  createWebSocket(url, options) {
+    if (process.platform === 'win32' && this.config?.protocolVersion === 2 &&
+        this.config.accountId && this.config.deviceId && this.config.accountKey) {
+      const { RelaySocket } = require('./skydive-relay');
+      const relay = new RelaySocket(url, options, this.config);
+      relay.on('skyUsage', () => {
+        if (this.ws === relay && !this.stopping) this.pushCodexUsage(true).catch(e => this.log(e));
+      });
+      return relay;
+    }
+    return new WebSocket(url, options);
+  }
 
   isConnected() { return this.ws?.readyState === WebSocket.OPEN || this.direct?.connected === true; }
 
@@ -501,7 +708,7 @@ class Connector {
   }
 
   async setDirectMode(enabled) {
-    const { saveConfig } = require('./config');
+    const { loadConfig: readDiskConfig, saveConfig } = require('./config');
     if (!enabled) this.reloadCredentialsFromDisk();
     if (!enabled && !this.config.refreshToken) throw new Error('请先在电脑端登录账户，再使用服务器模式');
     this.config.directOnly = enabled; this.api.config.directOnly = enabled;
@@ -509,18 +716,23 @@ class Connector {
     const relay = relayEnabled(this.config);
     if (!relay) this.api.serverAbort.abort(); else if (this.api.serverAbort.signal.aborted) this.api.serverAbort = new AbortController();
     // Preserve the newest refresh token when the cloud refreshed concurrently.
-    const current = loadConfig(); saveConfig({ ...current, directOnly: enabled });
+    const current = readDiskConfig(); saveConfig({ ...current, directOnly: enabled });
     if (enabled) { this.relayPhoneSeen = false; this.noteRelayOff(); }
     if (!relay) {
       clearTimeout(this.reconnectTimer); this.reconnectTimer = null;
       clearInterval(this.heartbeat); this.heartbeat = null;
       clearInterval(this.statusHeartbeat); this.statusHeartbeat = null;
+      this.accountSky?.close();
       const socket = this.ws; this.ws = null; socket?.close(1000, 'direct mode');
     } else if (!this.ws) {
       // Entering direct mode with the relay kept as the fallback must not fail
       // the pairing when the relay is unreachable: it is retried in the background.
       if (enabled) await this.connect().catch((error) => { this.noteConnectFailure?.(error); this.scheduleReconnect(); });
       else await this.connect();
+    } else if (!enabled && this.ws?.readyState === WebSocket.OPEN) {
+      this.replayRelayGap?.();
+      this.flushPendingStatusFrames?.();
+      this.republishActiveThreadStatuses?.();
     }
     this.lifecycle = 'running'; this.writeStatus(this.isConnected());
   }
@@ -543,10 +755,13 @@ class Connector {
     if (this.stopping || !this.isConnected() || !this.codex?.request || this.codex.ready === false) return false;
     const result = await this.readCodexUsage();
     if (!result || this.stopping || !this.isConnected()) return false;
-    const signature = JSON.stringify(result);
-    if (!force && signature === this.codexUsageSignature) return false;
+    const now = Date.now();
+    const signature = codexUsageSignature(result);
+    const heartbeatDue = !this.codexUsageEmitAt || now - this.codexUsageEmitAt >= USAGE_HEARTBEAT_MS;
+    if (!force && signature === this.codexUsageSignature && !heartbeatDue) return false;
     if (this.emit('codex.usage', null, result) === false) return false;
     this.codexUsageSignature = signature;
+    this.codexUsageEmitAt = now;
     return true;
   }
 
@@ -579,6 +794,16 @@ class Connector {
   }
 
   async connect() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.stopping || !relayEnabled(this.config)) return;
+    if (this._connectPromise) return this._connectPromise;
+    this._connectPromise = this._connectOnce();
+    try { return await this._connectPromise; }
+    finally { this._connectPromise = null; }
+  }
+
+  async _connectOnce() {
     if (this.stopping || !relayEnabled(this.config)) return;
     let token;
     try { token = await this.api.token(); }
@@ -589,12 +814,30 @@ class Connector {
       if (!isAuthFailure(error) || !this.reloadCredentialsFromDisk()) throw error;
       token = await this.api.token();
     }
+    if (this.stopping || !relayEnabled(this.config)) return;
     this.authFailed = false;
     const url = this.config.serverUrl.replace(/^http/, 'ws') + this.api.webSocketPath();
+    const previous = this.ws;
+    clearInterval(this.heartbeat); this.heartbeat = null;
+    clearInterval(this.statusHeartbeat); this.statusHeartbeat = null;
+    this.replayingEvents = false;
+    this._replayPendingFrames = null;
     // Without a handshake timeout a connect that stalls mid-way never closes,
     // so no reconnect is ever scheduled.
     const ws = this.createWebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 20_000 });
+    this.accountSky?.close();
     this.ws = ws;
+    if (previous && previous !== ws) {
+      try {
+        if (previous.readyState === WebSocket.OPEN && typeof previous.close === 'function') {
+          previous.close(1000, 'reconnecting');
+        } else if (previous.readyState === WebSocket.CONNECTING && typeof previous.terminate === 'function') {
+          previous.terminate();
+        } else if (typeof previous.close === 'function') {
+          previous.close();
+        }
+      } catch {}
+    }
     this.lastSocketActivity = Date.now();
     const connectStartedAt = Date.now();
     // Every handler checks that its socket is still the current one. After a
@@ -630,17 +873,26 @@ class Connector {
     ws.on('message', (raw) => {
       if (ws !== this.ws) return;
       this.lastSocketActivity = Date.now();
-      this.noteRelayFrame(raw.toString());
-      this.onFrame(raw.toString());
+      const text = raw.toString();
+      this.noteRelayFrame(text);
+      if (this.replayingEvents) {
+        this._replayPendingFrames ||= [];
+        if (this._replayPendingFrames.length < 2000) this._replayPendingFrames.push(text);
+        return;
+      }
+      Promise.resolve(this.onFrame(text, { relaySocket: ws })).catch((e) => this.log(e));
     });
     ws.on('close', (code, reason) => {
       if (ws !== this.ws) return;
+      this.accountSky?.close();
       console.log(`[fengzhu-connect] relay disconnected code=${code}${reason?.length ? ` reason=${reason}` : ''}${this.stopping ? ' (stopping)' : ''}`);
+      this.replayingEvents = false;
+      this._replayPendingFrames = null;
       clearInterval(this.heartbeat); this.heartbeat = null;
       clearInterval(this.statusHeartbeat); this.statusHeartbeat = null;
       this.writeStatus(false, this.stopping ? 'draining' : 'offline'); this.scheduleReconnect();
     });
-    ws.on('error', (e) => this.log(e));
+    ws.on('error', (e) => { if (ws !== this.ws) return; this.log(e); });
   }
 
   // Called on every heartbeat tick. The relay answers each ping with a pong, so
@@ -689,6 +941,7 @@ class Connector {
         await this.codex.restart();
         this.codexLastError = null;
         this.codexRecoveryAttempts = 0;
+        this.codexRetryAt = 0;
         this.lifecycle = 'running';
         this.writeStatus(this.ws?.readyState === WebSocket.OPEN, this.lifecycle, { codexRecovery: 'recovered' });
         if (this.ws?.readyState === WebSocket.OPEN && this.config?.deviceName) {
@@ -698,6 +951,7 @@ class Connector {
         return true;
       } catch (error) {
         this.codexLastError = error?.message || String(error);
+        this.codexRetryAt = Date.now() + Math.min(60_000, 5_000 * 2 ** Math.min(this.codexRecoveryAttempts - 1, 4));
         this.lifecycle = 'running';
         this.writeStatus(this.ws?.readyState === WebSocket.OPEN, this.lifecycle, {
           codexReady: false,
@@ -711,11 +965,16 @@ class Connector {
   }
 
   scheduleReconnect() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     if (this.stopping || !relayEnabled(this.config)) return;
     // While the login is expired, retrying fast cannot help; check once a minute
     // so a new sign-in from the desktop console is still picked up quickly.
     const delay = this.authFailed ? AUTH_RETRY_MS : this.reconnectMs;
-    this.reconnectTimer = setTimeout(() => this.connect().catch((e) => { this.noteConnectFailure(e); this.scheduleReconnect(); }), delay);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect().catch((e) => { this.noteConnectFailure(e); this.scheduleReconnect(); });
+    }, delay);
     this.reconnectTimer.unref?.();
     this.reconnectMs = Math.min(30_000, this.reconnectMs * 2);
   }
@@ -733,11 +992,43 @@ class Connector {
     let fresh;
     try { fresh = load(); } catch (error) { this.log(error); return false; }
     if (!fresh?.refreshToken || fresh.refreshToken === this.api?.config?.refreshToken) return false;
+    const prevAccountId = this.config?.accountId;
+    const prevAccountKey = this.config?.accountKey;
+    const prevDeviceId = this.config?.deviceId;
     const picked = {};
     for (const key of ['refreshToken', 'accountId', 'deviceId', 'accountKey', 'protocolVersion', 'serverUrl']) if (fresh[key] !== undefined) picked[key] = fresh[key];
     this.config = { ...this.config, ...picked };
+    if (this.config.accountKey !== prevAccountKey || this.config.deviceId !== prevDeviceId ||
+        this.config.accountId !== prevAccountId) {
+      this.ws?.disableSkydive?.();
+      this.accountSky?.close();
+    }
     this.api.config = { ...this.api.config, ...picked };
     this.api.accessToken = null; this.api.expiresAt = 0;
+    if (picked.accountId && prevAccountId && picked.accountId !== prevAccountId) {
+      this.lastSequence = null;
+      if (this.sequenceFile) { try { fs.rmSync(this.sequenceFile, { force: true }); } catch {} }
+    }
+    if (this.directHistory && (this.config.accountKey !== prevAccountKey || this.config.deviceId !== prevDeviceId)) {
+      if (this.config.accountKey && this.config.accountKey !== prevAccountKey && this.config.configFile) {
+        const prevHistory = this.directHistory;
+        prevHistory.flush?.().catch?.(() => {});
+        const { DirectHistory } = require('./direct-history');
+        const namespace = crypto.createHash('sha256').update(this.config.accountKey).digest('hex').slice(0, 16);
+        const nextHistory = new DirectHistory(path.join(path.dirname(this.config.configFile), 'direct-history', namespace), this.config);
+        nextHistory.onDamage = prevHistory.onDamage;
+        nextHistory.onItemsWritten = prevHistory.onItemsWritten;
+        require('./conversation-search').stopSearch(this.directHistory);
+        this.directHistory = nextHistory;
+        this.api.localHistory = nextHistory;
+        this.threadDigests?.clear?.();
+        this.threadItemDigests?.clear?.();
+        this.historyBackfills?.clear?.();
+        this.historyUploadDigests?.()?.forget?.();
+      } else {
+        this.directHistory.config = this.config;
+      }
+    }
     console.log('[fengzhu-connect] loaded new relay credentials from config.json');
     return true;
   }
@@ -758,8 +1049,12 @@ class Connector {
       }
       return directSent;
     }
+    return this.sendRelay(this.ws, kind, threadId, value, targetDeviceId);
+  }
+
+  sendRelay(socket, kind, threadId, value, targetDeviceId) {
     const id = crypto.randomUUID(); const encrypted = encryptJson(this.config.accountKey, kind, threadId, id, value);
-    this.ws.send(JSON.stringify({ id, kind, threadId: threadId || null, targetDeviceId, createdAt: Date.now(), ...encrypted,
+    socket.send(JSON.stringify({ id, kind, threadId: threadId || null, targetDeviceId, createdAt: Date.now(), ...encrypted,
       ...blobFields(this.config.accountKey, id, value) })); return true;
   }
 
@@ -774,7 +1069,16 @@ class Connector {
     if (kind.startsWith('followup.') && Array.isArray(value?.attachments)) {
       value = { ...value, attachments: publicAttachments(value.attachments) };
     }
-    try { this.sendReceipts?.event(kind, threadId, value); } catch (error) { this.log(error); }
+    try {
+      this.sendReceipts?.event(kind, threadId, value);
+      if (kind === 'followup.failed' || kind === 'followup.queued') {
+        const row = this.sendReceipts?.get?.(value?.id || value?.requestId);
+        if (row?.backend === 'codex' && row.threadId === threadId &&
+            (['started', 'steered', 'cancelled'].includes(row.state) && (kind === 'followup.failed' || value.state !== row.state) ||
+              kind === 'followup.failed' && this.dismissAnsweredCodexFailure(row))) return;
+      }
+    } catch (error) { this.log(error); }
+    try { this.workbenchApi?.onConnectorEmit(kind, threadId, value); } catch {}
     this.send(kind, threadId, value, targetDeviceId);
     // A direct/queued Codex receipt can reach the phone before the slower
     // history uploader has matched the recorded user message. Track that
@@ -790,13 +1094,29 @@ class Connector {
     if (!threadId || !settings) return false;
     this.rolloutSettingsSnapshots ||= new Map();
     const eventAt = Number.isFinite(Number(updatedAt)) && Number(updatedAt) > 0 ? Number(updatedAt) : Date.now();
-    const signature = JSON.stringify(settings);
     const previous = this.rolloutSettingsSnapshots.get(threadId);
     // A full replay walks old records after the live tail has already been
     // published. Do not let those records roll the phone back to an earlier
     // model/mode. Equal settings are also intentionally silent: the timestamp
     // is advanced for ordering, but mobile only needs the latest value.
     if (previous && eventAt < previous.updatedAt) return false;
+    const state = this.threadState?.get(threadId);
+    if (state?.settingsOverrides) {
+      // An original window can change settings after the phone has opened
+      // the chat. Keep the next protocol write aligned with what it displays.
+      for (const [key, override] of Object.entries(state.settingsOverrides)) {
+        if (eventAt >= override.at && settings[key] != null) {
+          state[key] = settings[key];
+          if (key === 'permissionMode') state.nativeCodexPolicy = settings.nativeCodexPolicy;
+        }
+      }
+      if (!state.settingsOverrides.permissionMode && settings.permissionMode) {
+        state.permissionMode = settings.permissionMode;
+        state.nativeCodexPolicy = settings.nativeCodexPolicy;
+      }
+    }
+    settings = effectiveThreadSettings(settings, state, eventAt);
+    const signature = JSON.stringify(settings);
     if (previous && signature === previous.signature) {
       if (eventAt > previous.updatedAt) {
         previous.updatedAt = eventAt;
@@ -805,9 +1125,10 @@ class Connector {
       return false;
     }
     this.rolloutSettingsSnapshots.set(threadId, { updatedAt: eventAt, signature });
+    const { nativeCodexPolicy: internalPolicy, ...displaySettings } = settings;
     this.emit('thread.settings', threadId, {
       threadId,
-      settings,
+      settings: displaySettings,
       updatedAt: eventAt,
       source: 'rollout',
     });
@@ -819,8 +1140,46 @@ class Connector {
     if (frame.type === 'ready') {
       const latestSequence = Number(frame.latestSequence) || 0;
       if (!options.direct) {
-        if (this.lastSequence === null || this.lastSequence > latestSequence) this.saveSequence(latestSequence);
-        else await this.replayEvents();
+        if (this.lastSequence === null || this.lastSequence > latestSequence) {
+          this.saveSequence(latestSequence, { force: true });
+        } else {
+          const replaySocket = this.ws;
+          this.replayingEvents = true;
+          this._replayPendingFrames = [];
+          try {
+            await this.replayEvents();
+          } catch (error) {
+            this.log(error);
+            // Never drain live frames or advance lastSequence past a failed
+            // replay gap; terminate/close the socket so reconnect replays cleanly.
+            if (replaySocket && this.ws === replaySocket) {
+              try {
+                if (typeof replaySocket.terminate === 'function') replaySocket.terminate();
+                else replaySocket.close?.(1011, 'replay failed');
+              } catch {}
+            } else {
+              this.replayingEvents = false;
+              this._replayPendingFrames = null;
+            }
+            return;
+          }
+          if (replaySocket && this.ws !== replaySocket) {
+            this.replayingEvents = false;
+            this._replayPendingFrames = null;
+            return;
+          }
+          this.replayingEvents = false;
+          const pending = this._replayPendingFrames || [];
+          this._replayPendingFrames = null;
+          for (const queued of pending) {
+            try {
+              const parsed = JSON.parse(queued);
+              const seq = Number(parsed?.sequence);
+              if (Number.isSafeInteger(seq) && seq > 0 && seq <= (this.lastSequence || 0)) continue;
+            } catch { /* let onFrame ignore malformed frame */ }
+            try { await this.onFrame(queued, { relaySocket: replaySocket }); } catch (error) { this.log(error); }
+          }
+        }
       }
       const sentAt = Date.now();
       this.emit('connector.online', null, { deviceName: this.config.deviceName, sentAt });
@@ -840,6 +1199,18 @@ class Connector {
     let payload;
     try { payload = decryptJson(options.key || this.config.accountKey, frame); }
     catch (e) { this.log(e); if (!options.direct) this.saveSequence(frame.sequence); return; }
+    if (payload?.action === 'skydive.preview') {
+      const socket = options.relaySocket;
+      const pc = this.config.deviceId;
+      const live = () => socket && socket === this.ws && socket.readyState === WebSocket.OPEN &&
+        !this.stopping && this.config.deviceId === pc;
+      if (options.direct || options.key || !live() || socket.disableSkydive) return;
+      const { AccountSkydive } = require('./skydive-account');
+      this.accountSky ||= new AccountSkydive();
+      return this.accountSky.receive({ socket, pc, frame, payload, reply: value => {
+        if (live()) this.sendRelay(socket, 'file.result', null, value, frame.sourceDeviceId);
+      } });
+    }
     if (frame.kind === 'command' || frame.kind === 'command.control' || frame.kind === 'file.command') {
       const resultKind = frame.kind === 'file.command' ? 'file.result' : 'command.result';
       const requestId = payload.requestId || payload.args?.requestId || frame.id || crypto.randomUUID();
@@ -858,6 +1229,7 @@ class Connector {
         const result = codexSend
           ? await this.receiveCodexSend({ ...payload, requestId }, frame.sourceDeviceId)
           : await this.command(payload, frame.sourceDeviceId);
+        if (payload.action === 'file.read' || payload.action === 'file.historyDetailPart') this.noteFileRead(payload.action, args, result, frame.sourceDeviceId);
         this.emit(resultKind, frame.threadId, { requestId, ok: true, result }, frame.sourceDeviceId);
       }
       catch (e) {
@@ -880,6 +1252,7 @@ class Connector {
     const receipts = this.sendReceipts ||= new SendReceipts();
     const previous = receipts.get(requestId);
     if (previous) {
+      this.log(`codex send ${payload.action} ${String(args?.threadId || '').slice(0, 8)} request=${String(requestId).slice(0, 8)} repeated; earlier ${previous.state}${this.followups?.get?.(requestId) ? ` (queued ${this.followups.get(requestId).state})` : ''}`);
       if (previous.fingerprint !== receipts.fingerprint('codex', args)) throw new Error('请求标识与之前发送的消息不一致');
       if (!['started', 'steered', 'cancelled'].includes(previous.state)) {
         const queued = this.followups?.get?.(requestId);
@@ -909,33 +1282,123 @@ class Connector {
         else if (result?.accepted === false) state = 'uncertain';
         receipts.update(requestId, { state });
       }
+      // Where each phone message went, so a message the phone shows as still
+      // sending can be traced (no text, ids only).
+      this.log(`codex send ${payload.action} ${String(args?.threadId || '').slice(0, 8)} request=${String(requestId).slice(0, 8)} -> ${row.state}${result?.item?.state ? ` (${result.item.state})` : ''}${result?.reason || result?.item?.reason ? `: ${result.reason || result.item.reason}` : ''}`);
+      if (row.state === 'cancelled' || this.dismissAnsweredCodexFailure(row) ||
+          ['started', 'steered'].includes(row.state) && (result?.failed || result?.uncertain || result?.queued || result?.deferred || result?.accepted === false)) {
+        return { ...receipts.result(row), requestId };
+      }
       return result;
     } catch (error) {
       if (!['started', 'steered', 'cancelled'].includes(row.state)) receipts.update(requestId, {
         state: error.delivery === 'not_sent' ? 'failed' : 'uncertain', reason: phoneErrorText(error.message, error.code),
       });
+      if (['started', 'steered', 'cancelled'].includes(row.state) || this.dismissAnsweredCodexFailure(row)) return { ...receipts.result(row), requestId };
       throw error;
     }
   }
 
   async replayEvents() {
     let page;
+    let cursor = this.lastSequence || 0;
     do {
-      page = await this.api.request(`${this.api.path('/events')}?after=${this.lastSequence || 0}&limit=500`);
-      for (const frame of page.items || []) await this.onFrame(JSON.stringify(frame));
+      page = await this.api.request(`${this.api.path('/events')}?after=${cursor}&limit=500`);
+      const items = page.items || [];
+      let nextCursor = cursor;
+      for (const frame of items) {
+        await this.onFrame(JSON.stringify(frame));
+        const seq = Number(frame?.sequence);
+        if (Number.isSafeInteger(seq) && seq > nextCursor) nextCursor = seq;
+      }
+      if (nextCursor <= cursor) break;
+      cursor = nextCursor;
     } while ((page.items || []).length === 500);
+  }
+
+  phoneShellRunner() {
+    if (!this.phoneShell) {
+      const { PhoneShell } = require('./phone-shell');
+      const home = process.env.NODE_TEST_CONTEXT && !this.phoneShellHome ? fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-shell-')) : (this.phoneShellHome || require('./config').home);
+      this.phoneShell = new PhoneShell({ home, workspace: this.config?.workspace || null, log: (line) => console.log(`[fengzhu-connect] ${line}`) });
+    }
+    return this.phoneShell;
+  }
+
+  codexBackgroundOnly(threadId, requestedMode) {
+    return requestedMode === 'background' ||
+      this.workbenchApi?.effectiveDriverMode?.('codex', undefined, threadId) === 'background';
   }
 
   async command(payload, sourceDeviceId = null) {
     const threadId = payload.args?.threadId;
+    // Antigravity follows the unified foreground/background preference for all
+    // conversations; queued phone commands inherit changes until they drain.
+    if (this.workbenchApi?.effectiveDriverMode && !['foreground', 'background'].includes(payload.args?.driverMode) &&
+        ['thread.new', 'thread.newWithTurn', 'turn.start', 'turn.steer', 'followup.enqueue', 'settings.get', 'thread.settings.read', 'settings.set', 'thread.rename', 'antigravity.models.list'].includes(payload.action)) {
+      const backend = payload.args?.backend || (payload.action === 'antigravity.models.list' ? 'antigravity' : this.threadBackendId(threadId));
+      if (backend === 'antigravity') {
+        const driverMode = this.workbenchApi.effectiveDriverMode(backend, undefined, threadId);
+        const inheritQueue = ['turn.start', 'turn.steer', 'followup.enqueue'].includes(payload.action);
+        payload = { ...payload, args: { ...payload.args, driverMode, ...(inheritQueue ? { _inheritAntigravityQueueDriver: true } : {}) } };
+      }
+    }
+    if (threadId && ['turn.start', 'turn.steer', 'turn.stop', 'followup.enqueue', 'settings.set', 'codex.question.skip', 'claude.desktop.answer', 'thread.ownership.claim'].includes(payload.action) &&
+        (payload.args.backend || this.threadBackendId(threadId)) === 'codex' &&
+        this.codexBackgroundOnly(threadId, payload.args.driverMode)) {
+      payload = { ...payload, args: { ...payload.args, driverMode: 'background' } };
+    }
+    if (payload.action === 'followup.dismissFailed') {
+      const row = this.sendReceipts?.get(payload.args?.id);
+      if (!threadId || !payload.args?.id) return { dismissed: false };
+      if (row) return { dismissed: row.threadId === threadId && row.backend === 'codex' &&
+        (row.state === 'cancelled' || this.dismissFailedCodexReceipt(row)) };
+      // Older Codex queues may predate send receipts. Only the matching,
+      // terminal local row may be removed, without touching a desktop window.
+      const item = this.followups?.get?.(payload.args.id);
+      if (item?.threadId !== threadId || item.state !== 'failed') return { dismissed: false };
+      this.releaseFollowupAttachments(item);
+      this.followups.remove(item.id);
+      this.emit('followup.cancelled', threadId, { id: item.id, requestId: item.requestId });
+      return { dismissed: true };
+    }
+    // Phone command line: connector-owned, gated by the desktop's switch and
+    // per-phone allow list against the authenticated sender (phone-shell.js).
+    if (/^shell\./.test(payload.action || '')) return this.phoneShellRunner().handle(payload.action, payload.args || {}, sourceDeviceId);
+    // Each phone says on connect whether it can load images kept on this
+    // computer; rows carry references only once every phone can.
+    if (payload.action === 'capabilities' && sourceDeviceId && this.imageRefPhones?.note(sourceDeviceId, payload.args?.imageRefs === true)) {
+      this.log(`history images ${this.imageRefPhones.enabled() ? 'kept on this computer' : 'inline'} (phones: ${this.imageRefPhones.recent().map(([id, phone]) => `${id.slice(0, 8)}=${phone.ok ? 'yes' : 'no'}`).join(', ')})`);
+    }
+    if (payload.action === 'history.image') {
+      const chunk = this.historyImages.read(payload.args?.ref, payload.args?.offset, payload.args?.size);
+      if (chunk.offset === 0) console.log(`[fengzhu-connect] history image ${String(chunk.ref).slice(0, 8)} ${(chunk.bytes / 1048576).toFixed(2)} MB to ${String(sourceDeviceId || '?').slice(0, 8)}`);
+      return chunk;
+    }
+    if (payload.action === 'codex.question.skip' && threadId && this.threadBackendId(threadId) === 'codex') {
+      if (payload.args.driverMode === 'background') throw desktopQuestionInBackgroundError();
+      return this.withCodexDesktopWindowLock(() => this.submitSkippedQuestions(threadId, payload.args.rows));
+    }
     // Existing phones use the Claude desktop-answer command for all waiting
-    // cards. Route a Codex card to its original Desktop question, not Claude.
+    // cards. Route a Codex card to its original Desktop question or approval, not Claude.
     if (payload.action === 'claude.desktop.answer' && threadId && this.threadBackendId(threadId) === 'codex') {
+      const isCodexDesktopApproval = String(payload.args?.requestId || '').startsWith('codex-ap:')
+        || Boolean(this.desktopApprovalPrompts?.has(threadId) && payload.args?.choice && !payload.args?.answers);
+      if (payload.args.driverMode === 'background' && !isCodexDesktopApproval) throw desktopQuestionInBackgroundError();
       return this.answerCodexOnDesktop(threadId, payload.args);
     }
     // Local history details belong to the connector for every backend. These
     // reads are independent of an agent's running turn and writer lock.
     if (payload.action === 'history.details' || payload.action === 'file.historyDetailPart') return this.executeCommand(payload);
+    if (payload.action === 'file.historySearch') {
+      return require('./conversation-search').searchConversations(this, payload.args, sourceDeviceId);
+    }
+    if (payload.action === 'file.workbench') {
+      if (!this.workbenchApi || !sourceDeviceId) throw new Error('这台电脑尚未启用协作工作台');
+      this.mobileWorkbench ||= new (require('./mobile-workbench').MobileWorkbench)(this.workbenchApi);
+      return this.mobileWorkbench.handle(sourceDeviceId, payload.args || {});
+    }
+    if (payload.action === 'usage.dashboard') return this.readUsageDashboard(payload.args);
     if (payload.action === 'thread.usage.read') return this.readConversationUsage(threadId, sourceDeviceId, payload.args?.historyFrom, payload.args?.periods);
     const hasAttachments = Array.isArray(payload.args?.attachments) && payload.args.attachments.length > 0;
     const queueDispatch = Boolean(payload.args?._queueDispatch);
@@ -944,28 +1407,37 @@ class Connector {
     // path focuses the Codex window while attaching a file.  Resolve and
     // validate the opaque attachment ids once, then use the background
     // app-server when this task is idle or queue durably when it is owned.
-    if (hasAttachments && threadId) {
-      payload = { ...payload, args: { ...(payload.args || {}), attachments: this.resolveAttachments(threadId, payload.args.attachments) } };
-    }
+    // Resolve attachments lazily so idempotent replay checks (deliverOnce,
+    // antigravityCommand, followups.get) succeed even after the first delivery
+    // has already released the attachment from attachmentStore.
+    const resolvePayloadAttachments = (current = payload) => (Array.isArray(current.args?.attachments) && current.args.attachments.length > 0 && threadId && current.args.attachments.some((a) => !a?.path)
+      ? { ...current, args: { ...(current.args || {}), attachments: this.resolveAttachments(threadId, current.args.attachments) } }
+      : current);
     // Pi sessions live in PI WEB; everything about them goes there.
     // File browsing and uploads are the connector's own, whatever agent the
     // thread runs on (a Pi image upload used to be refused as a Pi command).
     const connectorOwn = /^file\./.test(payload.action || '');
     if (this.pi && !connectorOwn && ((threadId && this.piThreads?.has(threadId)) || /^pi\./.test(payload.action || '') ||
-      (payload.args?.backend === 'pi' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, () => this.piCommand(payload), 'pi');
+      (payload.args?.backend === 'pi' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, (resolved) => this.piCommand(resolved), 'pi');
     // DeepSeek Harness phone and desktop share the same live Host sessions; the
     // bridge plugin publishes that Host API, so no second DSH process is started.
     if (!connectorOwn && this.dsh && this.dshThreads && ((threadId && this.dshThreads.has(threadId)) || /^dsh\./.test(payload.action || '') ||
-      (payload.args?.backend === 'dsh' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, () => this.dshCommand(payload), 'dsh');
+      (payload.args?.backend === 'dsh' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, (resolved) => this.dshCommand(resolved), 'dsh');
     // Hermes Agent: reads come from its session store, writes go through `hermes acp`.
     if (!connectorOwn && this.hermesTransport && this.hermesThreads && ((threadId && this.hermesThreads.has(threadId)) || /^hermes\./.test(payload.action || '') ||
-      (payload.args?.backend === 'hermes' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, () => this.hermesCommand(payload), 'hermes');
+      (payload.args?.backend === 'hermes' && /^thread\.new/.test(payload.action || '')))) return this.deliverOnce(payload, (resolved) => this.hermesCommand(resolved), 'hermes');
     // Antigravity records its send receipts durably, including uncertain
     // window actions, so replays also remain safe across connector restarts.
-    if (threadId && !connectorOwn && this.antigravityThreads?.has(threadId)) return this.antigravityCommand(payload);
+    if (!connectorOwn && this.antigravityThreads && (
+      (threadId && this.antigravityThreads.has(threadId)) ||
+      /^antigravity\.(models|projects)\./.test(payload.action || '') ||
+      (payload.args?.backend === 'antigravity' && /^thread\.new/.test(payload.action || ''))
+    )) return this.antigravityCommand(payload);
+    // A missing provider must not fall through to Codex's queue or window.
+    assertCodexOrClaudeFallback(payload.action, payload.args?.backend || (threadId && this.threadBackendId(threadId)));
     if (threadId && CLAUDE_QUEUE_ACTIONS.has(payload.action) && this.threadBackendId(threadId) === 'claude') {
       this.wireClaudeBackend();
-      return this.claudeQueueCommand(payload);
+      return this.deliverOnce(payload, (resolved) => this.claudeQueueCommandOnce(resolved), 'claude');
     }
     const requestId = payload.requestId || payload.args?.requestId;
     const existingTransaction = requestId && this.followups?.get?.(requestId);
@@ -980,6 +1452,7 @@ class Connector {
         return { accepted: existingTransaction.state !== 'failed', queued: true, duplicate: true, requestId, item: publicItem(existingTransaction) };
       }
     }
+    payload = resolvePayloadAttachments();
     // _queueDispatch is connector-internal and must never be forwarded to the
     // app-server command payload.  It only bypasses the outer idempotency
     // guard for the original durable queue item.
@@ -996,9 +1469,15 @@ class Connector {
     const desktopTurnActive = threadId ? this.desktopTurnIsActive(threadId, desktopStatus) : false;
     if (payload.action === 'followup.list') return { items: this.phoneQueueItems(threadId || null) };
     if (payload.action === 'followup.cancel') return this.cancelFollowup(payload.args?.id, sourceDeviceId, threadId);
-    if (payload.action === 'followup.steer') return this.steerFollowup(payload.args?.id, sourceDeviceId, threadId);
+    if (payload.action === 'followup.steer') {
+      if (payload.args?.sendViaWindowOnce === true) return this.sendWriterBlockedItemViaWindow(payload.args.id, sourceDeviceId, threadId, payload.args.driverMode);
+      return this.steerFollowup(payload.args?.id, sourceDeviceId, threadId);
+    }
     if (payload.action === 'followup.steer_all') return this.steerAllFollowups(threadId, payload.args?.ids, sourceDeviceId);
     if (payload.action === 'followup.enqueue') return this.enqueueFollowup(payload, sourceDeviceId, 'queue');
+    if (threadId && payload.args.driverMode === 'background' && ['turn.start', 'turn.steer'].includes(payload.action)) {
+      return this.enqueueFollowup(payload, sourceDeviceId, 'queue');
+    }
     if (payload.action === 'turn.steer' && threadId && !this.isBridgeOwnedThread(threadId) &&
         !(await this.confirmCodexHostThread(threadId))) {
       if (hasAttachments) return this.enqueueFollowup({ ...payload, action: 'turn.start' }, sourceDeviceId, 'queue');
@@ -1109,7 +1588,7 @@ class Connector {
       this.log(new Error(`Loading Codex task ${payload.args.threadId}`));
       try {
         if (hasAttachments) await this.resumeThreadForBackground(payload.args);
-        else await this.codex.request('thread/resume', { threadId: payload.args.threadId, excludeTurns: true }, 15_000);
+        else await this.resumeOriginalCodexThread(payload.args.threadId, 15_000);
       } catch (resumeError) {
         if (isDesktopWriterBusyError(resumeError)) {
           this.markDesktopThread(threadId, resumeError.message || 'Codex Desktop 持有当前任务写入权');
@@ -1360,10 +1839,10 @@ class Connector {
   }
 
   async probeDesktopThread(threadId, title) {
-    // The desktop adapter is a Windows program. Elsewhere there is no Codex
-    // Desktop to hand to: report it absent, so the connector's own app-server
-    // takes the message instead of retrying a probe that cannot run.
-    if (process.platform !== 'win32') throw Object.assign(new Error('Codex Desktop was not found'), { code: 'desktop_not_ready' });
+    // Desktop UI adapters exist on Windows (UI Automation) and macOS (AXUIElement).
+    // Elsewhere there is no Codex Desktop to hand to: report it absent, so the
+    // connector's own app-server takes the message instead of retrying.
+    if (process.platform !== 'win32' && process.platform !== 'darwin') throw Object.assign(new Error('Codex Desktop was not found'), { code: 'desktop_not_ready' });
     try { return await this.desktopAdapter.probe(threadId, title); }
     catch (error) {
       // The native adapter reports these positive presence observations as
@@ -1419,6 +1898,7 @@ class Connector {
       // answer. Preserve that intent across queue fallback, but never change
       // an explicit user request to queue an ordinary message.
       mode, queueRequested: payload.action === 'followup.enqueue',
+      ...(args.driverMode === 'background' ? { driverMode: 'background', turnId: args.turnId || null } : {}),
       steerRequested: payload.action === 'turn.steer' || payload.action === 'turn.start' && isCodexQuestionReply(displayText),
       sourceDeviceId, state: 'pending', createdAt: Date.now(), attempts: 0, rolloutOffset: this.currentRolloutOffset(args.threadId),
       blocking: payload.action === 'followup.enqueue' || this.followupBlocking(args.threadId) });
@@ -1434,30 +1914,31 @@ class Connector {
       if (!dispatched) return { queued: false, accepted: true, delivered: true, requestId };
       item = dispatched;
     }
-    if (item.state === 'started' && (item.mode === 'steer' || item.desktopWindowSent)) return { accepted: true, queued: false, ...(item.mode === 'steer' ? { steered: true } : {}), requestId };
+    if (item.state === 'started' && (item.driverMode === 'background' || item.mode === 'steer' || item.desktopWindowSent)) return { accepted: true, queued: false, ...(item.mode === 'steer' ? { steered: true } : {}), requestId };
     if (item.state === 'uncertain') return { accepted: false, uncertain: true, queued: true, requestId, item: publicItem(item) };
     if (item.state === 'failed') return { accepted: false, failed: true, requestId, item: publicItem(item) };
     if (item.steerRequested && item.reason) return { accepted: false, deferred: true, queued: true, requestId, item: publicItem(item) };
     return { queued: true, item: publicItem(item), position: this.followups.list(args.threadId).findIndex((value) => value.id === item.id) + 1 };
   }
 
-  async executeQueuedBackgroundTurn(item) {
+  async executeQueuedBackgroundTurn(item, send = request => this.executeSerializedCommand(request)) {
     const request = { action: item.steerRequested ? 'turn.steer' : 'turn.start', args: {
       _queueDispatch: true,
       requestId: item.requestId, threadId: item.threadId, title: item.title || null, text: item.displayText ?? item.text,
+      ...(item.turnId ? { turnId: item.turnId } : {}),
       attachments: item.attachments || [], cwd: item.cwd || undefined, model: item.model || undefined,
       effort: item.effort || undefined, serviceTier: item.serviceTier || undefined,
       permissionMode: item.permissionMode || undefined,
     } };
     const execute = async () => {
-      try { return await this.executeSerializedCommand(request); }
+      try { return await send(request); }
       catch (error) {
         // A historical async question or a racing turn completion has no
         // turn left to steer. A definite no-active-turn rejection is safe to
         // start once; uncertain writes must never be replayed.
         if (!item.steerRequested || error.delivery === 'uncertain' ||
             !/No active turn is available|no active turn|not running/i.test(String(error.message))) throw error;
-        return this.executeSerializedCommand({ ...request, action: 'turn.start' });
+        return send({ ...request, action: 'turn.start' });
       }
     };
     try {
@@ -1467,7 +1948,10 @@ class Connector {
       // A task created from the phone may not be loaded by the connector's
       // fresh app-server after a restart. Resume it through the same
       // background protocol, then retry the exact idempotent request.
-      await this.resumeThreadForBackground(item);
+      if (item.driverMode === 'background') {
+        // Preserve the native thread's configuration when resuming an existing chat.
+        await this.resumeOriginalCodexThread(item.threadId, 30_000);
+      } else await this.resumeThreadForBackground(item);
       return execute();
     }
   }
@@ -1523,8 +2007,211 @@ class Connector {
     return false;
   }
 
+  // The owning Codex app-server drains the same thread's persistent queue,
+  // including submissions from another process. queue/add is not idempotent.
+  async queueForCodexOwner(item) {
+    if (!this.followups.update(item.id, { state: 'dispatching', deliveryPhase: 'codex_queue', queueTransport: 'codex' })) return null;
+    let result;
+    try {
+      result = await this.enqueueCodexThreadQueue(item);
+    } catch (error) {
+      const unknown = error.delivery !== 'not_sent';
+      const unsupported = !unknown && /method not found|unknown method|not supported|unsupported/i.test(error.message);
+      const recovering = isCodexUnavailableBeforeSend(error);
+      const state = unknown ? 'uncertain' : unsupported || recovering ? 'pending' : 'failed';
+      const retryAt = recovering ? Date.now() + 3000 : unsupported ? Date.now() + 30_000 : null;
+      const row = this.followups.update(item.id, { state, blocking: true, waitingForCodexWriter: unsupported,
+        reason: unknown ? '正在核对原对话的队列回执，避免重复发送' : unsupported ? '此版本的 Codex 不支持后台排队，释放原对话后会继续发送' : followupRetryReason(error),
+        nextRetryAt: retryAt, ...(recovering ? { writerProbeAfter: retryAt, deliveryPhase: 'probe' } : {}) });
+      if (row) this.emit(state === 'pending' ? 'followup.queued' : 'followup.failed', item.threadId, publicItem(row), item.sourceDeviceId);
+      return row;
+    }
+    const row = this.followups.update(item.id, { state: 'desktop_queued', queueTransport: 'codex',
+      codexQueueId: result.queuedSubmission.id, waitingForCodexWriter: false, reason: null, blocking: true,
+      writerProbeAfter: Date.now() + 30_000, nextRetryAt: null });
+    if (row) this.emit('followup.queued', item.threadId, publicItem(row), item.sourceDeviceId);
+    return row;
+  }
+
+  // Async question answers are user inputs identified by the original call, unlike
+  // approval RPCs. An idle host can unload the thread after asking the question.
+  async sendBackgroundQuestion(item, beforeWrite) {
+    const { threadId } = item;
+    const text = item.displayText ?? item.text;
+    const replies = parseAsyncAnswers(text);
+    const file = this.rolloutFilesByThread?.get(threadId) || localCodexThread(threadId).path;
+    const rejected = message => Object.assign(new Error(message), { delivery: 'not_sent' });
+    if (!replies || !file || item.attachments?.length) throw rejected('无法核对这组提问，请刷新对话后重新选择。');
+    const key = crypto.createHash('sha256').update(JSON.stringify(['background-answer', threadId, replies[0].callId])).digest('hex');
+    const signature = crypto.createHash('sha256').update(JSON.stringify(replies)).digest('hex');
+    const store = this.questionReceipts();
+    const prior = store.get(key);
+    if (prior && prior.state !== 'failed') {
+      if (prior.signature === signature && (prior.state === 'started' || nativeAsyncAnswerAfter(file, prior.offset, replies))) {
+        store.update(key, { state: 'started' });
+        return { duplicate: true };
+      }
+      throw Object.assign(new Error(prior.state === 'started' ? '这组提问已有回答，请刷新对话。' :
+        '上次回答尚未取得回执，请先查看原对话。'), { delivery: prior.state === 'started' ? 'not_sent' : 'uncertain' });
+    }
+    const target = () => {
+      const evidence = readRolloutEvidence(file, 16 * 1024 * 1024);
+      const call = pendingAsyncCall(replies, evidence);
+      if (!call?.turnId) throw rejected('这组提问已更新、已有回答，或缺少原始记录。请刷新对话后再选择。');
+      return { id: call.turnId, running: evidence.status === 'running', offset: evidence.size };
+    };
+    const send = async () => {
+      const turn = target();
+      let attempted = false;
+      const action = turn.running ? 'turn.steer' : 'turn.start';
+      try {
+        const result = await this.executeCommand({ action, args: { threadId, text, requestId: item.requestId, turnId: turn.id } }, { beforeWrite: () => {
+          const current = target();
+          if (current.id !== turn.id || current.running !== turn.running) throw rejected('提问状态刚刚变化，请刷新后再选择。');
+          beforeWrite(current.offset);
+          if (!store.get(key)) store.begin(key, 'codex-question', { threadId });
+          store.update(key, { state: 'dispatching', signature, offset: current.offset, steered: turn.running });
+          attempted = true;
+        } });
+        if (!result || (!turn.running && !result.turn?.id && !result.id)) throw Object.assign(new Error('后台未返回回答回执'), { delivery: 'uncertain' });
+        store.update(key, { state: 'started' });
+        return { steered: turn.running };
+      } catch (error) {
+        if (attempted) store.update(key, { state: error.delivery === 'not_sent' ? 'failed' : 'uncertain' });
+        throw error;
+      }
+    };
+    try { return await send(); } catch (error) {
+      if (error.delivery === 'uncertain' || !isThreadNotFoundError(error)) throw error;
+      const resumed = await this.resumeOriginalCodexThread(threadId, 30_000);
+      if (resumed?.thread?.id !== threadId) throw rejected('后台未确认原对话，请稍后重试。');
+      return send();
+    }
+  }
+
+  // The caller holds the thread's turn lock across ownership, resume and write.
+  async dispatchCodexBackgroundFollowup(id) {
+    const item = this.followups.get(id);
+    if (!item || item.state !== 'pending') return item || null;
+    const { threadId, sourceDeviceId } = item;
+    const wait = (reason, writerBlocked = false) => {
+      const changed = item.state !== 'pending' || item.reason !== reason || Boolean(item.waitingForCodexWriter) !== writerBlocked;
+      const pending = this.followups.update(id, { state: 'pending', blocking: true, reason, waitingForCodexWriter: writerBlocked, nextRetryAt: Date.now() + 3000 });
+      if (changed && pending) this.emit('followup.queued', threadId, publicItem(pending), sourceDeviceId);
+      return pending;
+    };
+    const status = this.desktopStatuses?.get(threadId);
+    const question = isCodexQuestionReply(item.displayText || item.text);
+    // An answer to a question cannot wait for the window to let go: the turn
+    // that asked may run for a long time (reported 2026-12-10). In background
+    // mode too it goes through the window's question panel, once; the panel
+    // path checks the question and its options before touching anything.
+    const answerInWindow = async () => {
+      const current = this.followups.get(id);
+      if (!current) return null;
+      if (!this.codexDesktopAnswer || current.windowAnswerTried) return wait('电脑上的 Codex 窗口正在运行这条对话。等它结束，或直接在电脑上回答。');
+      this.followups.update(id, { windowAnswerTried: true });
+      this.log?.(`Codex background answer via window ${String(threadId).slice(0, 8)} request=${current.requestId}`);
+      await this.withCodexDesktopWindowLock(() => this.answerNativeAsyncFollowup(this.followups.get(id) || current, sourceDeviceId, { retainReceipt: true, allowWindow: true }));
+      return this.followups.get(id) || null;
+    };
+    // A setting changed on the phone cannot reach a thread the window holds,
+    // and the window may hold it for as long as Codex stays open. The message
+    // goes into the window's own queue anyway; the setting stays pending and
+    // applies once the window lets go. Holding the message for the setting
+    // stranded it for hours (user 2026-12-16, "手机端的 codex 信息发不出去").
+    const foreignWriter = () => question ? answerInWindow() :
+      item.steerRequested
+      ? wait('原 Codex 窗口持有对话，释放后会引导当前任务。', true) : this.queueForCodexOwner(item);
+    const live = isLiveThreadStatus(status) || this.desktopTurnIsActive(threadId);
+    const owned = !question && (this.isBridgeOwnedThread(threadId) || ((live || item.steerRequested) && await this.confirmCodexHostThread(threadId)));
+    if (this.followups.get(id)?.state !== 'pending') return this.followups.get(id) || null;
+    if (!question && !owned && live) {
+      // Rollout status may still say "running" after the other process exits.
+      // Resume can acquire a released writer, but cannot displace a live one.
+      const reason = '这条对话正在另一个 Codex 窗口运行。释放对话后会自动后台发送。';
+      if (Date.now() < (item.writerProbeAfter || 0)) return wait(reason, true);
+      this.followups.update(id, { writerProbeAfter: Date.now() + 30_000 });
+      try {
+        const result = await this.resumeOriginalCodexThread(threadId, 5000);
+        if (result?.thread?.id !== threadId || result.thread.status?.type !== 'idle') return wait(reason, true);
+      } catch (error) {
+        if (!this.followups.get(id)) return null;
+        return isDesktopWriterBusyError(error) ? foreignWriter() : wait(reason, true);
+      }
+      if (this.followups.get(id)?.state !== 'pending') return this.followups.get(id) || null;
+    }
+    if (owned && !item.steerRequested && (live || this.threadState.get(threadId)?.activeTurnId)) {
+      return wait('等当前这一轮结束后发送');
+    }
+    this.followups.update(id, { state: 'dispatching', deliveryPhase: 'probe', attempts: (item.attempts || 0) + 1, lastAttemptAt: Date.now() });
+    let wrote = false;
+    let steered = false;
+    try {
+      if (!question && !item.steerRequested && this.threadState.get(threadId)?.pendingDesktopSettings) {
+        await this.applyPendingDesktopSettings(item);
+      }
+      if (question) {
+        const answer = await this.sendBackgroundQuestion(item, offset => {
+          if (!this.followups.get(id)) throw Object.assign(new Error('待发回答已取消'), { delivery: 'not_sent' });
+          wrote = true;
+          this.followups.update(id, { nativeAsync: true, rolloutOffset: offset, deliveryPhase: 'write' });
+        });
+        if (answer.duplicate) {
+          this.followups.remove(id);
+          this.emit('followup.started', threadId, { ...publicItem(item), state: 'started', duplicate: true, blocking: false }, sourceDeviceId);
+          return null;
+        }
+        steered = answer.steered;
+      } else await this.executeQueuedBackgroundTurn(item, async (request) => {
+        try {
+          return await this.executeCommand(request, { beforeWrite: () => {
+            if (!this.followups.get(id)) throw new Error('待发消息已取消');
+            wrote = true;
+            steered = request.action === 'turn.steer';
+            this.followups.update(id, { deliveryPhase: 'write' });
+          } });
+        } catch (error) {
+          // A rejected write followed by a resume timeout has not delivered any input.
+          if (error.delivery === 'not_sent' || isThreadNotFoundError(error)) {
+            wrote = false;
+            this.followups.update(id, { deliveryPhase: 'probe' });
+          }
+          throw error;
+        }
+      });
+      const started = this.followups.update(id, { state: 'started', ...(steered ? { mode: 'steer' } : {}),
+        startedAt: Date.now(), steerRequested: false, blocking: false, reason: null, nextRetryAt: null });
+      if (started) this.emit(steered ? 'steer.accepted' : 'followup.started', threadId,
+        { ...publicItem(started), startedAt: started.startedAt, ...(steered ? { queuedItemId: id } : {}) }, sourceDeviceId);
+      return started;
+    } catch (error) {
+      if (!this.followups.get(id)) return null;
+      const uncertain = (wrote || question) && error.delivery === 'uncertain';
+      if (!uncertain && isDesktopWriterBusyError(error)) {
+        this.markDesktopThread(threadId, '其他 Codex 进程持有当前任务写入权');
+        return foreignWriter();
+      }
+      if (!uncertain && (isCodexUnavailableBeforeSend(error) ||
+          isBackgroundSettingsRetryableError(error) && !isThreadNotFoundError(error))) return wait(followupRetryReason(error));
+      const failed = this.followups.update(id, { state: uncertain ? 'uncertain' : 'failed', blocking: true,
+        reason: uncertain ? '后台发送回执未确认，正在核对对话；不会自动重发' : String(error.message || error), nextRetryAt: null });
+      if (failed) this.emit('followup.failed', threadId, { ...publicItem(failed), needsConfirmation: uncertain }, sourceDeviceId);
+      return failed;
+    }
+  }
+
   async dispatchFollowup(item) {
     if (!item?.id || !this.followups?.update) return null;
+    if (this.codexBackgroundOnly(item.threadId, item.driverMode)) {
+      return this.withThreadTurnLock(item.threadId, () => {
+        const current = this.followups.get(item.id);
+        if (current?.state === 'pending' && current.driverMode !== 'background') {
+          this.followups.update(item.id, { driverMode: 'background', windowQueueRequested: false });
+        }
+        return this.dispatchCodexBackgroundFollowup(item.id);
+      });
+    }
     // Small protocol test doubles and older embedded stores only expose
     // `update`; when `get` exists it is the authoritative removal check.
     const present = () => typeof this.followups.get !== 'function' || Boolean(this.followups.get(item.id));
@@ -1536,6 +2223,8 @@ class Connector {
     const current = this.followups.get?.(item.id);
     if (this.followups.get && !current) return null;
     if (current?.state && current.state !== 'pending') return current;
+    item = current || item;
+    if (this.codexBackgroundOnly(item.threadId, item.driverMode)) return this.dispatchFollowup(item);
     const state = this.threadState?.get(item.threadId) || {};
     const pendingSettings = item.steerRequested ? null : state.pendingDesktopSettings;
     const blocking = item.queueRequested === true || this.followupBlocking(item.threadId);
@@ -1587,9 +2276,10 @@ class Connector {
         // are still never sent through this fallback because it would open a
         // foreground file picker.
         desktopOwnsThread = true;
-      } else if (item.mode === 'queue' && this.desktopAdapter?.probe) {
+      } else if (item.mode === 'queue' && this.desktopAdapter?.probe && this.codexDesktopUiDriven()) {
         try {
           const probe = await this.probeDesktopThread(item.threadId, item.title);
+          if (this.codexBackgroundOnly(item.threadId)) return this.retainBackgroundQueue(item, item.sourceDeviceId).item;
           desktopOwnsThread = probe?.code === 'task_active';
           if (!desktopOwnsThread && isDesktopPresentProbe(probe)) {
             enterPhase('desktop_open');
@@ -1643,6 +2333,7 @@ class Connector {
         enterPhase('background');
         await this.executeQueuedBackgroundTurn(item);
       } else {
+        if (this.codexBackgroundOnly(item.threadId)) return this.retainBackgroundQueue(item, item.sourceDeviceId).item;
         enterPhase('desktop_dispatch');
         await this.desktopAdapter.dispatch(item);
       }
@@ -1657,6 +2348,10 @@ class Connector {
       if (!accepted) return null;
       this.emit('followup.queued', item.threadId, publicItem(accepted), item.sourceDeviceId);
       if (steered) this.emit('steer.accepted', item.threadId, { requestId: item.requestId, queuedItemId: item.id }, item.sourceDeviceId);
+      if (desktopOwnsThread && accepted.steerRequested) {
+        await this.steerFollowup(item.id, item.sourceDeviceId, item.threadId, { retainReceipt: true });
+        return this.followups.get?.(item.id) || accepted;
+      }
       return accepted;
     } catch (error) {
       if (isDesktopWriterBusyError(error)) {
@@ -1733,30 +2428,48 @@ class Connector {
     }
   }
 
+  resumeOriginalCodexThread(threadId, timeoutMs, permissionUpdate) {
+    const state = this.restoredCodexSettings(threadId);
+    let policy = state.nativeCodexPolicy;
+    let chosen = permissionUpdate;
+    if (!chosen?.sandboxPolicy && !policy && state.settingsOverrides?.permissionMode) {
+      chosen = threadSettingsUpdateParams(threadId, {}, { permissionMode: state.permissionMode });
+    }
+    if (chosen?.sandboxPolicy) {
+      policy = nativeCodexPolicy(chosen, chosen.sandboxPolicy, false, chosen.sandboxPolicy.type === 'dangerFullAccess', chosen.approvalPolicy);
+    } else if (!policy) {
+      policy = this.readThreadSettings?.(threadId)?.nativeCodexPolicy;
+    }
+    return this.codex.request('thread/resume', { threadId, excludeTurns: true, ...nativePermissionParams(policy, true) }, timeoutMs);
+  }
+
   async resumeThreadForBackground(args = {}) {
     const threadId = args.threadId;
     if (!threadId) throw new Error('缺少任务标识，无法恢复任务');
-    const state = this.threadState?.get(threadId) || {};
+    const state = this.restoredCodexSettings(threadId);
     const mode = args.permissionMode || args.mode || state.permissionMode || state.mode || 'manual';
+    const original = !args.permissionMode && !args.mode && (state.permissionMode
+      ? state.nativeCodexPolicy : this.readThreadSettings?.(threadId)?.nativeCodexPolicy);
     const params = {
       threadId,
       excludeTurns: true,
       // An existing task keeps its own directory; never impose the connector's.
       ...(args.cwd || state.cwd ? { cwd: args.cwd || state.cwd } : {}),
-      approvalPolicy: mode === 'yolo' ? 'never' : 'untrusted',
-      sandbox: mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
+      ...(original ? nativePermissionParams(original, true)
+        : { approvalPolicy: mode === 'yolo' ? 'never' : mode === 'auto' ? 'on-request' : 'untrusted',
+            sandbox: mode === 'yolo' ? 'danger-full-access' : 'workspace-write' }),
     };
     const model = args.model || state.model;
     if (model) params.model = model;
     const effort = args.effort || state.effort;
-    if (effort) params.effort = effort;
+    if (effort) params.config = { ...params.config, model_reasoning_effort: effort };
     const serviceTier = args.serviceTier || state.serviceTier;
     if (serviceTier) params.serviceTier = serviceTier;
     return this.codex.request('thread/resume', params, 30_000);
   }
 
   async applyPendingDesktopSettings(item) {
-    const state = this.threadState?.get(item.threadId) || {};
+    const state = this.restoredCodexSettings(item.threadId);
     const pending = state.pendingDesktopSettings;
     if (!pending) return null;
     const request = {
@@ -1764,26 +2477,33 @@ class Connector {
       threadId: item.threadId,
       title: item.title || pending.title || null,
     };
-    // A task already owned by the Desktop app must be changed through that
-    // app's own controls. Sending thread/settings/update from the connector
-    // creates a second writer and makes Desktop show “already open in another
-    // application”. The adapter preserves the current draft and restores the
-    // previous foreground window after changing the mode. Only fall back to
-    // the background protocol when Desktop itself is unavailable.
+    // A stored foreground edit may predate a switch to background. Resolve
+    // the current conversation policy again before selecting the transport.
     let result;
-    if (pending.collaborationMode) {
+    const background = this.codexBackgroundOnly(item.threadId, item.driverMode) || pending.driverMode === 'background';
+    if (pending.collaborationMode || background) {
       const changed = {};
       for (const key of ['model', 'effort', 'serviceTier', 'permissionMode', 'collaborationMode']) {
         if (Object.prototype.hasOwnProperty.call(pending, key) && pending[key] !== undefined) changed[key] = pending[key];
       }
       const update = await this.buildThreadSettingsUpdate(item.threadId, state, changed);
-      result = await this.applyCollaborationModeSettings(request, update, item.threadId);
+      if (background || this.codexBackgroundOnly(item.threadId)) {
+        try {
+          result = await this.updateThreadSettingsInBackground(update, item.threadId);
+        } catch (error) {
+          result = await this.applySettingsInHeldWindow(request, pending, error);
+        }
+      } else result = await this.applyCollaborationModeSettings(request, update, item.threadId);
     } else {
       result = await this.desktopAdapter.settings(request);
     }
     const effectiveMode = result?.effectiveCollaborationMode || pending.collaborationMode || publicThreadSettings(state).effectiveCollaborationMode;
     const nextState = {
-      ...state,
+      ...this.threadState.get(item.threadId),
+      ...Object.fromEntries(['model', 'effort', 'serviceTier', 'permissionMode']
+        .filter(key => pending[key] !== undefined).map(key => [key, pending[key]])),
+      ...(pending.permissionMode ? { nativeCodexPolicy: undefined } : {}),
+      settingsOverrides: updatedThreadSettingsOverrides(state.settingsOverrides, pending),
       collaborationMode: effectiveMode,
       effectiveCollaborationMode: effectiveMode,
       desiredCollaborationMode: pending.collaborationMode || effectiveMode,
@@ -1794,7 +2514,7 @@ class Connector {
       pendingDesktopSettingsNextRetryAt: null,
       pendingDesktopSettingsAttempts: 0,
     };
-    this.threadState.set(item.threadId, nextState);
+    this.recordCodexSettings(item.threadId, nextState, background);
     const settings = publicThreadSettings({ ...nextState, nextTurn: true });
     this.emit('thread.settings', item.threadId, {
       threadId: item.threadId,
@@ -1804,6 +2524,32 @@ class Connector {
       updatedAt: Date.now(),
     }, item.sourceDeviceId);
     return result;
+  }
+
+  // A background setting for a thread the Codex window holds cannot be
+  // written through the protocol, and the window may hold it for as long as
+  // Codex stays open, so the setting never took effect (user 2026-12-16).
+  // The user allowed changing it in the window instead: the adapter selects the
+  // task, sets the pickers and gives the foreground back. Twice at most per
+  // edit, so a window that will not take it is not grabbed every 30 seconds.
+  async applySettingsInHeldWindow(request, pending, error) {
+    const threadId = request.threadId;
+    const title = request.title || this.desktopTitles?.get(threadId) || null;
+    this.heldWindowSettingsTries ||= new WeakMap();
+    const tries = this.heldWindowSettingsTries.get(pending) || 0;
+    if (!isDesktopWriterBusyError(error) || !this.desktopAdapter?.settings || !title ||
+        this.connectorRunsThread(threadId) || tries >= 2) throw error;
+    this.heldWindowSettingsTries.set(pending, tries + 1);
+    this.log?.(`Codex settings via window ${String(threadId).slice(0, 8)} (writer held)`);
+    let result;
+    try {
+      result = await this.withCodexDesktopWindowLock(() => this.desktopAdapter.settings({ ...request, title }));
+    } catch (windowError) {
+      // Still the window's writer: the edit stays pending and waits for it.
+      this.log?.(`Codex settings via window ${String(threadId).slice(0, 8)} failed: ${windowError.code || windowError.message}`);
+      throw error;
+    }
+    return { ...(result || {}), modeSyncSource: 'desktop' };
   }
 
   async updateThreadSettingsInBackground(update, threadId = update.threadId) {
@@ -1824,7 +2570,7 @@ class Connector {
           // Once the Desktop writer releases its lock, resume it in the
           // background and retry the idempotent settings update.
           if (isThreadNotFoundError(error) && attempt === 0) {
-            await this.codex.request('thread/resume', { threadId, excludeTurns: true }, 15_000);
+            await this.resumeOriginalCodexThread(threadId, 15_000, update);
             return await this.codex.request('thread/settings/update', update, timeoutMs);
           }
           throw error;
@@ -1902,31 +2648,29 @@ class Connector {
 
   queuePendingSettings(args, reason) {
     const current = this.threadState.get(args.threadId) || {};
+    if (current.invalidCodexSettings && !args.settings?.permissionMode) throw new Error('原对话的后台设置无法读取，请重新选择权限并保存。');
     const currentPublic = publicThreadSettings(current);
-    const changed = { ...(args.settings || {}) };
-    const desiredMode = changed.collaborationMode || currentPublic.effectiveCollaborationMode;
-    const pending = {
-      threadId: args.threadId,
-      title: args.title || args.threadTitle || null,
-      model: changed.model,
-      effort: changed.effort,
-      serviceTier: Object.prototype.hasOwnProperty.call(args.settings || {}, 'serviceTier') ? args.settings.serviceTier ?? 'default' : undefined,
-      permissionMode: changed.permissionMode,
-      collaborationMode: changed.collaborationMode,
-    };
+    const pending = { ...current.pendingDesktopSettings, threadId: args.threadId,
+      title: args.title || args.threadTitle || current.pendingDesktopSettings?.title || null };
+    if (this.codexBackgroundOnly(args.threadId, args.driverMode)) pending.driverMode = 'background';
+    for (const key of ['model', 'effort', 'serviceTier', 'permissionMode', 'collaborationMode']) {
+      const value = args.settings?.[key];
+      if (value !== undefined) pending[key] = key === 'serviceTier' ? value ?? 'default' : value;
+    }
+    const desiredMode = pending.collaborationMode || currentPublic.effectiveCollaborationMode;
     const pendingState = {
       ...current,
       collaborationMode: currentPublic.effectiveCollaborationMode,
       effectiveCollaborationMode: currentPublic.effectiveCollaborationMode,
       desiredCollaborationMode: desiredMode,
-      modeSyncSource: changed.collaborationMode ? 'protocol' : current.modeSyncSource,
-      modeSyncState: changed.collaborationMode ? 'pending' : currentPublic.modeSyncState,
+      modeSyncSource: pending.collaborationMode ? 'protocol' : current.modeSyncSource,
+      modeSyncState: pending.collaborationMode ? 'pending' : currentPublic.modeSyncState,
       modeSyncReason: reason || '电脑端当前轮正在运行，设置将在当前轮完成后通过后台协议应用',
       pendingDesktopSettings: pending,
       pendingDesktopSettingsNextRetryAt: Date.now() + 3000,
       pendingDesktopSettingsAttempts: 0,
     };
-    this.threadState.set(args.threadId, pendingState);
+    this.recordCodexSettings(args.threadId, pendingState, pending.driverMode === 'background');
     const effective = publicThreadSettings({ ...pendingState, nextTurn: true });
     const message = reason || pendingState.modeSyncReason;
     this.emit('thread.settings', args.threadId, {
@@ -1980,8 +2724,24 @@ class Connector {
     // A cancellation cannot overtake a window transfer that may already
     // have removed the protocol row or pressed Send.
     if (this.followupSteerRequests?.has(id)) await this.followupSteerRequests.get(id).catch(() => {});
-    const item = this.followups.get(id); if (!item) return { cancelled: false, missing: true };
+    const item = this.followups.get(id);
+    if (!item) {
+      const receipt = this.sendReceipts?.get(id);
+      if (receipt?.backend !== 'codex') return { cancelled: false, missing: true };
+      assertCommandThread(expectedThreadId, receipt.threadId);
+      if (receipt.state === 'cancelled') return { cancelled: true, id };
+      if (receipt.state !== 'failed') return { cancelled: false, reason: '消息状态仍待确认' };
+      this.dismissFailedCodexReceipt(receipt);
+      return { cancelled: true, dismissed: true, id };
+    }
     assertCommandThread(expectedThreadId, item.threadId);
+    const background = this.codexBackgroundOnly(item.threadId, item.driverMode);
+    if (background && item.state === 'desktop_queued' && item.queueTransport !== 'codex') {
+      return { cancelled: false, reason: '这条消息已进入原窗口队列。请先切换到前台模式再撤销。' };
+    }
+    if (background && (item.state === 'uncertain' || item.state === 'dispatching' && ['write', 'queue_transfer', 'codex_queue'].includes(item.deliveryPhase))) {
+      return { cancelled: false, reason: '已提交后台发送，正在核对结果' };
+    }
     if (['started', 'steered'].includes(item.state)) return { cancelled: false, reason: '消息已开始执行，不能再取消排队' };
     if (item.queueTransport === 'codex' && item.state === 'desktop_queued') {
       let queueId = item.codexQueueId;
@@ -1993,7 +2753,10 @@ class Connector {
           cursor = page.nextCursor || null;
         } while (!queueId && cursor);
       }
-      if (queueId) await this.codex.request('thread/queue/delete', { threadId: item.threadId, queuedSubmissionId: queueId }, 15_000);
+      if (queueId) {
+        const receipt = await this.codex.request('thread/queue/delete', { threadId: item.threadId, queuedSubmissionId: queueId }, 15_000);
+        if (background && receipt?.deleted !== true) return { cancelled: false, reason: '原对话已取走消息或尚未确认取消，正在核对' };
+      } else if (background) return { cancelled: false, reason: '消息已离开原对话队列，正在核对' };
     } else if (item.state === 'desktop_queued' && item.queueTransport === 'desktop') {
       try { await this.desktopAdapter.cancel(item); }
       catch (error) {
@@ -2034,8 +2797,26 @@ class Connector {
     const item = this.followups.get(id);
     if (!item) return { accepted: false, missing: true };
     assertCommandThread(expectedThreadId, item.threadId);
-    if (item.state === 'pending' && item.mode === 'queue' && this.isBridgeOwnedThread(item.threadId)) {
-      return this.steerPendingFollowup(item, sourceDeviceId);
+    if (item.state === 'started' || item.state === 'steered') return { accepted: true, alreadyStarted: true, item: publicItem(item) };
+    if (item.state === 'dispatching') return { accepted: false, deferred: true, dispatching: true, item: publicItem(item) };
+    if (this.codexBackgroundOnly(item.threadId, item.driverMode)) {
+      if (item.queueTransport === 'codex' && item.state === 'desktop_queued') return { accepted: false, deferred: true, reason: '消息已在原 Codex 对话排队', item: publicItem(item) };
+      if (item.state !== 'pending') return { accepted: false, unavailable: true, uncertain: item.state === 'uncertain', item: publicItem(item) };
+      this.followups.update(id, { steerRequested: true, nextRetryAt: 0 });
+      const updated = await this.dispatchFollowup(item);
+      if (!updated || updated.state === 'started') return { accepted: true, requestId: item.requestId };
+      return { accepted: false, deferred: updated.state === 'pending', uncertain: updated.state === 'uncertain', item: publicItem(updated) };
+    }
+    if (item.state === 'pending' && item.mode === 'queue') {
+      if (this.isBridgeOwnedThread(item.threadId)) return this.steerPendingFollowup(item, sourceDeviceId);
+      // Record the click on the original row. Its single writer can still be
+      // inside the host probe, or waiting for settings from a previous turn.
+      if (!item.steerRequested) {
+        this.followups.update(id, { steerRequested: true, nextRetryAt: 0, reason: null });
+        this.emit('followup.queued', item.threadId, publicItem(item), sourceDeviceId || item.sourceDeviceId);
+        setImmediate(() => this.retryFollowups().catch(error => this.log?.(error)));
+      }
+      return { accepted: false, scheduled: true, deferred: true, item: publicItem(item) };
     }
     if (item.state !== 'desktop_queued') {
       return { accepted: false, unavailable: true, reason: '这条消息尚未进入电脑队列' };
@@ -2106,7 +2887,8 @@ class Connector {
 
   // Caller holds the shared Desktop-window lock. Never use the composer as a
   // fallback, and never retry after the native control may have been invoked.
-  async answerNativeAsyncFollowup(item, sourceDeviceId, { retainReceipt = false } = {}) {
+  async answerNativeAsyncFollowup(item, sourceDeviceId, { retainReceipt = false, allowWindow = false } = {}) {
+    if (!allowWindow && this.codexBackgroundOnly(item.threadId)) return this.retainBackgroundQueue(item, sourceDeviceId);
     const deviceId = sourceDeviceId || item.sourceDeviceId;
     const replies = parseAsyncAnswers(item.displayText || item.text);
     const info = replies && this.codexQuestionThreadInfo(item.threadId);
@@ -2114,12 +2896,20 @@ class Connector {
     const prepared = prepareAsyncAnswers(replies, evidence);
     let offset = null;
     try { if (info) offset = fs.statSync(info.file).size; } catch { /* fail closed */ }
-    const fail = (reason, uncertain = false) => {
-      const updated = this.followups.update(item.id, { state: uncertain ? 'uncertain' : 'failed', nativeAsync: true,
+    const fail = (reason, uncertain = false, nativeAsync = true) => {
+      const updated = this.followups.update(item.id, { state: uncertain ? 'uncertain' : 'failed', nativeAsync,
         codexQueueId: null, queueTransport: null, nextRetryAt: null, steerRetryAt: null, reason, blocking: true });
       if (updated) this.emit('followup.failed', item.threadId, { ...publicItem(updated), needsConfirmation: uncertain }, deviceId);
       return { accepted: false, ...(uncertain ? { uncertain: true } : { failed: true }), ...(updated ? { item: publicItem(updated) } : {}) };
     };
+    if (replies && !info) return fail('电脑未能唯一定位这条对话，请确认它仍在对话列表中；如果有同名对话，可改名后重新选择');
+    // Codex Desktop 26.1117 removes the async question panel when the turn
+    // ends; the question is still open for the model, and an answer is just
+    // the next user message. Send it as one instead of searching for a panel
+    // that is gone (that search timed out on long conversations, 2026-11-26).
+    if (prepared && evidence?.status === 'completed' && Number.isSafeInteger(offset)) {
+      return this.sendAsyncAnswerAsMessage(item, info, replies, deviceId, { retainReceipt, offset, fail });
+    }
     if (!this.codexDesktopAnswer || !prepared || !Number.isSafeInteger(offset)) {
       return fail('电脑上的选项已变化或暂时无法安全识别，请检查电脑后重新选择');
     }
@@ -2128,7 +2918,7 @@ class Connector {
     if (!claimed) return { accepted: false, missing: true };
     const nativeStartedAt = Date.now();
     let result;
-    try { result = await this.codexDesktopAnswer.answer({ threadId: item.threadId, title: info.title, ...prepared, asynchronous: true }); }
+    try { result = await this.codexDesktopAnswer.answer({ threadId: item.threadId, title: info.title, archivedNamesake: info.archivedNamesake, ...prepared, asynchronous: true }); }
     catch { result = { code: 'script_failed', delivery: 'uncertain' }; }
     let observed = nativeAsyncAnswerAfter(info.file, offset, replies);
     if (!observed && result.delivery !== 'not_sent') {
@@ -2141,7 +2931,20 @@ class Connector {
     if (result.code === 'question_unavailable' && /^title=(?:True|False) visibleQuestions=\d+ allQuestions=\d+ visibleRadios=\d+ allRadios=\d+$/.test(result.message || '')) {
       this.log?.(`Codex native async controls ${result.message}`);
     }
+    if (!observed && result.delivery === 'not_sent') {
+      // The turn may have ended while the panel was being searched for.
+      const later = readRolloutEvidence(info.file, 16 * 1024 * 1024);
+      if (later?.status === 'completed' && prepareAsyncAnswers(replies, later)) {
+        const reset = this.followups.update(item.id, { state: 'dispatching', deliveryPhase: null });
+        if (!reset) return { accepted: false, missing: true };
+        return this.sendAsyncAnswerAsMessage(reset, info, replies, deviceId, { retainReceipt, offset, fail });
+      }
+    }
     if (!observed) {
+      if (result.delivery === 'not_sent' && result.code === 'question_unavailable' &&
+          result.message === 'title=True visibleQuestions=0 allQuestions=0 visibleRadios=0 allRadios=0') {
+        return fail('电脑当前没有显示这道题的选项。你可以在手机输入框里用文字回复你的选择。');
+      }
       if (result.delivery === 'not_sent') return fail(result.code === 'draft_present'
         ? '电脑上的选项已有未发送的回答，请先检查电脑'
         : '电脑上的选项暂时无法安全识别，请检查电脑后重新选择');
@@ -2154,18 +2957,127 @@ class Connector {
     return { accepted: true, requestId: item.requestId, result: { code: 'native_answer_confirmed' } };
   }
 
+  rememberAsyncQuestionTitles(file, callId, pairs) {
+    this.asyncQuestionTitles ||= new Map();
+    const titles = []; for (const [index, title] of pairs) titles[index] = title;
+    this.asyncQuestionTitles.set(`${file}|${callId}`, titles);
+    while (this.asyncQuestionTitles.size > 200) this.asyncQuestionTitles.delete(this.asyncQuestionTitles.keys().next().value);
+  }
+
+  // Titles of an async question, for showing a tagged plain-message answer
+  // (taggedAnswerReply); read once from the rollout tail when not known.
+  asyncQuestionTitleLookup(file) {
+    return (callId) => {
+      this.asyncQuestionTitles ||= new Map();
+      const key = `${file}|${callId}`;
+      if (!this.asyncQuestionTitles.has(key)) {
+        const ask = readRolloutEvidence(file, 16 * 1024 * 1024)?.questionEvents?.findLast((event) => event.type === 'ask' && event.callId === callId);
+        this.rememberAsyncQuestionTitles(file, callId, (ask?.questions || []).map((q, i) => [i, q.question]));
+      }
+      return this.asyncQuestionTitles.get(key);
+    };
+  }
+
+  // Caller holds the shared Desktop-window lock. The turn that asked has
+  // ended, so the answer goes through the window's own Send as plain text
+  // with the usual request marker; the rollout marker is the receipt.
+  async sendAsyncAnswerAsMessage(item, info, replies, deviceId, { retainReceipt = false, offset, fail }) {
+    if (!this.codexDesktopSteer || info.archivedNamesake) {
+      return fail('电脑上这道题已收起。你可以在手机输入框里用文字回复你的选择。', false, false);
+    }
+    // The receipt keeps its reply text, so the phone still reads it as this
+    // question's answer; the invisible tag does the same for the history.
+    const text = asyncAnswerPlainText(replies);
+    const tag = encodeAnswerTag(replies[0].callId, replies.map((reply) => JSON.parse(reply.questionId)[2]));
+    this.rememberAsyncQuestionTitles(info.file, replies[0].callId, replies.map((reply) => [JSON.parse(reply.questionId)[2], reply.question]));
+    const claimed = this.followups.update(item.id, { state: 'dispatching', deliveryPhase: 'async_answer_message', nativeAsync: false,
+      rolloutOffset: offset, codexQueueId: null, queueTransport: null, nextRetryAt: null, steerRetryAt: null });
+    if (!claimed) return { accepted: false, missing: true };
+    const canSubmit = () => {
+      if (this.followups.get(item.id)) this.reconcileStartedFollowups(item.threadId, info.file, { exactRequestId: item.requestId, maxTailBytes: 16 * 1024 * 1024 });
+      const current = this.followups.get(item.id);
+      return current?.state === 'dispatching' && current.deliveryPhase === 'async_answer_message';
+    };
+    const started = Date.now();
+    let result;
+    const minimizeAfter = Boolean(item?.args?._workbenchMinimize || (this.workbenchApi?.prefs?.autoMinimizeForeground && (item?.args?._workbench || item?.sourceDeviceId === 'desktop-workbench')));
+    try { result = await this.codexDesktopSteer.steer({ threadId: item.threadId, title: info.title, text: withRequestMarker(text + tag, item.requestId), mode: 'queue', canSubmit, minimizeAfter }); }
+    catch (error) { result = { code: 'script_failed', delivery: 'uncertain', message: String(error.message || error) }; }
+    this.log?.(`Codex async answer as message ${String(item.threadId).slice(0, 8)} request=${item.requestId} result=${result.code} delivery=${result.delivery} elapsed=${Date.now() - started}ms`);
+    if (result.code === 'queued') {
+      const kept = this.followups.update(item.id, { state: 'desktop_queued', queueTransport: 'desktop', codexQueueId: null,
+        steerRequested: false, windowQueueRequested: false, blocking: true, reason: null });
+      if (!kept) return { accepted: false, missing: true };
+      this.emit('followup.queued', item.threadId, publicItem(kept), deviceId);
+      return { accepted: false, deferred: true, item: publicItem(kept) };
+    }
+    if (result.code !== 'sent' && !canSubmit()) return { accepted: true, duplicate: true, requestId: item.requestId };
+    if (result.code === 'sent') {
+      if (!this.followups.get(item.id)) return { accepted: true, duplicate: true, requestId: item.requestId };
+      if (retainReceipt) this.followups.update(item.id, { state: 'started', desktopWindowSent: true, steerRequested: false, windowQueueRequested: false,
+        startedAt: Date.now(), reason: null, blocking: false });
+      else this.followups.remove(item.id);
+      this.emit('followup.started', item.threadId, publicItem(this.followups.get(item.id) || item), deviceId);
+      return { accepted: true, requestId: item.requestId, result };
+    }
+    if (result.delivery === 'not_sent') return fail('电脑上这道题已收起，回答没能发出去，请稍后重新选择，或在输入框里用文字回复', false, false);
+    return fail('回答结果尚未确认，请检查电脑；系统不会自动重发', true, false);
+  }
+
   /**
    * A message in the Codex protocol queue of a task Codex Desktop runs. Its
    * window does not show that queue (26.1027), so the message leaves it and
    * goes through the window's own Queue and Steer controls instead. If the
    * window cannot take it, it goes back into the protocol queue unchanged.
    */
-  async steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt = false, queueOnly = false } = {}) {
+  async sendWriterBlockedItemViaWindow(id, sourceDeviceId, threadId, requestedMode) {
+    if (!threadId || !id) throw new Error('缺少对话或消息标识');
+    return this.withThreadTurnLock(threadId, () => this.withCodexDesktopWindowLock(async () => {
+      const item = this.followups.get(id);
+      if (!item) return { missing: true };
+      assertCommandThread(threadId, item.threadId);
+      if (this.codexBackgroundOnly(threadId, requestedMode)) {
+        throw new Error('当前为后台模式，消息保留在原对话队列。要使用原窗口，请先将这条对话切换到前台模式。');
+      }
+      if (!waitingForCodexWriter(item) || item.attachments?.length || !this.codexDesktopSteer) {
+        return { unavailable: true, reason: '消息状态已变化，请查看当前队列' };
+      }
+      const title = item.title || this.desktopTitles?.get(threadId);
+      if (!title || this.codexTitleShared(threadId, title) && this.codexDesktopSteer instanceof MacCodexDesktopSteer) {
+        return { unavailable: true, reason: '无法确认对应的电脑窗口，消息保留在后台队列' };
+      }
+      return this.steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt: true, queueOnly: !item.steerRequested, localPending: true });
+    }));
+  }
+
+  retainBackgroundQueue(item, deviceId, inCodex = false) {
+    const reason = inCodex ? '消息已在原 Codex 对话排队' : '运行方式已切换，等待后台发送';
+    const saved = this.followups.update(item.id, { state: inCodex ? 'desktop_queued' : 'pending', driverMode: 'background',
+      ...(!inCodex ? { queueTransport: null, codexQueueId: null } : {}), deliveryPhase: null,
+      windowQueueRequested: false, blocking: true, nextRetryAt: 0, reason });
+    if (saved) this.emit('followup.queued', item.threadId, publicItem(saved), deviceId || item.sourceDeviceId);
+    return { accepted: false, deferred: true, reason, item: saved ? publicItem(saved) : null };
+  }
+
+  async steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt = false, queueOnly = false, localPending = false } = {}) {
     const started = Date.now();
     const deviceId = sourceDeviceId || item.sourceDeviceId;
+    const inBackground = () => this.codexBackgroundOnly(item.threadId);
+    if (inBackground()) return this.retainBackgroundQueue(item, deviceId, !localPending);
     const title = item.title || this.desktopTitles?.get(item.threadId) || null;
     if (!title) return this.deferCodexSteer(item, deviceId, '电脑端还不知道这个任务的标题，消息仍在等待', { queueOnly });
-    const canSubmit = () => {
+    // The window finds a task by its sidebar title. With another active task
+    // of the same name it can open that one instead (2026-11-28, Mac: a reply
+    // went into an older "你好"). Leave the message in the Codex queue.
+    // Start it by thread id through the background protocol instead (as images
+    // already go); while a turn still holds the task, keep it queued and retry.
+    // On Windows the window can open a task by its id, so it does that every
+    // time (instead of trusting a matching title) and the window is still used.
+    const sharedTitle = this.codexTitleShared(item.threadId, title);
+    if (sharedTitle && this.codexDesktopSteer instanceof MacCodexDesktopSteer) {
+      return this.startNamesakeFollowupInBackground(item, deviceId, { retainReceipt, queueOnly });
+    }
+    const ownsTransfer = () => {
       const file = this.rolloutFilesByThread?.get(item.threadId);
       if (file && this.followups.get(item.id)) this.reconcileStartedFollowups(item.threadId, file, {
         exactRequestId: item.requestId, maxTailBytes: 16 * 1024 * 1024,
@@ -2179,29 +3091,39 @@ class Connector {
     };
     let queueId = item.codexQueueId;
     try {
-      if (!queueId) queueId = await this.findCodexQueueId(item);
+      if (!queueId && !localPending) queueId = await this.findCodexQueueId(item);
       // Gone from the queue: the turn ended meanwhile and Codex started it.
-      if (!queueId) return { accepted: false, unavailable: true, reason: '这条消息已开始执行' };
+      if (!localPending && !queueId) return { accepted: false, unavailable: true, reason: '这条消息已开始执行' };
+      if (inBackground()) return this.retainBackgroundQueue(item, deviceId, !localPending);
       // Persist before removing the receipt: a crash after this point must
       // not silently retry a transfer whose destination may have accepted it.
       this.followups.update(item.id, { state: 'dispatching', deliveryPhase: 'queue_transfer',
         ...(!queueOnly && isCodexQuestionReply(item.displayText || item.text) ? { nativeAsync: true } : {}) });
-      await this.codex.request('thread/queue/delete', { threadId: item.threadId, queuedSubmissionId: queueId }, 15_000);
+      if (queueId) {
+        const receipt = await this.codex.request('thread/queue/delete', { threadId: item.threadId, queuedSubmissionId: queueId }, 15_000);
+        if (!ownsTransfer()) return alreadyHandled();
+        if (receipt?.deleted !== true) throw new Error('未确认从原队列取回这条消息');
+      }
     } catch (error) {
       const uncertain = this.followups.update(item.id, { state: 'uncertain', reason: '电脑队列回执未确认，正在核对；不会自动重发', nextRetryAt: null });
       if (uncertain) this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
       return { accepted: false, uncertain: true, ...(uncertain ? { item: publicItem(uncertain) } : {}) };
     }
-    if (!canSubmit()) return alreadyHandled();
+    if (!ownsTransfer()) return alreadyHandled();
+    if (inBackground()) return this.retainBackgroundQueue(item, deviceId);
+    const canSubmit = () => !inBackground() && ownsTransfer();
     if (!queueOnly && isCodexQuestionReply(item.displayText || item.text)) {
       return this.answerNativeAsyncFollowup(item, deviceId, { retainReceipt });
     }
     const text = withRequestMarker(withAttachmentContext(item.displayText ?? item.text, normalizeAttachments(item.attachments).filter((a) => !isImageAttachment(a))), item.requestId);
     let result;
-    try { result = await this.codexDesktopSteer.steer({ threadId: item.threadId, title, text, mode: queueOnly ? 'queue' : 'steer', canSubmit }); }
+    const minimizeAfter = Boolean(item?.args?._workbenchMinimize || (this.workbenchApi?.prefs?.autoMinimizeForeground && (item?.args?._workbench || item?.sourceDeviceId === 'desktop-workbench')));
+    try { result = await this.codexDesktopSteer.steer({ threadId: item.threadId, title, text, mode: queueOnly ? 'queue' : 'steer', canSubmit, sharedTitle, minimizeAfter }); }
     catch (error) { result = { code: 'script_failed', delivery: 'uncertain', message: String(error.message || error) }; }
     this.log?.(`Codex window steer ${item.threadId} request=${item.requestId} result=${result.code} delivery=${result.delivery} elapsed=${Date.now() - started}ms`);
-    if (result.code === 'already_handled' || !canSubmit()) return alreadyHandled();
+    if (!ownsTransfer()) return alreadyHandled();
+    if (result.delivery === 'not_sent' && inBackground()) return this.retainBackgroundQueue(item, deviceId);
+    if (result.code === 'already_handled') return alreadyHandled();
     if (result.code === 'steer_accepted' || result.code === 'sent') {
       const startedNewTurn = queueOnly || result.code === 'sent';
       if (retainReceipt) this.followups.update(item.id, { state: 'started', ...(startedNewTurn ? { desktopWindowSent: true } : { mode: 'steer' }), steerRequested: false, windowQueueRequested: false, startedAt: Date.now(), reason: null, blocking: false });
@@ -2232,6 +3154,12 @@ class Connector {
       this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
       return { accepted: false, uncertain: true, item: publicItem(uncertain) };
     }
+    if (localPending) {
+      const reason = steerFailureText(result);
+      const kept = this.followups.update(item.id, { state: 'pending', deliveryPhase: 'probe', reason, nextRetryAt: Date.now() + 3000 });
+      if (kept) this.emit('followup.queued', item.threadId, publicItem(kept), deviceId);
+      return { deferred: true, reason, ...(kept ? { item: publicItem(kept) } : {}) };
+    }
     // Not sent: back into the protocol queue, so it still runs after this turn.
     try {
       const queued = await this.enqueueCodexThreadQueue(item);
@@ -2242,6 +3170,53 @@ class Connector {
       return { accepted: false, uncertain: true };
     }
     return this.deferCodexSteer(item, deviceId, steerFailureText(result), { retry: result.code !== 'queue_paused', queueOnly });
+  }
+
+  /**
+   * A queued message for a task whose title another active task shares: the
+   * window cannot be trusted to open the right one, so take it out of the
+   * Codex queue and start it by thread id. If a turn still runs there, put it
+   * back and try again shortly; an unconfirmed start is never repeated.
+   */
+  async startNamesakeFollowupInBackground(item, deviceId, { retainReceipt = false, queueOnly = false } = {}) {
+    const started = Date.now();
+    const busyReason = '电脑上有同名任务，为免发错不经电脑窗口发送；等这一轮结束后自动发出';
+    let queueId = item.codexQueueId;
+    try {
+      if (!queueId) queueId = await this.findCodexQueueId(item);
+      if (!queueId) return { accepted: false, unavailable: true, reason: '这条消息已开始执行' };
+      if (!this.followups.update(item.id, { state: 'dispatching', deliveryPhase: 'namesake_background' })) return { accepted: false, missing: true };
+      await this.codex.request('thread/queue/delete', { threadId: item.threadId, queuedSubmissionId: queueId }, 15_000);
+    } catch (error) {
+      const uncertain = this.followups.update(item.id, { state: 'uncertain', reason: '电脑队列回执未确认，正在核对；不会自动重发', nextRetryAt: null });
+      if (uncertain) this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
+      return { accepted: false, uncertain: true, ...(uncertain ? { item: publicItem(uncertain) } : {}) };
+    }
+    const current = this.followups.get(item.id) || item;
+    try {
+      await this.executeQueuedBackgroundTurn({ ...current, steerRequested: queueOnly ? false : current.steerRequested });
+    } catch (error) {
+      this.log?.(`Codex namesake background ${item.threadId} request=${item.requestId} failed: ${error.message || error} elapsed=${Date.now() - started}ms`);
+      if (error.delivery === 'uncertain') {
+        const uncertain = this.followups.update(item.id, { state: 'uncertain', codexQueueId: null, reason: '发送结果尚未确认，正在核对对话；不会自动重发' });
+        if (uncertain) this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
+        return { accepted: false, uncertain: true, ...(uncertain ? { item: publicItem(uncertain) } : {}) };
+      }
+      try {
+        const queued = await this.enqueueCodexThreadQueue(item);
+        this.followups.update(item.id, { codexQueueId: queued?.queuedSubmission?.id || null });
+      } catch (queueError) {
+        const uncertain = this.followups.update(item.id, { state: 'uncertain', codexQueueId: null, reason: `消息没能放回电脑队列：${queueError.message || queueError}` });
+        if (uncertain) this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
+        return { accepted: false, uncertain: true };
+      }
+      return this.deferCodexSteer(item, deviceId, busyReason, { queueOnly });
+    }
+    this.log?.(`Codex namesake background ${item.threadId} request=${item.requestId} started elapsed=${Date.now() - started}ms`);
+    if (retainReceipt) this.followups.update(item.id, { state: 'started', steerRequested: false, windowQueueRequested: false, startedAt: Date.now(), reason: null, blocking: false });
+    else this.followups.remove(item.id);
+    this.emit('followup.started', item.threadId, publicItem(this.followups.get(item.id) || item), deviceId);
+    return { accepted: true, requestId: item.requestId };
   }
 
   deferCodexSteer(item, deviceId, reason, { retry = true, queueOnly = false } = {}) {
@@ -2278,16 +3253,23 @@ class Connector {
       const wanted = new Set(ids.map((id) => String(id)));
       const items = this.followups.items
         .filter((item) => item.threadId === threadId && wanted.has(String(item.id)) &&
-          (item.state === 'desktop_queued' || (item.state === 'pending' && item.mode === 'queue' && this.isBridgeOwnedThread(threadId))))
+          (['desktop_queued', 'dispatching', 'started', 'steered'].includes(item.state) || item.state === 'pending' && item.mode === 'queue'))
         .sort((a, b) => a.createdAt - b.createdAt);
       const accepted = [];
+      let scheduledCount = 0, missingCount = [...wanted].filter(id => !this.followups.get(id)).length;
+      let stopped;
       for (const item of items) {
         const result = await this.steerFollowup(item.id, sourceDeviceId, threadId);
-        if (!result.accepted) break;
-        accepted.push(item.requestId);
+        if (result.accepted) accepted.push(item.requestId);
+        else if (result.scheduled || result.dispatching) scheduledCount++;
+        else if (result.missing) missingCount++;
+        else { stopped = result; break; }
       }
       return {
-        accepted: accepted.length > 0,
+        accepted: accepted.length > 0, scheduledCount, missingCount,
+        deferred: scheduledCount > 0 || stopped?.deferred === true,
+        uncertain: stopped?.uncertain === true,
+        reason: stopped?.reason || stopped?.item?.reason,
         acceptedCount: accepted.length,
         requestIds: accepted,
         remaining: this.followups.list(threadId).filter((item) => wanted.has(String(item.id))),
@@ -2311,12 +3293,24 @@ class Connector {
       }
       for (const item of this.followups.items.filter(value => value.state === 'desktop_queued' &&
         (value.steerRequested || value.windowQueueRequested) && (value.steerRetryAt || 0) <= Date.now() && (value.steerAttempts || 0) < 3)) {
-        // Only retry a read-only failed lookup, and only while its exact
-        // accepted queue row still exists. Never submit the input again.
-        const page = await this.codex.request('thread/queue/list', { threadId: item.threadId, limit: 100 }, 5_000);
-        if (page.data?.some(row => row.id === item.codexQueueId && row.clientUserMessageId === item.requestId)) {
-          await this.steerFollowup(item.id, item.sourceDeviceId, item.threadId, { retainReceipt: true, queueOnly: Boolean(item.windowQueueRequested && !item.steerRequested) });
-        } else this.followups.update(item.id, { steerRequested: false, windowQueueRequested: false });
+        try {
+          // Only retry a read-only failed lookup, and only while its exact
+          // accepted queue row still exists. Never submit the input again.
+          const page = await this.codex.request('thread/queue/list', { threadId: item.threadId, limit: 100 }, 5_000);
+          if (this.codexBackgroundOnly(item.threadId, item.driverMode)) {
+            this.followups.update(item.id, { windowQueueRequested: false, steerRequested: false });
+            continue;
+          }
+          if (page.data?.some(row => row.id === item.codexQueueId && row.clientUserMessageId === item.requestId)) {
+            await this.steerFollowup(item.id, item.sourceDeviceId, item.threadId, { retainReceipt: true, queueOnly: Boolean(item.windowQueueRequested && !item.steerRequested) });
+          } else {
+            this.log(`queued ${String(item.threadId).slice(0, 8)} request=${String(item.requestId).slice(0, 8)} is no longer in the Codex queue; not handing it to the window`);
+            this.followups.update(item.id, { steerRequested: false, windowQueueRequested: false });
+          }
+        } catch (error) {
+          this.log(`queued ${String(item.threadId).slice(0, 8)} request=${String(item.requestId).slice(0, 8)} queue lookup failed: ${error?.message || error}`);
+          this.followups.update(item.id, { steerAttempts: (item.steerAttempts || 0) + 1, steerRetryAt: Date.now() + 10_000 });
+        }
       }
       if (this.idleHostReleaseRequested && !this.hasActiveMobileWork()) await this.recycleIdleCodexHost();
     } finally { this.followupRetryRunning = false; }
@@ -2354,9 +3348,13 @@ class Connector {
 
   async reconcileCodexProtocolFollowups() {
     if (this.codex?.mode !== 'host' || !this.codex.ready || !this.codex.request) return;
-    const waiting = (this.followups?.items || []).filter((item) => item.state === 'uncertain' || (item.state === 'desktop_queued' && item.queueTransport === 'codex'));
+    const waiting = (this.followups?.items || []).filter((item) => (item.driverMode !== 'background' || item.queueTransport === 'codex') &&
+      (item.state === 'uncertain' || (item.state === 'desktop_queued' && item.queueTransport === 'codex')));
     for (const item of waiting) {
       try {
+        const background = this.codexBackgroundOnly(item.threadId, item.driverMode);
+        if (background && item.writerProbeAfter > Date.now()) continue;
+        if (background) this.followups.update(item.id, { writerProbeAfter: Date.now() + 30_000 });
         const page = await this.codex.request('thread/queue/list', { threadId: item.threadId, limit: 100 }, 5_000);
         const queued = page.data?.find((row) => row.clientUserMessageId === item.requestId);
         // Positive proof of queue acceptance. Absence never allows a resend.
@@ -2365,6 +3363,15 @@ class Connector {
           this.followups.update(item.id, { state: 'desktop_queued', reason: null, nextRetryAt: null, blocking: true, queueTransport: 'codex', codexQueueId: queued.id,
             codexQueueText: queued.input?.filter((part) => part.type === 'text').map((part) => part.text).join('\n') || null });
           this.emit('followup.queued', item.threadId, publicItem(item), item.sourceDeviceId);
+        }
+        if (background) {
+          // If the owner closed before it read its queue, resume the same ID.
+          // Codex drains the existing ticket. Never copy its input to turn/start.
+          if (page.data[0]?.id === queued.id && !(await this.confirmCodexHostThread(item.threadId))) {
+            try { await this.resumeOriginalCodexThread(item.threadId, 5_000); }
+            catch (error) { if (!isDesktopWriterBusyError(error)) throw error; }
+          }
+          continue;
         }
         if (!(await this.confirmCodexHostThread(item.threadId))) continue;
         const thread = await this.codex.request('thread/read', { threadId: item.threadId, includeTurns: false }, 5_000);
@@ -2379,9 +3386,8 @@ class Connector {
   }
 
   // A setting kept for the next turn is applied once that turn has ended (the
-  // same test that holds a message back while the turn runs). A transient
-  // failure is retried a few times, then reported: every try may bring the
-  // Desktop window to the front.
+  // same test that holds a message back while the turn runs). Background
+  // settings retain their place while the original writer holds the thread.
   async retryPendingDesktopSettings() {
     this.threadState ||= new Map();
     for (const [threadId, state] of this.threadState) {
@@ -2389,21 +3395,22 @@ class Connector {
       if (!pending || (state.pendingDesktopSettingsNextRetryAt || 0) > Date.now()) continue;
       if (this.desktopTurnIsActive(threadId)) continue;
       try {
-        await this.applyPendingDesktopSettings({
-          threadId,
-          title: pending.title || null,
-          sourceDeviceId: null,
+        await this.withThreadTurnLock(threadId, () => {
+          if (this.threadState.get(threadId)?.pendingDesktopSettings !== pending || this.desktopTurnIsActive(threadId)) return;
+          return this.applyPendingDesktopSettings({ threadId, title: pending.title || null });
         });
       } catch (error) {
+        if (this.threadState.get(threadId)?.pendingDesktopSettings !== pending) continue;
         const attempts = (state.pendingDesktopSettingsAttempts || 0) + 1;
         const retryable = isDesktopSettingsRetryableError(error) || isBackgroundSettingsRetryableError(error) || isDesktopModeUiRetryableError(error) || isThreadNotFoundError(error);
-        if (retryable && attempts < DESKTOP_SETTINGS_MAX_ATTEMPTS) {
+        const waitingForWriter = this.codexBackgroundOnly(threadId, pending.driverMode) && isDesktopWriterBusyError(error);
+        if (waitingForWriter || (retryable && attempts < DESKTOP_SETTINGS_MAX_ATTEMPTS)) {
           const waiting = {
             ...state,
             modeSyncState: pending.collaborationMode ? 'pending' : state.modeSyncState,
             modeSyncReason: settingsFailureText(error),
-            pendingDesktopSettingsAttempts: attempts,
-            pendingDesktopSettingsNextRetryAt: Date.now() + 3000,
+            pendingDesktopSettingsAttempts: waitingForWriter ? 0 : attempts,
+            pendingDesktopSettingsNextRetryAt: Date.now() + (waitingForWriter ? 30_000 : 3000),
           };
           this.threadState.set(threadId, waiting);
           continue;
@@ -2419,7 +3426,7 @@ class Connector {
           pendingDesktopSettingsNextRetryAt: null,
           pendingDesktopSettingsAttempts: 0,
         };
-        this.threadState.set(threadId, failed);
+        this.recordCodexSettings(threadId, failed, this.codexBackgroundOnly(threadId, pending.driverMode));
         this.log(`settings for ${threadId} not applied: ${error.message}`);
         this.emit('thread.settings', threadId, {
           threadId,
@@ -2437,9 +3444,11 @@ class Connector {
     // A light reload loses this set while the persistent host carries on.
     // Its durable PID-bound ownership still proves which writer must release
     // the task when that turn ends.
+    if (this.threadState?.get(threadId)?.activeTurnId) return;
     if (!this.mobileOwnedThreads.has(threadId) && !this.isCurrentCodexHostOwner(this.threadOwner(threadId))) return;
     this.mobileOwnedThreads.delete(threadId);
     this.idleHostReleaseRequested = true;
+    this.threadState?.set(threadId, { ...this.threadState.get(threadId), needsCodexSubscription: true });
     try { await this.codex.request('thread/unsubscribe', { threadId }, 30_000); }
     catch (error) { this.log(error); }
     // Codex keeps an unsubscribed thread loaded for up to 30 minutes. That
@@ -2479,11 +3488,110 @@ class Connector {
     return this.recycleIdleCodexHost();
   }
 
+  currentDesktopPinState(filePins) {
+    const fileState = filePins !== undefined ? filePins : readDesktopPinState(this.desktopStateFile);
+    if (Array.isArray(this.desktopAppServerPins)) {
+      return mergeServerPinState(fileState, this.desktopAppServerPins);
+    }
+    return fileState || this.desktopPins || null;
+  }
+
+  // Codex Desktop 26.1215+ stores sidebar pins in the app-server's "Pinned"
+  // thread section ordered by `section_position`. Querying it directly keeps
+  // membership and drag-reorder order exact even before the renderer flushes
+  // its SQLite cache. Older Codex builds without `threadSection/list` fall
+  // back cleanly to `.codex-global-state.{sqlite,json}`.
+  async refreshCodexAppServerPins({ force = false } = {}) {
+    if (!this.codex?.ready || typeof this.codex.request !== 'function') {
+      return this.desktopAppServerPins ?? null;
+    }
+    const hostKey = `${this.codex?.host?.state?.pid || ''}:${this.codex?.version || ''}`;
+    if (this._codexThreadSectionsHostKey !== hostKey) {
+      this._codexThreadSectionsHostKey = hostKey;
+      this._codexThreadSectionsSupported = null;
+      this._codexPinnedSectionId = null;
+      this._codexPinnedSectionCheckedAt = 0;
+      this._codexAppServerPinsAt = 0;
+    }
+    if (this._codexThreadSectionsSupported === false) return null;
+    const now = Date.now();
+    if (!force && !this._codexPinnedSectionId && this._codexPinnedSectionCheckedAt && now - this._codexPinnedSectionCheckedAt < 30_000) {
+      return this.desktopAppServerPins ?? null;
+    }
+    if (!force && this._codexAppServerPinsAt && now - this._codexAppServerPinsAt < 10_000) {
+      return this.desktopAppServerPins ?? null;
+    }
+    if (this._codexAppServerPinsPromise) return this._codexAppServerPinsPromise;
+    this._codexAppServerPinsPromise = (async () => {
+      let sectionId = this._codexPinnedSectionId;
+      if (!sectionId) {
+        this._codexPinnedSectionCheckedAt = Date.now();
+        let sections;
+        try {
+          sections = await this.codex.request('threadSection/list', {}, 10_000);
+        } catch (error) {
+          if (/-32601|unknown variant|method not found|not implemented/i.test(String(error?.message || error))) {
+            this._codexThreadSectionsSupported = false;
+            this.desktopAppServerPins = null;
+          }
+          return this.desktopAppServerPins ?? null;
+        }
+        const rows = Array.isArray(sections?.data) ? sections.data : [];
+        const pinnedSection = rows.find((row) => row
+          && typeof row.id === 'string' && row.id
+          && String(row.name || '').trim().toLowerCase() === 'pinned'
+          && !('status' in row));
+        if (!pinnedSection) return null;
+        sectionId = pinnedSection.id;
+        this._codexPinnedSectionId = sectionId;
+        this._codexThreadSectionsSupported = true;
+      }
+      const ids = [];
+      const seen = new Set();
+      let cursor = null;
+      for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+        let page;
+        try {
+          page = await this.codex.request('thread/list', {
+            ...(cursor ? { cursor } : {}),
+            limit: 100,
+            archived: false,
+            sectionId,
+            sortKey: 'section_position',
+            useStateDbOnly: true,
+          }, 10_000);
+        } catch (error) {
+          if (/not found|unknown section|invalid section/i.test(String(error?.message || error))) {
+            this._codexPinnedSectionId = null;
+          }
+          return this.desktopAppServerPins ?? null;
+        }
+        if (!Array.isArray(page?.data)) return this.desktopAppServerPins ?? null;
+        for (const row of page.data) {
+          if (typeof row?.id === 'string' && row.id && !seen.has(row.id)) {
+            seen.add(row.id);
+            ids.push(row.id);
+          }
+        }
+        const nextCursor = typeof page.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
+        if (!nextCursor || nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
+      this.desktopAppServerPins = ids;
+      this._codexAppServerPinsAt = Date.now();
+      return ids;
+    })().finally(() => {
+      this._codexAppServerPinsPromise = null;
+    });
+    return this._codexAppServerPinsPromise;
+  }
+
   // Pin or unpin a task in the Codex desktop sidebar (its pins live only in
   // the desktop app). The row is found by title, so the title must be unique
   // among recent tasks; done only once the desktop has saved the change.
   async pinCodexOnDesktop(threadId, pinned) {
-    const isPinned = () => Boolean(readDesktopPinState(this.desktopStateFile)?.ids?.includes(threadId));
+    await this.refreshCodexAppServerPins({ force: true }).catch(() => null);
+    const isPinned = () => Boolean(this.currentDesktopPinState()?.ids?.includes(threadId));
     if (isPinned() === pinned) return { pinned, changed: false };
     const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 30_000);
     const title = normalizeThread(detail.thread || detail).title;
@@ -2492,9 +3600,80 @@ class Connector {
     if (rows.filter((row) => row?.id !== threadId && normalizeThread(row).title === title).length) throw sidebarError('ambiguous_title');
     const result = await runSidebarScript({ app: 'codex', action: pinned ? 'pin' : 'unpin', title, execFileFn: this.execFileFn });
     if (!result.ok) throw sidebarError(result.reason);
-    if (!(await waitUntil(() => isPinned() === pinned))) throw sidebarError('not_applied');
+    if (!(await waitUntil(async () => {
+      await this.refreshCodexAppServerPins({ force: true }).catch(() => null);
+      return isPinned() === pinned;
+    }))) throw sidebarError('not_applied');
+    this.presenceFullDue = true;
     // The phone learns the new pins from the next activity scan (every 2 s).
     return { pinned, changed: true };
+  }
+
+  codexPinnedOrderList(pinState = null) {
+    const state = pinState || this.currentDesktopPinState() || { ids: [], orderById: {} };
+    const ids = Array.isArray(state.ids) ? [...state.ids] : [];
+    const orderById = state.orderById || {};
+    return ids
+      .map((id, index) => ({ id, rank: Number.isInteger(orderById[id]) ? orderById[id] : Number.MAX_SAFE_INTEGER, index }))
+      .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+      .map((entry) => entry.id);
+  }
+
+  async reorderCodexPinOnDesktop(args = {}) {
+    const threadId = String(args.threadId || '').trim();
+    const targetId = String(args.targetId || '').trim();
+    const position = args.position === 'after' ? 'after' : 'before';
+    if (!threadId || !targetId || threadId === targetId) throw sidebarError('bad_choice');
+    await this.refreshCodexAppServerPins({ force: true }).catch(() => null);
+    const beforeState = this.currentDesktopPinState() || { ids: [], orderById: {}, unreadIds: [] };
+    const beforeOrder = this.codexPinnedOrderList(beforeState);
+    if (!beforeOrder.includes(threadId) || !beforeOrder.includes(targetId)) throw sidebarError('not_pinned');
+    if (isPinAlreadyInPosition(beforeOrder, threadId, targetId, position)) {
+      return { synced: true, changed: false, backend: 'codex', orderedIds: beforeOrder, pinOrderById: pinOrderMap(beforeOrder) };
+    }
+    const readTitle = async (id) => {
+      const detail = await this.codex.request('thread/read', { threadId: id, includeTurns: false }, 30_000);
+      return normalizeThread(detail.thread || detail).title;
+    };
+    const [title, targetTitle] = await Promise.all([readTitle(threadId), readTitle(targetId)]);
+    if (!title || !targetTitle) throw sidebarError('bad_title');
+    if (title === targetTitle) throw sidebarError('ambiguous_title');
+    const recent = await this.codex.request('thread/list', { limit: 100, archived: false }, 30_000).catch(() => null);
+    const rows = recent?.data || recent?.threads || [];
+    const pinnedSet = new Set(beforeOrder);
+    for (const row of rows) {
+      if (!row?.id || !pinnedSet.has(row.id)) continue;
+      const rowTitle = normalizeThread(row).title;
+      if (row.id !== threadId && rowTitle === title) throw sidebarError('ambiguous_title');
+      if (row.id !== targetId && rowTitle === targetTitle) throw sidebarError('ambiguous_title');
+    }
+    const result = await runSidebarScript({
+      app: 'codex',
+      action: 'reorder_pin',
+      title,
+      targetTitle,
+      position,
+      execFileFn: this.execFileFn,
+    });
+    if (!result.ok) throw sidebarError(result.reason);
+    let afterState = beforeState;
+    let afterOrder = beforeOrder;
+    const confirmed = await waitUntil(async () => {
+      await this.refreshCodexAppServerPins({ force: true }).catch(() => null);
+      afterState = this.currentDesktopPinState() || beforeState;
+      afterOrder = this.codexPinnedOrderList(afterState);
+      return pinReorderApplied(beforeOrder, afterOrder, threadId, targetId, position);
+    });
+    if (!confirmed) throw sidebarError('not_applied');
+    const nextSignature = JSON.stringify({ ids: afterState.ids, orderById: afterState.orderById || {}, unreadIds: afterState.unreadIds || [] });
+    if (typeof this.syncPinnedMetadata === 'function') {
+      await this.syncPinnedMetadata(afterState, beforeState.ids || [], beforeState.unreadIds || [], rows).catch((e) => this.log(e));
+    }
+    this.desktopPins = afterState;
+    this.desktopPinSignature = nextSignature;
+    this.presenceFullDue = true;
+    this.emit?.('threads.updated', null, { updatedAt: Date.now() });
+    return { synced: true, changed: true, backend: 'codex', orderedIds: afterOrder, pinOrderById: pinOrderMap(afterOrder) };
   }
 
   // Rename a task: through the Codex desktop's own rename (the running app does
@@ -2525,12 +3704,13 @@ class Connector {
       await new Promise((resolve) => setTimeout(resolve, 250));
       if (this.hasActiveMobileWork()) return false;
       if (this.codex?.mode !== 'host' || !this.codex?.ready || typeof this.codex?.restart !== 'function') return false;
+      const threadGeneration = this.codexThreadGeneration;
       if (await this.codexHostHasActiveWork()) return false;
       // History/settings RPCs may still be finishing after turn/completed.
       // Let them drain instead of failing the phone's reads on host shutdown.
       const deadline = Date.now() + 2_000;
       while (this.codex.pending?.size && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-      if (this.hasActiveMobileWork() || this.stopping) return false;
+      if (this.hasActiveMobileWork() || this.stopping || this.codexThreadGeneration !== threadGeneration) return false;
       if (this.codex.pending?.size) {
         if (!this.idleHostRecycleTimer) this.idleHostRecycleTimer = setTimeout(() => {
           this.idleHostRecycleTimer = null;
@@ -2539,7 +3719,11 @@ class Connector {
         return false;
       }
       const previousHostPid = this.codex.host?.state?.pid;
-      await this.codex.restart();
+      try { await this.codex.restart(); }
+      catch (error) {
+        if (!this.codex.ready) this.codexRetryAt = Date.now() + 5_000;
+        throw error;
+      }
       // The advisory lease must not outlive the actual writer: otherwise a
       // send immediately after release would reclaim a Desktop task before
       // its two-minute lease had expired.
@@ -2572,6 +3756,11 @@ class Connector {
     // Per-backend capability map so the phone can gate UI (P5/P6).
     if (action === 'claude.usage') return this.claudeUsageState();
     if (action === 'claude.usage.refresh') return this.refreshClaudeUsage();
+    if (action === 'antigravity.usage') return this.antigravityUsageState();
+    if (action === 'antigravity.usage.refresh') return this.refreshAntigravityUsage();
+    if (action === 'codex.route.check') return this.checkCodexModelRoute(args);
+    if (action === 'codex.route.read') return this.readCodexModelRoute(args);
+    if (action === 'usage.dashboard') return this.readUsageDashboard(args);
     if (action === 'claude.statusline.set') {
       if (!this.claudeStatusline) throw new Error('电脑上的连接器还不支持终端实时额度');
       this.claudeStatusline.set(Boolean(args?.enabled));
@@ -2592,6 +3781,9 @@ class Connector {
         if (this.isConnected?.()) this.publishPresence({ full: true });
       }
       return { enabled: this.lightMode.enabled(), changedAt: this.lightMode.changedAt() };
+    }
+    if (action === 'thread.mute') {
+      return this.setThreadMuted(args.threadId, Boolean(args.muted), Number(args.changedAt) || Date.now());
     }
     if (action === 'history.details') {
       const ids = (Array.isArray(args.ids) ? args.ids : []).filter((id) => typeof id === 'string').slice(0, 200);
@@ -2615,6 +3807,7 @@ class Connector {
     // wait for, or attempt to restart, an unrelated Codex app-server.
     if (action === 'file.list') return files.list(args.path, Number(args.cursor) || 0, Math.min(args.limit || 100, 200));
     if (action === 'file.read') return this.readFile(args);
+    if (action === 'file.videoPreview') return this.videoPreview(args);
     if (action === 'file.upload.begin') return this.beginUpload(args);
     if (action === 'file.upload.chunk') return this.writeUpload(args);
     if (action === 'file.upload.finish') return this.finishUpload(args);
@@ -2624,7 +3817,7 @@ class Connector {
       // six hours; concurrent requests share one local, no-turn probe.
       if (this.backends.has('claude')) {
         await this.refreshClaudeModels?.({ onlyIfStale: true });
-        this.refreshObservedClaudeModels?.();
+        await this.refreshObservedClaudeModels?.(true);
       }
       const backends = {};
       for (const [id, backend] of this.backends) backends[id] = { displayName: backend.displayName, capabilities: id === 'claude' && typeof this.claudeCapabilities === 'function' ? this.claudeCapabilities(backend.capabilities()) : backend.capabilities() };
@@ -2636,6 +3829,7 @@ class Connector {
     // File browsing and phone uploads are the connector's own, whatever agent
     // the thread runs on.
     if (backendId === 'claude' && !action.startsWith('file.')) { this.wireClaudeBackend(); return this.executeClaudeCommand(action, args); }
+    assertCodexOrClaudeFallback(action, backendId);
     if (this.idleHostRecyclePromise) await this.idleHostRecyclePromise;
     // Without Codex the Codex tab is simply empty; anything else Codex would
     // do gets a plain answer instead of a recovery attempt.
@@ -2647,8 +3841,15 @@ class Connector {
     // CodexClient readiness/restart surface. Only enter recovery when the
     // real client explicitly reports a dead app-server and can restart it.
     if (action !== 'capabilities' && this.codex?.ready === false && typeof this.codex.restart === 'function') {
-      await this.recoverCodex({ reason: 'command_requires_codex' });
-      if (this.codex?.ready === false) throw new Error('Codex app-server 正在恢复，请稍后重试');
+      const unavailable = cause => Object.assign(new Error('Codex app-server 正在恢复，请稍后重试', { cause }), {
+        code: 'codex_unavailable', delivery: 'not_sent',
+      });
+      try { await this.recoverCodex({ reason: 'command_requires_codex' }); }
+      catch (error) {
+        if (error.code === 'CODEX_NOT_INSTALLED') throw error;
+        throw unavailable(error);
+      }
+      if (this.codex?.ready === false) throw unavailable();
     }
     if (action === 'capabilities') {
       // Sent by a phone that just connected or switched to this computer:
@@ -2656,7 +3857,7 @@ class Connector {
       this.presenceFullDue = true;
       const read = (method) => this.codex.request(method, {}).catch((error) => ({ error: error.message || String(error) }));
       return Promise.all([read('model/list'), this.readCodexUsage(),
-        { codexVersion: this.codex.version, dangerousOperationsEnabled: this.codex.dangerousOperationsEnabled, sandboxShellBlocked: codexSandboxShellBlocked(), accounts: 'accounts.v1' },
+        { connectorVersion: CONNECTOR_VERSION, codexVersion: this.codex.version, dangerousOperationsEnabled: this.codex.dangerousOperationsEnabled, sandboxShellBlocked: codexSandboxShellBlocked(), questionSkip: Boolean(this.codexDesktopAnswer), accounts: 'accounts.v1' },
         read('collaborationMode/list')]);
     }
     if (action === 'thread.settings.read') {
@@ -2669,35 +3870,35 @@ class Connector {
       // to flip between strengths.  Keep cached fields only as fallbacks for
       // values that are genuinely absent from the durable record.
       const latest = this.readThreadSettings(args.threadId) || {};
-      const cached = this.threadState.get(args.threadId) || {};
+      const cached = this.restoredCodexSettings(args.threadId, latest);
       const merged = { ...cached };
       for (const [key, value] of Object.entries(latest)) {
         if (value !== null && value !== undefined && value !== '') merged[key] = value;
       }
-      return publicThreadSettings(merged);
+      return publicThreadSettings(effectiveThreadSettings(merged, cached, latest.settingsObservedAt));
     }
     if (action === 'thread.list') return this.codex.request('thread/list', { limit: Math.min(args.limit || 30, 100), cursor: args.cursor || null, archived: args.archived || false });
     if (action === 'thread.read') return this.readRecentCodexThread(args.threadId);
     if (action === 'history.sync') return this.requestHistoryBackfill(args.threadId);
     if (action === 'thread.new') {
-      const started = await this.codex.request('thread/start', await this.threadParams(args));
+      const started = await this.startCodexThread(args);
       const threadId = started?.thread?.id || started?.id || started?.threadId;
       if (threadId) this.claimBridgeThread(threadId, { source: 'mobile_new' });
       return started;
     }
     if (action === 'thread.newWithTurn') {
       const model = args.model || await this.resolveDefaultModel();
-      const started = await this.codex.request('thread/start', await this.threadParams({ ...args, model }));
+      const started = await this.startCodexThread({ ...args, model });
       const threadId = started.thread?.id || started.id;
       if (!threadId) throw new Error('Codex did not return a thread id');
-      this.threadState.set(threadId, { model, effort: args.effort, serviceTier: args.serviceTier,
-        permissionMode: args.permissionMode || args.mode || 'manual', collaborationMode: args.collaborationMode || 'default' });
       const turn = await this.startTurn({ ...args, model, threadId });
       return { threadId, turn };
     }
     if (action === 'thread.resume') {
       try {
-        const resumed = await this.codex.request('thread/resume', { threadId: args.threadId, ...await this.threadParams(args), excludeTurns: true });
+        const resumed = this.codexBackgroundOnly(args.threadId, args.driverMode)
+          ? await this.resumeThreadForBackground(args)
+          : await this.codex.request('thread/resume', { threadId: args.threadId, ...await this.threadParams(args), excludeTurns: true });
         this.claimBridgeThread(args.threadId, { source: 'mobile_resume' });
         return resumed;
       } catch (error) {
@@ -2718,7 +3919,10 @@ class Connector {
       if (currentOwner === 'desktop' && isDesktopTaskBusy(this.desktopStatuses?.get(args.threadId))) {
         throw new Error('Codex Desktop 正在使用此任务，请先完全退出或等待任务结束');
       }
-      if (this.desktopAdapter?.probe) {
+      if (this.codexBackgroundOnly(args.threadId, args.driverMode)) {
+        const response = await this.resumeOriginalCodexThread(args.threadId, 15_000);
+        if (response?.thread?.id !== args.threadId) throw new Error('后台未确认原对话，请稍后重试。');
+      } else if (this.desktopAdapter?.probe) {
         const probe = await this.desktopAdapter.probe(args.threadId, args.title || null);
         if (probe?.code === 'task_active') {
           this.markDesktopThread(args.threadId, 'Codex Desktop 持有当前任务写入权');
@@ -2749,15 +3953,43 @@ class Connector {
     if (action === 'turn.stop') {
       // A turn Codex Desktop runs lives in its own app-server: stop it with
       // the Desktop window's Stop button. Our own turns stop over the protocol.
-      const desktopTurn = !this.isBridgeOwnedThread(args.threadId) &&
+      const desktopTurn = this.codexDesktopUiDriven() && !this.isBridgeOwnedThread(args.threadId) &&
         (this.threadOwner?.(args.threadId)?.owner === 'desktop' ||
           /^desktop_/i.test(String(this.desktopStatuses?.get(args.threadId) || '')));
+      if (args.driverMode === 'background' && desktopTurn && !(await this.confirmCodexHostThread(args.threadId))) {
+        throw Object.assign(new Error('此轮由其他 Codex 窗口执行，请在原窗口停止'), { delivery: 'not_sent' });
+      }
       const stopOnDesktop = () => this.desktopAdapter.interrupt({ threadId: args.threadId, title: args.title || this.desktopTitles?.get(args.threadId) || null });
-      if (desktopTurn && this.desktopAdapter?.interrupt) return stopOnDesktop();
+      if (args.driverMode !== 'background' && desktopTurn && this.desktopAdapter?.interrupt) return stopOnDesktop();
+      // Nothing runs this task (the phone still shows it running because the
+      // end was lost, e.g. across a connector restart): clear that instead of
+      // reporting a failed stop.
+      const notRunning = () => {
+        // On a Mac the Codex app runs its tasks in its own app-server, which
+        // this connector cannot stop: "No active turn" here says nothing
+        // about a task its rollout shows running there.
+        const seen = this.desktopStatuses?.get(args.threadId);
+        if ((args.driverMode === 'background' || !this.codexDesktopUiDriven()) && /^desktop_/.test(String(seen || '')) && isLiveThreadStatus(seen)) {
+          throw new Error('这个任务正在电脑上的 Codex 应用里运行，请在电脑上停止。');
+        }
+        this.log(`stop: ${String(args.threadId).slice(0, 8)} is not running; clearing its running state`);
+        this.threadState.set(args.threadId, { ...(this.threadState.get(args.threadId) || {}), activeTurnId: null });
+        this.publishThreadStatus(args.threadId, 'completed', true, { quiet: true });
+        return { interrupted: false, notRunning: true };
+      };
+      let noActiveTurn = false;
       try {
         return await this.codex.request('turn/interrupt', { threadId: args.threadId, turnId: await this.activeTurnId(args.threadId, args.turnId) });
       } catch (error) {
-        if (this.desktopAdapter?.interrupt) return stopOnDesktop();
+        noActiveTurn = /No active turn/i.test(String(error?.message || error)) ||
+          args.driverMode === 'background' && isThreadNotFoundError(error);
+        if (!this.codexBackgroundOnly(args.threadId, args.driverMode) && this.desktopAdapter?.interrupt && this.codexDesktopUiDriven()) {
+          try { return await stopOnDesktop(); } catch (desktopError) {
+            if (noActiveTurn) return notRunning();
+            throw desktopError;
+          }
+        }
+        if (noActiveTurn) return notRunning();
         throw error;
       }
     }
@@ -2779,6 +4011,7 @@ class Connector {
     if (action === 'thread.rollback') return this.codex.request('thread/rollback', { threadId: args.threadId, numTurns: args.numTurns || 1 });
     if (action === 'thread.rename') return this.renameCodexOnDesktop(args.threadId, args.name);
     if (action === 'thread.pin') return this.pinCodexOnDesktop(args.threadId, Boolean(args.pinned));
+    if (action === 'thread.pin.reorder') return this.reorderCodexPinOnDesktop(args);
     if (action === 'thread.archive') {
       let result;
       try { result = await this.codex.request(args.archived ? 'thread/archive' : 'thread/unarchive', { threadId: args.threadId }); }
@@ -2792,13 +4025,17 @@ class Connector {
       return result;
     }
     if (action === 'settings.set') {
+      this.restoredCodexSettings(args.threadId);
+      if (this.threadState.get(args.threadId)?.invalidCodexSettings && !args.settings?.permissionMode) {
+        throw new Error('原对话的后台设置无法读取，请重新选择权限并保存。');
+      }
       // After a restart the in-memory settings are empty; start from what the
       // task last ran with, or unchanged fields (the model) would read as "默认".
       if (!this.threadState.get(args.threadId)?.model) {
         let saved = null; try { saved = this.readThreadSettings(args.threadId); } catch { /* none */ }
         if (saved) {
           const restored = {};
-          for (const key of ['permissionMode', 'model', 'effort', 'serviceTier']) if (saved[key]) restored[key] = saved[key];
+          for (const key of ['permissionMode', 'model', 'effort', 'serviceTier', 'nativeCodexPolicy']) if (saved[key]) restored[key] = saved[key];
           this.threadState.set(args.threadId, { ...restored, ...(this.threadState.get(args.threadId) || {}) });
         }
       }
@@ -2808,26 +4045,31 @@ class Connector {
       // shows) the change is simply kept for the next turn, not queued.
       const nextTurnOnly = (error) => this.connectorRunsThread(args.threadId) && isDesktopWriterBusyError(error);
       const currentPublic = publicThreadSettings(current);
-      const changedSettings = { ...(args.settings || {}) };
+      const changedSettings = {};
+      for (const key of ['model', 'effort', 'serviceTier', 'permissionMode', 'collaborationMode']) {
+        const value = current.pendingDesktopSettings?.[key];
+        if (value !== undefined) changedSettings[key] = value;
+      }
+      Object.assign(changedSettings, args.settings);
       if (!changedSettings.model && current.model) changedSettings.model = current.model;
       const next = { ...current, ...changedSettings };
       const title = args.title || args.threadTitle || null;
-      const desktopServiceTier = Object.prototype.hasOwnProperty.call(args.settings || {}, 'serviceTier')
-        ? args.settings.serviceTier ?? 'default'
+      const desktopServiceTier = Object.prototype.hasOwnProperty.call(changedSettings, 'serviceTier')
+        ? changedSettings.serviceTier ?? 'default'
         : undefined;
       const desktopRequest = {
         threadId: args.threadId,
         title,
         // The background protocol may require the current model even when it
         // was not changed. Do not send that fallback to Desktop UI controls.
-        model: args.settings?.model || undefined,
+        model: args.settings?.model || current.pendingDesktopSettings?.model || undefined,
         effort: changedSettings.effort,
         serviceTier: desktopServiceTier,
         permissionMode: changedSettings.permissionMode,
         collaborationMode: changedSettings.collaborationMode,
       };
       const queueForNextDesktopTurn = (reason) => {
-        return this.queuePendingSettings({ ...args, settings: desktopRequest }, reason);
+        return this.queuePendingSettings(args, reason);
       };
       // A Desktop task that is running takes the change with its next turn, as a
       // message sent while it runs does: its settings controls cannot be used
@@ -2848,7 +4090,14 @@ class Connector {
         throw error;
       }
       let result;
-      if (desktopRequest.collaborationMode) {
+      if (this.codexBackgroundOnly(args.threadId, args.driverMode) || current.pendingDesktopSettings?.driverMode === 'background') {
+        try {
+          result = await this.updateThreadSettingsInBackground(update, args.threadId);
+        } catch (error) {
+          if (isDesktopWriterBusyError(error) || isBackgroundSettingsRetryableError(error)) return queueForNextDesktopTurn('设置已保留，等待后台可用后应用');
+          throw error;
+        }
+      } else if (desktopRequest.collaborationMode) {
         try {
           result = await this.applyCollaborationModeSettings(desktopRequest, update, args.threadId);
         } catch (protocolError) {
@@ -2908,7 +4157,10 @@ class Connector {
       }
       const confirmedMode = result?.effectiveCollaborationMode || desktopRequest.collaborationMode || currentPublic.effectiveCollaborationMode;
       const confirmedState = {
-        ...next,
+        ...this.threadState.get(args.threadId),
+        ...changedSettings,
+        ...(changedSettings.permissionMode ? { nativeCodexPolicy: undefined } : {}),
+        settingsOverrides: updatedThreadSettingsOverrides(current.settingsOverrides, { ...current.pendingDesktopSettings, ...args.settings }),
         collaborationMode: confirmedMode,
         effectiveCollaborationMode: confirmedMode,
         desiredCollaborationMode: desktopRequest.collaborationMode || confirmedMode,
@@ -2918,7 +4170,7 @@ class Connector {
         pendingDesktopSettings: null,
         pendingDesktopSettingsNextRetryAt: null,
       };
-      this.threadState.set(args.threadId, confirmedState);
+      this.recordCodexSettings(args.threadId, confirmedState, this.codexBackgroundOnly(args.threadId, args.driverMode) || current.pendingDesktopSettings?.driverMode === 'background');
       const effective = publicThreadSettings({ ...confirmedState, ...update, nextTurn: true });
       this.emit('thread.settings', args.threadId, { threadId: args.threadId, settings: effective, nextTurn: true, updatedAt: Date.now() });
       return { ...effective, applied: true, nextTurn: true, result };
@@ -2929,7 +4181,8 @@ class Connector {
   async threadParams(args) {
     const mode = args.permissionMode || args.mode || 'manual';
     const model = args.model || await this.resolveDefaultModel();
-    return { cwd: args.cwd || this.config.workspace, model, effort: args.effort || null,
+    return { cwd: args.cwd || this.config.workspace, model,
+      ...(args.effort ? { config: { model_reasoning_effort: args.effort } } : {}),
       // Same mapping as startTurn: "帮我批准" (auto) asks only when needed.
       serviceTier: args.serviceTier || null, approvalPolicy: mode === 'yolo' ? 'never' : mode === 'auto' ? 'on-request' : 'untrusted',
       sandbox: mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
@@ -2947,8 +4200,25 @@ class Connector {
     return this.defaultModelId;
   }
 
+  async startCodexThread(args) {
+    const params = await this.threadParams(args);
+    if (this.idleHostRecyclePromise) await this.idleHostRecyclePromise;
+    const result = await this.codex.request('thread/start', params);
+    this.codexThreadGeneration = (this.codexThreadGeneration || 0) + 1;
+    const threadId = result?.thread?.id || result?.id || result?.threadId;
+    if (threadId) {
+      const initial = { model: params.model,
+        effort: args.effort, serviceTier: args.serviceTier, permissionMode: args.permissionMode || args.mode || 'manual',
+        collaborationMode: args.collaborationMode || 'default' };
+      this.recordCodexSettings(threadId, { ...this.threadState.get(threadId), ...initial,
+        settingsOverrides: updatedThreadSettingsOverrides(null, initial), needsCodexSubscription: false }, true);
+    }
+    return result;
+  }
+
   async startTurn(args, beforeWrite = () => {}) {
-    let state = this.threadState.get(args.threadId) || {};
+    let state = this.restoredCodexSettings(args.threadId);
+    if (state.invalidCodexSettings) throw new Error('原对话的后台设置无法读取，请重新选择权限并保存。');
     // threadState lives in memory: after a connector restart it is empty, and
     // the permissions below would then quietly turn a full-access task into
     // "请求批准" (and a chosen model into the default). The rollout keeps what
@@ -2957,19 +4227,41 @@ class Connector {
       let saved = null; try { saved = this.readThreadSettings?.(args.threadId); } catch { /* no rollout yet */ }
       if (saved) {
         const restored = {};
-        for (const key of ['permissionMode', 'model', 'effort', 'serviceTier']) if (saved[key] && state[key] == null) restored[key] = saved[key];
+        for (const key of ['permissionMode', 'model', 'effort', 'serviceTier', 'nativeCodexPolicy']) if (saved[key] && state[key] == null) restored[key] = saved[key];
         state = { ...state, ...restored };
         this.threadState.set(args.threadId, state);
       }
     }
     const mode = state.permissionMode || state.mode || 'manual';
     if (mode === 'yolo' && !this.codex.dangerousOperationsEnabled) throw new Error('Codex protocol compatibility is unknown; YOLO is disabled');
-    const permissions = mode === 'yolo'
+    const original = state.nativeCodexPolicy;
+    const permissions = original
+      ? nativePermissionParams(original)
+      : mode === 'yolo'
       ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } }
       : { approvalPolicy: mode === 'auto' ? 'on-request' : 'untrusted', sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
           ...(mode === 'auto' ? { approvalsReviewer: 'auto_review' } : {}) };
     const model = state.model || args.model || await this.resolveDefaultModel();
     const input = codexInput(args.text, this.resolveAttachments(args.threadId, args.attachments), args.requestId);
+    // Codex may keep an unsubscribed thread loaded. A start on it can succeed
+    // without delivering approvals or completion notifications to our client.
+    const retainedOwner = state.needsCodexSubscription == null && this.codex?.mode === 'host' && !state.activeTurnId
+      ? this.threadOwner(args.threadId) : null;
+    // A newly started thread is subscribed already. Before the first write
+    // there is no rollout to resume, even if the worker has just handed over.
+    if (state.needsCodexSubscription || (retainedOwner?.source !== 'mobile_new' && this.isCurrentCodexHostOwner(retainedOwner))) {
+      let original;
+      try {
+        original = (await this.resumeOriginalCodexThread(args.threadId, 30_000))?.thread;
+      } catch (error) {
+        if (state.needsCodexSubscription || !retainedOwner || !/no rollout found for thread id/i.test(error.message)) throw error;
+        original = (await this.codex.request('thread/read', { threadId: args.threadId, includeTurns: false }, 5000))?.thread;
+        if (!isUnwrittenCodexThread(original)) throw error;
+      }
+      if (original?.id !== args.threadId) throw Object.assign(new Error('后台未确认原对话，请稍后重试。'), { delivery: 'not_sent' });
+      state = { ...this.threadState.get(args.threadId), needsCodexSubscription: false };
+      this.threadState.set(args.threadId, state);
+    }
     beforeWrite();
     const result = await this.codex.request('turn/start', { threadId: args.threadId, input,
       // cwd overrides the thread's own directory for this and later turns, so
@@ -2979,12 +4271,43 @@ class Connector {
       ...(state.collaborationMode ? { collaborationMode: { mode: state.collaborationMode === 'plan' ? 'plan' : 'default', settings: modeSettings(model, state.effort || args.effort) } } : {}),
       ...permissions }, 45_000);
     const activeTurnId = result.turn?.id || result.id;
-    if (activeTurnId) {
-      this.threadState.set(args.threadId, { ...state, activeTurnId });
+    if (activeTurnId && this.protocolTerminalTurns?.get(args.threadId) !== activeTurnId &&
+        this.rolloutTerminalWatermarks?.get(args.threadId)?.turnId !== activeTurnId) {
+      this.threadState.set(args.threadId, { ...this.threadState.get(args.threadId), activeTurnId });
       this.mobileOwnedThreads.add(args.threadId);
       this.claimBridgeThread(args.threadId, { source: 'mobile_turn' });
     }
     return result;
+  }
+
+  recordCodexSettings(threadId, state, background) {
+    this.codexSettingsStore?.save(threadId, state, background);
+    if (!state.pendingDesktopSettings || state.pendingDesktopSettings.permissionMode) delete state.invalidCodexSettings;
+    this.threadState.set(threadId, state);
+  }
+
+  restoredCodexSettings(threadId, observed) {
+    const state = this.threadState?.get(threadId) || {};
+    if (!state.restoreCodexSettings) return state;
+    const latest = observed ?? this.readThreadSettings(threadId) ?? {};
+    // A newer desktop change wins. A queued change remains pending until
+    // its original thread acknowledges it, and must never become a permission
+    // or collaboration-mode change merely because a worker was restarted.
+    const applied = effectiveThreadSettings(latest, { settingsOverrides: state.settingsOverrides }, latest.settingsObservedAt);
+    const restored = { ...state, restoreCodexSettings: false };
+    for (const key of ['model', 'effort', 'serviceTier', 'permissionMode', 'collaborationMode', 'nativeCodexPolicy']) {
+      if (applied[key] !== undefined) restored[key] = applied[key];
+    }
+    this.threadState.set(threadId, restored);
+    return restored;
+  }
+
+  // Phone messages and stops reach a task Codex Desktop holds through its
+  // window: UI Automation on Windows, khLink.app (Accessibility) on a Mac
+  // (from 0.3.15). KHLINK_MAC_CODEX_DESKTOP=0 turns the Mac window path off;
+  // the connector's own app-server then sends and stops.
+  codexDesktopUiDriven() {
+    return process.platform !== 'darwin' || process.env.KHLINK_MAC_CODEX_DESKTOP !== '0';
   }
 
   async activeTurnId(threadId, supplied) {
@@ -3031,8 +4354,8 @@ class Connector {
       const settings = readLatestThreadSettings(file);
       if (settings) return settings;
     }
-    const cached = this.threadState.get(threadId);
-    return cached ? publicThreadSettings(cached) : null;
+    const cached = this.threadState?.get(threadId);
+    return cached ? publicThreadSettings(cached, true) : null;
   }
 
   onApproval(message) {
@@ -3053,36 +4376,100 @@ class Connector {
   }
 
   resolveApproval(payload) {
+    // Antigravity ACP approvals are keyed by requestId/rpcId (`ag-acp-...`).
+    const agReqId = String(payload.requestId || payload.rpcId || '').trim();
+    if (payload.backend === 'antigravity'
+      || (agReqId && this.antigravityAcpApprovals?.has?.(agReqId))
+      || (payload.threadId && this.threadBackendId(payload.threadId) === 'antigravity')) {
+      return this.resolveAntigravityAcpApproval?.(payload) ?? false;
+    }
     // Claude approvals/questions are keyed by threadId + requestId, not a Codex rpcId.
     if (payload.backend === 'claude' || (payload.threadId && this.threadBackendId(payload.threadId) === 'claude')) {
-      if (payload.answers || payload.semanticAnswer) return this.claude.answerQuestion(payload.threadId, payload.requestId, payload.answers || payload.semanticAnswer);
-      return this.claude.resolveApproval(payload.threadId, payload.requestId, payload.decision === 'accept' || payload.decision === 'allow' || payload.approved === true);
+      let result;
+      if (payload.answers || payload.semanticAnswer) {
+        const pending = this.claude.sessions?.get?.(payload.threadId)?.pendingApprovals?.get?.(payload.requestId);
+        let answers = payload.answers;
+        if (!answers && payload.semanticAnswer) {
+          const supplied = payload.semanticAnswer.answers || {};
+          answers = {};
+          for (const question of pending?.input?.questions || []) {
+            const key = String(question.question || '');
+            const value = supplied[key] || supplied[question.id] || {};
+            const selected = Array.isArray(value.selected) ? value.selected.filter(v => typeof v === 'string' && v.trim()) : [];
+            const custom = typeof value.customText === 'string' ? value.customText.trim() : '';
+            if (key && (selected.length || custom)) answers[key] = [...selected, ...(custom ? [custom] : [])].join('、');
+          }
+        }
+        if (!answers || typeof answers !== 'object' || !Object.keys(answers).length ||
+            (pending?.input?.questions || []).some(question => typeof answers[question.question] !== 'string' || !answers[question.question].trim())) return false;
+        result = this.claude.answerQuestion(payload.threadId, payload.requestId, answers);
+      } else result = this.claude.resolveApproval(payload.threadId, payload.requestId, payload.decision === 'accept' || payload.decision === 'allow' || payload.approved === true);
+      if (result === true) this.emit('approval.resolved', payload.threadId, { rpcId: String(payload.requestId), threadId: payload.threadId });
+      return result;
     }
     const pending = this.codex.serverRequests.get(String(payload.rpcId));
     // An answer the app-server is no longer waiting for (answered elsewhere, turn over) is dropped; say so.
     if (!pending) {
       this.log(`approval ${payload.rpcId} (${payload.decision || 'answer'}) has no pending request`);
       this.emit('approval.result', payload.threadId || null, { rpcId: String(payload.rpcId), accepted: false, expired: true, message: '这个请求已结束或已由其他设备处理，请刷新对话。' });
-      return;
+      return false;
     }
     const threadId = pending.params?.threadId || null;
     if (payload.threadId && threadId && payload.threadId !== threadId) {
       this.emit('approval.result', payload.threadId, { rpcId: String(payload.rpcId), accepted: false, message: '问题所属对话不一致，未提交回答。' });
-      return;
+      return false;
     }
     if (payload.semanticAnswer) {
       this.codex.respond(pending.id, semanticAnswerResult(pending, payload.semanticAnswer));
       if (threadId) this.publishThreadStatus(threadId, 'mobile_running');
-      return;
+      return true;
+    }
+    if (payload.answers && (pending.method === 'item/tool/requestUserInput' || Array.isArray(pending.params?.questions) || Array.isArray(pending.params?.options))) {
+      const request = normalizeMobileInputRequest(pending.method, pending.params);
+      const questions = request.questions || [];
+      const ids = new Set(questions.map(question => question.id));
+      const answers = payload.answers;
+      if (!answers || typeof answers !== 'object' || Array.isArray(answers) || !questions.length ||
+          Object.keys(answers).some(id => !ids.has(id)) || questions.some(question => {
+            const value = answers[question.id];
+            if (!value) return question.required;
+            return !Array.isArray(value.answers) || value.answers.some(answer => typeof answer !== 'string' || !answer.trim()) ||
+              (question.required && !value.answers.length);
+          })) return false;
+      this.codex.respond(pending.id, { answers });
+      if (threadId) this.publishThreadStatus(threadId, 'mobile_running');
+      return true;
     }
     if (payload.result) {
       this.codex.respond(pending.id, payload.result);
       if (threadId) this.publishThreadStatus(threadId, 'mobile_running');
-      return;
+      return true;
     }
+    const always = payload.decision === 'acceptAlways' || payload.decision === 'always';
     const session = payload.decision === 'acceptForSession';
-    const accept = payload.decision === 'accept' || session; let result;
-    if (pending.method === 'item/permissions/requestApproval') result = accept ? { permissions: pending.params?.permissions || {}, scope: 'session' } : { permissions: {}, scope: 'turn' };
+    const cancel = payload.decision === 'cancel';
+    const accept = payload.decision === 'accept' || payload.decision === 'allow' || payload.approved === true || session || always;
+    let result;
+    if (pending.method === 'mcpServer/elicitation/request') {
+      const mode = String(pending.params?.mode || 'form').toLowerCase();
+      const meta = pending.params?._meta && typeof pending.params._meta === 'object' ? pending.params._meta : {};
+      const persistModes = normalizeElicitationPersistModes(meta.persist);
+      const isComputerUse = isComputerUseElicitation(pending.params);
+      if (cancel) {
+        result = { action: 'cancel', content: null, _meta: null };
+      } else if (!accept) {
+        result = { action: 'decline', content: null, _meta: null };
+      } else {
+        let persist = null;
+        if (always && persistModes.includes('always')) persist = 'always';
+        else if (session && persistModes.includes('session')) persist = 'session';
+        else if (isComputerUse && persistModes.includes('session')) persist = 'session';
+        const content = mode === 'url'
+          ? null
+          : (payload.content && typeof payload.content === 'object' && !Array.isArray(payload.content) ? payload.content : {});
+        result = { action: 'accept', content, _meta: persist ? { persist } : null };
+      }
+    } else if (pending.method === 'item/permissions/requestApproval') result = { permissions: accept ? pending.params?.permissions || {} : {}, scope: session ? 'session' : 'turn' };
     else if (pending.method === 'applyPatchApproval' || pending.method === 'execCommandApproval') result = { decision: accept ? (session ? 'approved_for_session' : 'approved') : 'denied' };
     // Declining a question means answering nothing, not an approval decision.
     else if (pending.method === 'item/tool/requestUserInput' || Array.isArray(pending.params?.questions)) result = { answers: {} };
@@ -3090,14 +4477,31 @@ class Connector {
     console.log(`[fengzhu-connect] approval ${pending.method} -> ${JSON.stringify(result).slice(0, 120)}`);
     this.codex.respond(pending.id, result);
     if (threadId) this.publishThreadStatus(threadId, 'mobile_running');
+    return true;
+  }
+
+  // Hourly log of what phones fetched (relay category ws.file.result); a
+  // logging failure never fails the phone's request.
+  noteFileRead(action, args, result, sourceDeviceId) {
+    try {
+      const { FileReadStats, replyBytes } = require('./file-read-stats');
+      this.fileReadStats ||= new FileReadStats((line) => console.log(line));
+      this.fileReadStats.add(action, args || {}, result || {}, replyBytes(result), sourceDeviceId);
+    } catch { /* traffic log only */ }
   }
 
   readFile(args) {
     const target = files.assertReadable(files.validateLocalPath(args.path)); const stat = fs.statSync(target);
     if (!stat.isFile()) throw new Error('Not a file');
-    const offset = Math.max(0, Number(args.offset) || 0); const size = Math.min(512 * 1024, Number(args.size) || 512 * 1024);
-    const fd = fs.openSync(target, 'r'); const buffer = Buffer.alloc(Math.min(size, Math.max(0, stat.size - offset)));
-    try { fs.readSync(fd, buffer, 0, buffer.length, offset); } finally { fs.closeSync(fd); }
+    const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+    const rawSize = Number(args.size);
+    const size = Math.max(1, Math.min(512 * 1024, Number.isFinite(rawSize) && rawSize !== 0 ? Math.floor(rawSize) : 512 * 1024));
+    const fd = fs.openSync(target, 'r');
+    let buffer;
+    try {
+      buffer = Buffer.alloc(Math.min(size, Math.max(0, stat.size - offset)));
+      if (buffer.length > 0) fs.readSync(fd, buffer, 0, buffer.length, offset);
+    } finally { fs.closeSync(fd); }
     // modifiedAt lets the phone tell a cached copy from a file changed since (an agent edited it).
     const result = { path: target, offset, total: stat.size, modifiedAt: Math.round(stat.mtimeMs), eof: offset + buffer.length >= stat.size };
     // A phone that asks for binary gets the bytes beside the JSON (see encryptBlob); older phones get base64 data.
@@ -3105,8 +4509,17 @@ class Connector {
     return { ...result, data: buffer.toString('base64') };
   }
 
+  // A 720p copy of a big video for watching on the phone (see video-previews.js).
+  videoPreview(args) {
+    const target = files.assertReadable(files.validateLocalPath(args.path));
+    const { VideoPreviews } = require('./video-previews');
+    this.videoPreviews ||= new VideoPreviews();
+    return this.videoPreviews.request(target);
+  }
+
   uploadRoot(threadId) {
-    const safeThread = String(threadId || 'unassigned').replace(/[^a-zA-Z0-9._-]/g, '_');
+    let safeThread = String(threadId || 'unassigned').replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!safeThread || safeThread === '.' || safeThread === '..') safeThread = 'unassigned';
     return path.join(os.tmpdir(), 'FengzhuAgentBridge', 'uploads', safeThread);
   }
 
@@ -3122,11 +4535,12 @@ class Connector {
     if (this.uploads.has(uploadId)) throw new Error('Upload already exists');
     const dir = this.uploadRoot(args.threadId);
     fs.mkdirSync(dir, { recursive: true }); const target = path.join(dir, `${uploadId}-${name}`);
+    const now = Date.now();
     const fd = fs.openSync(target, 'wx'); this.uploads.set(uploadId, {
       fd, target, offset: 0, threadId: args.threadId, name, mimeType: args.mimeType ? String(args.mimeType) : null,
-      createdAt: Date.now(),
+      createdAt: now, lastActivityAt: now,
     });
-    return { uploadId, chunkSize: 512 * 1024, expiresAt: Date.now() + 24 * 60 * 60_000 };
+    return { uploadId, chunkSize: 512 * 1024, expiresAt: now + 24 * 60 * 60_000 };
   }
 
   writeUpload(args) {
@@ -3135,6 +4549,7 @@ class Connector {
     if (!data.length || data.length > 512 * 1024) throw new Error('Invalid upload chunk');
     const offset = Number(args.offset); if (offset !== item.offset) throw new Error(`Expected offset ${item.offset}`);
     fs.writeSync(item.fd, data, 0, data.length, item.offset); item.offset += data.length;
+    item.lastActivityAt = Date.now();
     return { uploadId: args.uploadId, offset: item.offset };
   }
 
@@ -3167,6 +4582,24 @@ class Connector {
     return { uploadId: args.uploadId, aborted: true };
   }
 
+  sweepStaleUploads(maxIdleMs = 30 * 60_000, now = Date.now()) {
+    let closed = 0;
+    for (const [uploadId, item] of [...(this.uploads || [])]) {
+      const last = Number(item?.lastActivityAt || item?.createdAt) || 0;
+      if (now - last > maxIdleMs) {
+        this.abortUpload({ uploadId });
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  closeAllUploads() {
+    for (const uploadId of [...(this.uploads?.keys?.() || [])]) {
+      this.abortUpload({ uploadId });
+    }
+  }
+
   resolveAttachments(threadId, value) {
     return normalizeAttachments(value).map((item) => {
       if (!item.attachmentId || !this.attachmentStore) return item;
@@ -3186,6 +4619,12 @@ class Connector {
   cleanUploads() {
     const root = path.join(os.tmpdir(), 'FengzhuAgentBridge', 'uploads'); if (!fs.existsSync(root)) return;
     const cutoff = Date.now() - 24 * 60 * 60_000;
+    const retainedPaths = new Set();
+    try {
+      for (const item of this.attachmentStore?.clean?.() || []) {
+        if (item?.path) retainedPaths.add(path.resolve(item.path).toLowerCase());
+      }
+    } catch {}
     for (const [uploadId, item] of this.uploads) {
       if ((item.createdAt || 0) >= cutoff) continue;
       this.abortUpload({ uploadId });
@@ -3195,6 +4634,7 @@ class Connector {
       const dir = path.join(root, thread.name);
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isFile()) continue; const target = path.join(dir, entry.name);
+        if (retainedPaths.has(path.resolve(target).toLowerCase())) continue;
         try { if (fs.statSync(target).mtimeMs < cutoff) fs.unlinkSync(target); } catch {}
       }
     }
@@ -3219,12 +4659,33 @@ class Connector {
     return this.syncThread(thread, Boolean(thread.archived), null, true);
   }
 
+  // A desktop-owned turn can keep appending locally while the app-server is
+  // disconnected or fs.watch misses an append. Feed the ordinary serialized
+  // reader directly so both the local mirror and the relay get the same IDs.
+  async syncWorkbenchCodexThread(threadId) {
+    if (!validThreadId(threadId) || this.stopping) return false;
+    const knownFile = this.rolloutFilesByThread?.get(threadId);
+    const file = knownFile || this.codexStatusMetadata(threadId)?.path;
+    if (!file || sessionThreadId(file) !== threadId) return false;
+    const stat = await fs.promises.stat(file).catch(() => null);
+    if (!stat || !stat.size || this.rolloutOffsets.get(file) === stat.size) return false;
+    return this.syncDesktopRollout(threadId, file, { prioritizeWorkbenchTail: true });
+  }
+
   // Codex asking the user something (request_user_input) in a desktop turn.
   // Only the narrowly supported single-choice form can be answered through
   // the Desktop UI; other forms remain explicitly desktop-only.
-  trackCodexWaiting(threadId, record) {
+  trackCodexWaiting(threadId, record, file) {
+    const event = questionEvent(record);
+    if (event?.type === 'answer') this.retireAnsweredFailures(threadId, record);
+    // The native answer can land after the window driver's confirmation timeout.
+    // The generic message matcher intentionally ignores these rows. Recheck the
+    // raw records after the saved submission offset when live history sees a reply.
+    if (file && event?.type === 'answer' && this.followups?.items) {
+      this.reconcileNativeAsyncFollowups(threadId, file);
+    }
     this.codexQuestionTracker ||= new CodexQuestionTracker();
-    const questionChanged = this.codexQuestionTracker.consume(threadId, record);
+    const questionChanged = event ? this.codexQuestionTracker.apply(threadId, event) : false;
     this.codexWaiting ||= new Map();
     const payload = record?.payload || {};
     const current = this.codexWaiting.get(threadId);
@@ -3247,6 +4708,7 @@ class Connector {
         summary: first ? `Codex 在问你：${first.slice(0, 60)}` : 'Codex 在等你回答', description: '', questions,
         waitingAt: Date.parse(record.timestamp) || Date.now() };
       waiting.answerable = Boolean(this.codexDesktopAnswer) && canAnswerDesktopQuestion(waiting);
+      waiting.canSkip = waiting.answerable;
       this.codexWaiting.set(threadId, waiting);
       return true;
     }
@@ -3257,23 +4719,126 @@ class Connector {
     return questionChanged;
   }
 
-  codexQuestionThreadInfo(threadId) {
+  /** Another active (not archived) Codex task shows the same title. */
+  codexTitleShared(threadId, title) {
+    const stateFile = (this.codexStateFile && fs.existsSync(this.codexStateFile))
+      ? this.codexStateFile
+      : resolveCodexStateFile();
+    if (!stateFile || !fs.existsSync(stateFile)) return false;
     try {
-      const { DatabaseSync } = require('./backends/antigravity').loadSqlite();
-      const db = new DatabaseSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'state_5.sqlite'), { readOnly: true });
+      const db = openCodexStateDb(stateFile);
       try {
-        const row = db.prepare('select name, title, rollout_path, archived from threads where id = ?').get(threadId);
-        const title = String(row?.name || row?.title || '').trim();
-        if (!row || row.archived || !title || !row.rollout_path) return null;
-        // The UIA tree exposes the visible title, not the thread ID. Refuse
-        // duplicate titles rather than risk answering another conversation.
-        const matches = db.prepare('select count(*) as n from threads where name = ? or title = ?').get(title, title);
-        return Number(matches.n) === 1 ? { title, file: row.rollout_path } : null;
+        const want = String(title || '').trim();
+        if (!want) return false;
+        const hasName = tableColumns(db, 'threads').has('name');
+        const expr = hasName ? `coalesce(nullif(trim(name), ''), trim(title))` : `trim(title)`;
+        return db.prepare(`select count(*) as n from threads where id != ? and not archived
+          and ${expr} = ?`).get(threadId, want).n > 0;
       } finally { db.close(); }
-    } catch { return null; }
+    } catch { return false; }
+  }
+
+  codexQuestionThreadInfo(threadId) {
+    const logDiagnostic = (detail) => {
+      if (this && this !== Connector.prototype && typeof this.log === 'function') this.log(detail);
+    };
+    const dbFile = resolveCodexStateFile();
+    try {
+      const db = openCodexStateDb(dbFile);
+      try {
+        const hasName = tableColumns(db, 'threads').has('name');
+        const row = db.prepare(
+          hasName
+            ? 'select name, title, rollout_path, archived from threads where id = ?'
+            : 'select null as name, title, rollout_path, archived from threads where id = ?'
+        ).get(threadId);
+        const title = String(row?.name || '').trim() || String(row?.title || '').trim();
+        if (!row || row.archived || !title || !row.rollout_path) {
+          const reason = !row ? 'missing_row' : row.archived ? 'archived' : !title ? 'empty_title' : 'missing_rollout';
+          logDiagnostic(`codexQuestionThreadInfo ${String(threadId).slice(0, 8)} unmatched (${reason}) db=${dbFile}`);
+          return null;
+        }
+        // Desktop displays the custom name if one exists. An archived copy is
+        // absent from the active sidebar, but may still be open in the window.
+        const expr = hasName ? `coalesce(nullif(trim(name), ''), trim(title))` : `trim(title)`;
+        const matches = db.prepare(`select id, archived from threads
+          where ${expr} = ?`).all(title);
+        const active = matches.filter(candidate => !candidate.archived);
+        if (active.length !== 1 || active[0].id !== threadId) {
+          logDiagnostic(`codexQuestionThreadInfo ${String(threadId).slice(0, 8)} ambiguous (active=${active.length} total=${matches.length}) db=${dbFile}`);
+          return null;
+        }
+        let file = row.rollout_path;
+        if (!fs.existsSync(file)) {
+          const stripped = String(file).replace(/^\\\\\?\\/, '');
+          const mapped = this?.rolloutFilesByThread?.get?.(threadId);
+          if (stripped !== file && fs.existsSync(stripped)) file = stripped;
+          else if (mapped && fs.existsSync(mapped)) file = mapped;
+        }
+        return { title, file, archivedNamesake: matches.length > 1 };
+      } finally { db.close(); }
+    } catch (error) {
+      logDiagnostic(`codexQuestionThreadInfo ${String(threadId).slice(0, 8)} failed (${error?.code || error?.message || error}) db=${dbFile}`);
+      return null;
+    }
+  }
+
+  questionReceipts() {
+    const file = this.config?.configFile ? path.join(path.dirname(this.config.configFile), 'codex-question-receipts.dat') : null;
+    return this.codexQuestionReceipts ||= new SendReceipts(file);
+  }
+
+  async submitSkippedQuestions(threadId, rows) {
+    if (!this.codexDesktopAnswer || !Array.isArray(rows) || !rows.length || rows.length > 8) throw new Error('此电脑暂不支持跳过这组问题');
+    const replies = rows.map((row, index) => {
+      let id;
+      try { id = JSON.parse(row?.id); } catch { /* invalid ID */ }
+      if (!Array.isArray(id) || id.length !== 3 || id[0] !== 'request_user_input_async' || typeof id[1] !== 'string' || !id[1] || id[2] !== index ||
+          typeof row.question !== 'string' || (row.skip === true ? row.answer != null : typeof row.answer !== 'string' || !row.answer.trim() ||
+          row.answer.length > 4000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(row.answer))) throw new Error('问题或回答格式有误');
+      return { questionId: row.id, callId: id[1], question: row.question, skip: row.skip === true, value: row.answer?.trim() };
+    });
+    const skipped = replies.filter(row => row.skip).map(row => row.questionId);
+    if (!skipped.length || replies.some(row => row.callId !== replies[0].callId)) throw new Error('请选择同一组里的待跳过问题');
+    const key = crypto.createHash('sha256').update(JSON.stringify(['async-skip', threadId, replies[0].callId])).digest('hex');
+    const receipt = this.questionReceipts().get(key);
+    const signature = crypto.createHash('sha256').update(JSON.stringify(replies)).digest('hex');
+    if (receipt?.state === 'started' && receipt.signature === signature) return { skipped };
+    if (receipt && receipt.state !== 'failed') throw new Error('此问题已处理或结果待确认，请检查电脑');
+    const info = this.codexQuestionThreadInfo(threadId);
+    const prepared = info && prepareAsyncAnswers(replies, readRolloutEvidence(info.file, 16 * 1024 * 1024), true);
+    if (!prepared) throw new Error('电脑上的问题已变化，请刷新对话');
+    const offset = fs.statSync(info.file).size;
+    if (!receipt) this.codexQuestionReceipts.begin(key, 'codex-question', { threadId });
+    this.codexQuestionReceipts.update(key, { state: 'dispatching', signature });
+    let result;
+    try { result = await this.codexDesktopAnswer.answer({ threadId, title: info.title, archivedNamesake: info.archivedNamesake, ...prepared, asynchronous: true }); }
+    catch { result = { delivery: 'uncertain' }; }
+    const answered = replies.filter(row => !row.skip);
+    let confirmed = !answered.length && result.code === 'skipped' && result.delivery === 'confirmed';
+    if (answered.length && result.delivery !== 'not_sent') {
+      for (let i = 0; i <= (this.nativeAsyncReceiptChecks ?? 20); i++) {
+        if (nativeAsyncAnswerAfter(info.file, offset, answered)) { confirmed = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+    if (!confirmed) {
+      this.codexQuestionReceipts.update(key, { state: result.delivery === 'not_sent' ? 'failed' : 'uncertain' });
+      throw new Error(result.delivery === 'not_sent' ? '电脑当前没有可跳过的对应问题，或正在编辑回答' : '结果尚未确认，请检查电脑后再操作');
+    }
+    this.codexQuestionReceipts.update(key, { state: 'started' });
+    this.codexQuestionTracker ||= new CodexQuestionTracker();
+    this.codexQuestionTracker.apply(threadId, { type: 'answer', at: Date.now(), ids: replies.map(row => row.questionId) });
+    this.emit('codex.question.skipped', threadId, { ids: skipped });
+    this.publishCodexQuestionState(threadId);
+    return { skipped };
   }
 
   async answerCodexOnDesktop(threadId, args) {
+    if (String(args?.requestId || '').startsWith('codex-ap:') ||
+        (this.desktopApprovalPrompts?.has(threadId) && args?.choice && !args?.answers)) {
+      return this.answerCodexDesktopApproval(threadId, args);
+    }
     if (!this.codexDesktopAnswer) throw new Error('这台电脑暂不支持在手机回答此问题，请在电脑上操作');
     return this.withCodexDesktopWindowLock(async () => {
       const waiting = this.codexWaiting?.get(threadId);
@@ -3282,14 +4847,12 @@ class Connector {
       const info = this.codexQuestionThreadInfo(threadId);
       if (!info || questionRolloutState(info.file, waiting.requestId).state !== 'waiting') throw new Error('电脑上的问题已变化，请刷新后检查');
       const key = crypto.createHash('sha256').update(JSON.stringify([threadId, waiting.requestId])).digest('hex');
-      const receiptFile = this.config?.configFile ? path.join(path.dirname(this.config.configFile), 'codex-question-receipts.dat') : null;
-      this.codexQuestionReceipts ||= new SendReceipts(receiptFile);
-      let receipt = this.codexQuestionReceipts.get(key);
+      let receipt = this.questionReceipts().get(key);
       if (receipt && receipt.state !== 'failed') throw new Error('上次回答结果尚未确认，请检查电脑；系统不会自动重发');
       if (receipt) this.codexQuestionReceipts.update(key, { state: 'dispatching', reason: null });
       else receipt = this.codexQuestionReceipts.begin(key, 'codex-question', { threadId, text: '' });
       let result;
-      try { result = await this.codexDesktopAnswer.answer({ threadId, title: info.title, question: waiting.questions[0], answer }); }
+      try { result = await this.codexDesktopAnswer.answer({ threadId, title: info.title, archivedNamesake: info.archivedNamesake, question: waiting.questions[0], answer }); }
       catch { result = { delivery: 'uncertain' }; }
       // Even a successful UIA invocation is not proof the original RPC was
       // answered. Only the matching call_id and value are a positive receipt.
@@ -3311,6 +4874,69 @@ class Connector {
       if (result.code === 'draft_present') throw new Error('电脑上的问题已有未发送的回答，请先处理电脑上的内容');
       throw new Error('电脑上的问题暂时无法安全回答，请在电脑上检查');
     });
+  }
+
+  async answerCodexDesktopApproval(threadId, args) {
+    if (!this.desktopAdapter?.resolveApproval) {
+      throw new Error('这台电脑暂不支持在手机处理此批准请求，请在电脑上操作');
+    }
+    return this.withCodexDesktopWindowLock(async () => {
+      const waiting = this.desktopApprovalPrompts?.get(threadId);
+      const requestedId = String(args?.requestId || '').trim();
+      if (!waiting || (requestedId && waiting.requestId !== requestedId)) {
+        throw new Error('电脑上的批准弹窗已变化或已处理，请刷新后查看');
+      }
+      const button = matchDesktopApprovalChoice(waiting.choices, args?.choice);
+      if (!button) {
+        throw new Error('所选操作与电脑上当前的批准按钮不匹配，请刷新后查看');
+      }
+      const title = this.desktopTitles?.get(threadId) || this.codexQuestionThreadInfo(threadId)?.title || '';
+      const result = await this.desktopAdapter.resolveApproval({
+        threadId,
+        title,
+        cardTitle: waiting.summary,
+        button,
+      });
+      if (!result?.ok) {
+        throw new Error(result?.message || '电脑端未能确认处理该批准请求，请检查电脑');
+      }
+      this.desktopApprovalPending?.delete(threadId);
+      const clearedPrompt = Boolean(this.desktopApprovalPrompts?.delete(threadId));
+      if (this.desktopStatuses?.get(threadId) === 'desktop_waiting_approval') {
+        this.publishThreadStatus(threadId, this.turnStatus(threadId, 'running'));
+      }
+      if (clearedPrompt) this.refreshCodexDesktopApprovalWaiting(threadId);
+      return { answered: true, backend: 'codex', button };
+    });
+  }
+
+  refreshCodexDesktopApprovalWaiting(threadId) {
+    if (!threadId) return;
+    this.workbenchApi?.emitWaitingIfChanged?.(threadId);
+    if (!this.api || typeof this.syncThreadMetadata !== 'function') return;
+    this._codexApprovalSyncInFlight ||= new Set();
+    if (this._codexApprovalSyncInFlight.has(threadId)) return;
+    this._codexApprovalSyncInFlight.add(threadId);
+    (async () => {
+      try {
+        let thread = null;
+        if (this.codex?.ready && typeof this.codex.request === 'function') {
+          try {
+            const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 15_000);
+            thread = detail?.thread || detail;
+          } catch { /* fall back to local sqlite/cache */ }
+        }
+        if (!thread) thread = localCodexThread(threadId);
+        if (!thread?.id) thread = { id: threadId, title: this.desktopTitles?.get(threadId) || 'Codex task', updatedAt: Date.now() };
+        const pinned = applyDesktopPin(thread, this.desktopPins || { ids: [], orderById: {} });
+        await this.syncThreadMetadata(pinned, Boolean(thread.archived), true);
+        this.emit?.('threads.updated', null, { updatedAt: Date.now() });
+      } catch (error) {
+        this.log?.(error);
+      } finally {
+        this._codexApprovalSyncInFlight.delete(threadId);
+      }
+    })();
   }
 
   recoverCodexDesktopWaiting(threadId, file) {
@@ -3354,8 +4980,26 @@ class Connector {
   // Every history item's encrypted value. In light mode a tool row goes up as
   // a placeholder and the full row stays on this computer (history.details).
   async historyItemFrame(threadId, itemId, value) {
-    const publicValue = value?.type === 'userMessage' && typeof value.text === 'string'
+    let publicValue = value?.type === 'userMessage' && typeof value.text === 'string'
       ? { ...value, text: sanitizeUploadReferences(value.text) } : value;
+    // Large images stay on this computer once every phone can fetch them.
+    if (this.imageRefPhones?.enabled()) publicValue = this.historyImages.refsFor(publicValue, (error) => this.log(error));
+    // Even when imageRefs is off (legacy phone), keep inline images safely below the relay's 12 MiB limit.
+    if (Array.isArray(publicValue?.images) && publicValue.images.length) {
+      let total = 0;
+      for (const img of publicValue.images) total += String(img?.data || img?.url || '').length;
+      if (total > MAX_INLINE_IMAGE_CHARS) {
+        let remaining = MAX_INLINE_IMAGE_CHARS;
+        const kept = [];
+        for (const img of publicValue.images) {
+          const size = String(img?.data || img?.url || '').length;
+          if (!size || size > remaining) continue;
+          remaining -= size;
+          kept.push(img);
+        }
+        publicValue = { ...publicValue, images: kept, imagesTruncated: true };
+      }
+    }
     const full = encryptJson(this.config.accountKey, 'history.item', threadId, itemId, publicValue);
     const placeholder = this.lightMode?.placeholder(publicValue);
     if (!placeholder) { this.historyUploadDigests?.()?.noteFrame(full, threadId, itemId, publicValue); return full; }
@@ -3411,7 +5055,7 @@ class Connector {
         if (!line.includes(row.id) || line.length > 24 * 1024 * 1024) continue;
         let record; try { record = JSON.parse(line); } catch { continue; }
         if (record?.payload?.id !== row.id) continue;
-        const value = rolloutItem(record);
+        const value = rolloutItem(record, this.asyncQuestionTitleLookup(file));
         if (value?.type === 'imageGeneration' && value.images?.length > current.images.length) recovered = { ...current, images: value.images };
       }
       if (recovered) {
@@ -3436,8 +5080,10 @@ class Connector {
   async putHistoryItems(threadId, items) {
     const digests = this.historyUploadDigests?.();
     const { send, skipped } = digests ? digests.filter(threadId, items) : { send: items.map((row) => ({ row, info: { kind: 'other' } })), skipped: [] };
-    this.uploadStats?.add(threadId, send, skipped);
-    if (!send.length && skipped.length) return { saved: 0, skipped: skipped.length };
+    if (!send.length && skipped.length) {
+      this.uploadStats?.add(threadId, send, skipped);
+      return { saved: 0, skipped: skipped.length };
+    }
     const rows = send.map((item) => item.row);
     const put = () => this.api.request(this.api.path(`/history/threads/${encodeURIComponent(threadId)}/items`), { method: 'PUT', body: { items: rows } });
     let result;
@@ -3450,7 +5096,10 @@ class Connector {
       try { result = await put(); }
       catch (retryError) { throw new Error(`history items for ${threadId} refused even after uploading its thread row: ${retryError.message}`); }
     }
-    digests?.remember(threadId, send);
+    if (!result?.localOnly) {
+      this.uploadStats?.add(threadId, send, skipped);
+      digests?.remember(threadId, send);
+    }
     return result;
   }
 
@@ -3458,12 +5107,24 @@ class Connector {
     try {
       if (this.claudeThreads?.has(threadId)) { await this.syncClaudeThreadMetadata(threadId); return true; }
       if (this.piThreads?.has(threadId)) { await this.uploadPiIndex(threadId, this.piThreads.get(threadId)); return true; }
+      if (this.antigravityThreads?.has(threadId) && typeof this.uploadAntigravityIndex === 'function') {
+        await this.uploadAntigravityIndex(threadId, this.antigravityThreads.get(threadId));
+        return true;
+      }
+      if (this.dshThreads?.has(threadId) && typeof this.uploadDshIndex === 'function') {
+        await this.uploadDshIndex(threadId, this.dshThreads.get(threadId));
+        return true;
+      }
+      if (this.hermesThreads?.has(threadId) && typeof this.uploadHermesIndex === 'function') {
+        await this.uploadHermesIndex(threadId, this.hermesThreads.get(threadId));
+        return true;
+      }
       let thread = null;
       try { const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 30_000); thread = detail.thread || detail; }
       catch { thread = localCodexThread(threadId); }
       // Unknown to Codex too: do not invent an empty "Codex task" row for it.
       if (!thread?.updatedAt && !thread?.title && !thread?.name) return false;
-      await this.syncThreadMetadata(applyDesktopPin(thread, this.desktopPins || { ids: [], orderById: {} }), Boolean(thread.archived));
+      await this.syncThreadMetadata(applyDesktopPin(thread, this.currentDesktopPinState() || { ids: [], orderById: {} }), Boolean(thread.archived));
       return true;
     } catch (error) { this.log(error); return false; }
   }
@@ -3471,7 +5132,7 @@ class Connector {
   async syncThreadMetadata(thread, archived, indexChanged = false) {
     // All upload paths (including full history and opening a conversation)
     // must preserve Desktop pins. Raw app-server threads have no pin fields.
-    const pins = readDesktopPinState(this.desktopStateFile) || this.desktopPins;
+    const pins = this.currentDesktopPinState();
     const decorated = archived || isSubagentThread(thread)
       ? applyDesktopPin(thread, null)
       : pins ? applyDesktopPin(thread, pins) : thread;
@@ -3480,8 +5141,9 @@ class Connector {
     const activityAt = readConversationActivityAt(file);
     if (activityAt !== null) { meta.activityAt = activityAt; meta.updatedAt = activityAt; }
     const evidence = readRolloutEvidence(file);
-    const waiting = evidence?.status === 'waiting_input' || this.codexWaiting?.has(id)
-      ? this.recoverCodexDesktopWaiting(id, file) : null;
+    const waiting = this.desktopApprovalPrompts?.get(id)
+      || (evidence?.status === 'waiting_input' || this.codexWaiting?.has(id)
+        ? this.recoverCodexDesktopWaiting(id, file) : null);
     if (waiting) { meta.waiting = waiting; meta.note = waiting.summary; }
     this.publishCodexQuestionState(id, evidence);
     const rawStatus = this.desktopStatuses?.get(id);
@@ -3547,6 +5209,12 @@ class Connector {
   }
 
   async pollRealtimeSync() {
+    // Keep recovery independent of phone commands. Retry the transport only,
+    // never a write whose delivery may be uncertain.
+    if (!this.stopping && !this.codexMissing && !this.codex?.ready && this.codexRetryAt
+      && Date.now() >= this.codexRetryAt && !this.codexRecoveryPromise && !this.idleHostRecyclePromise) {
+      await this.recoverCodex({ reason: 'desktop_poll_retry' });
+    }
     // A Desktop list/queue request can remain in flight for a long time. Its
     // delay must not prevent an already-known rollout from reporting an end.
     // This is a fallback only while the ordinary poll is still running.
@@ -3562,8 +5230,16 @@ class Connector {
   async syncDesktopActivity() {
     if (this.stopping || this.realtimeSyncRunning || !this.isConnected() || !this.codex.ready) return;
     this.realtimeSyncRunning = true;
+    let indexChanged = false;
     try {
-      const nextPins = readDesktopPinState(this.desktopStateFile) || this.desktopPins || { ids: [], orderById: {} };
+      const filePins = readDesktopPinState(this.desktopStateFile);
+      const fileSig = filePins ? JSON.stringify({ ids: filePins.ids, orderById: filePins.orderById || {} }) : null;
+      const filePinsChanged = fileSig !== null && fileSig !== this._desktopFilePinSignature;
+      this._desktopFilePinSignature = fileSig;
+      if (this.desktopStateFile) {
+        await this.refreshCodexAppServerPins({ force: filePinsChanged }).catch(() => null);
+      }
+      const nextPins = this.currentDesktopPinState(filePins) || { ids: [], orderById: {} };
       // Keep the ordinal map in the signature too. Desktop can reorder an
       // unchanged membership set without changing pinned-thread-ids.
       const pinSignature = JSON.stringify({ ids: nextPins.ids, orderById: nextPins.orderById || {}, unreadIds: nextPins.unreadIds || [] });
@@ -3573,7 +5249,9 @@ class Connector {
       // A Desktop task can remain active while a newer task is selected. Keep
       // enough rows to see every active task instead of treating pagination as
       // a completion signal.
-      const page = await this.codex.request('thread/list', { limit: 30, archived: false, useStateDbOnly: true }, 30_000);
+      // The default order is creation time. Resuming an older conversation
+      // must move it into this window even if 30 newer threads exist.
+      const page = await this.codex.request('thread/list', { limit: 30, archived: false, sortKey: 'updated_at', useStateDbOnly: true }, 30_000);
       if (!Array.isArray(page?.data)) {
         // A malformed reply is not a healthy snapshot of an empty desktop.
         this.desktopActivitySnapshotHealthy = false;
@@ -3587,6 +5265,7 @@ class Connector {
       this.desktopPollingActiveThreads = activeThreads;
       const visibleDesktopThreads = [];
       for (let index = 0; index < rows.length; index += 1) {
+        if (!rows[index]?.id) continue;
         const thread = applyDesktopPin(rows[index], nextPins);
         const meta = normalizeThread(thread);
         this.desktopThreadUpdatedAt ||= new Map();
@@ -3601,12 +5280,18 @@ class Connector {
         this.desktopTitles ||= new Map();
         const titleChanged = this.desktopTitles.has(thread.id) && this.desktopTitles.get(thread.id) !== meta.title;
         this.desktopTitles.set(thread.id, meta.title);
-        if (index !== 0 && !active && !thread._fengzhuPinned && !titleChanged) continue;
+        // Several desktop conversations can arrive or finish between polls.
+        // Only acknowledged uploads count as seen, including after a rename.
         const signature = threadPollSignature(thread);
         const previous = this.realtimeThreads.get(thread.id);
-        if (!previous || previous.signature !== signature || titleChanged) {
-          this.realtimeThreads.set(thread.id, { signature, lastReadAt: Date.now() });
-          await this.syncThreadMetadata(thread, Boolean(thread.archived));
+        if (!previous || previous.signature !== signature || titleChanged || this.archivedSynced?.has(thread.id)) {
+          const hidden = Boolean(thread.archived) || isSubagentThread(thread);
+          try {
+            await this.syncThreadMetadata(thread, hidden, true);
+            this.realtimeThreads.set(thread.id, { signature, lastReadAt: Date.now() });
+            this.archivedSynced?.delete(thread.id);
+            indexChanged = true;
+          } catch (error) { this.log(error); }
         }
       }
       this.desktopActiveThreads = activeThreads;
@@ -3616,21 +5301,27 @@ class Connector {
       // must not hold up the normal desktop/status poll.
       this.reconcilePrebootStatusHints().catch(() => this.log('preboot status recovery delayed'));
       this.sweepStaleDesktopStatuses(new Set(visibleDesktopThreads.map((t) => t.id)));
-      // Codex Desktop only queues messages behind a running turn. Walking its
-      // window takes ~1 s, so scan every tick only while a task runs there or
-      // a phone message waits in its queue; otherwise now and then.
-      const queueMayExist = activeThreads.size > 0 || (this.followups?.items || []).some((item) => item.state === 'desktop_queued');
+      // Codex Desktop only queues messages behind a running turn, and shows
+      // desktop-owned approval cards (e.g. Computer Use / MCP) while a task is
+      // active. Scan every tick while any task is live or waiting on approval.
+      const hasLiveStatus = [...(this.desktopStatuses?.values?.() || [])]
+        .some((status) => /^(?:desktop|mobile)_(?:running|waiting_approval|compacting)$/i.test(String(status)));
+      const queueMayExist = activeThreads.size > 0
+        || hasLiveStatus
+        || (this.desktopApprovalPending?.size || 0) > 0
+        || (this.followups?.items || []).some((item) => item.state === 'desktop_queued');
       if (queueMayExist || Date.now() - (this.queueScanAt || 0) >= 30_000) {
         this.queueScanAt = Date.now();
         await this.syncNativeDesktopQueues(visibleDesktopThreads);
       }
-      await this.syncArchivedDesktopThreads();
+      if (await this.syncArchivedDesktopThreads()) indexChanged = true;
       this.reconcileLiveStatusesFromRollouts();
       if (pinChanged) {
         await this.syncPinnedMetadata(nextPins, previousPinnedIds, previousUnreadIds, rows);
         this.desktopPins = nextPins;
         this.desktopPinSignature = pinSignature;
-        this.emit('threads.updated', null, { updatedAt: Date.now() });
+        this.presenceFullDue = true;
+        indexChanged = true;
       }
     } catch (error) {
       // A failed poll cannot be used as fresh evidence for orphan recovery.
@@ -3639,6 +5330,7 @@ class Connector {
     } finally {
       this.desktopPollingActiveThreads = null;
       this.realtimeSyncRunning = false;
+      if (indexChanged) this.emit?.('threads.updated', null, { updatedAt: Date.now() });
     }
   }
 
@@ -3648,11 +5340,18 @@ class Connector {
     if (!force && Date.now() - (this.archivedSyncAt || 0) < 60_000) return;
     this.archivedSyncAt = Date.now();
     this.archivedSynced ||= new Set();
-    let page; try { page = await this.codex.request('thread/list', { limit: 20, archived: true, useStateDbOnly: true }, 30_000); } catch (error) { this.log(error); return; }
+    let page; try { page = await this.codex.request('thread/list', { limit: 20, archived: true, sortKey: 'updated_at', useStateDbOnly: true }, 30_000); } catch (error) { this.log(error); return; }
+    let changed = false;
     for (const row of page?.data || []) {
       if (!row?.id || this.archivedSynced.has(row.id)) continue;
-      try { await this.syncThreadMetadata(applyDesktopPin(row, this.desktopPins || { ids: [], orderById: {} }), true); this.archivedSynced.add(row.id); } catch (error) { this.log(error); }
+      try {
+        await this.syncThreadMetadata(applyDesktopPin(row, this.currentDesktopPinState() || { ids: [], orderById: {} }), true, true);
+        this.archivedSynced.add(row.id);
+        this.realtimeThreads?.delete(row.id);
+        changed = true;
+      } catch (error) { this.log(error); }
     }
+    return changed;
   }
 
   // Older versions read the page id of a paginated rollout
@@ -3680,7 +5379,7 @@ class Connector {
   async refreshCodexThreadIndex(threadId, archived) {
     try {
       const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 30_000);
-      const thread = applyDesktopPin(detail.thread || detail, this.desktopPins || { ids: [], orderById: {} });
+      const thread = applyDesktopPin(detail.thread || detail, this.currentDesktopPinState() || { ids: [], orderById: {} });
       const isArchived = archived ?? Boolean(thread.archived);
       await this.syncThreadMetadata(thread, isArchived);
       if (isArchived) this.archivedSynced?.add(threadId); else this.archivedSynced?.delete(threadId);
@@ -3795,6 +5494,10 @@ class Connector {
           // A model step or tool can remain silent for any length of time.
           // `notLoaded` and list absence are not terminal evidence.
           if (!isExplicitTerminalThreadStatus(thread)) return;
+          // thread/list may say completed just before the decision is flushed.
+          // Allow one grace window for the authoritative heartbeat result.
+          if (evidence?.scheduledHeartbeat && /completed/i.test(threadStatus(thread)) &&
+              Date.now() - evidence.activityAt < DESKTOP_STATUS_IDLE_GRACE_MS) return;
         } catch { if (!isExplicitTerminalThreadStatus(thread)) return; }
       } else {
         // Without a rollout we have no per-turn evidence. The explicit
@@ -3843,7 +5546,11 @@ class Connector {
         if (!Array.isArray(page.data)) return true;
         for (const threadId of page.data) {
           const result = await this.codex.request('thread/read', { threadId, includeTurns: false }, 5_000);
-          const raw = (result.thread || result).status;
+          const thread = result.thread || result;
+          // Codex creates the rollout only on the first write. An idle but
+          // still unwritten thread exists exclusively inside this host.
+          if (isUnwrittenCodexThread(thread)) return true;
+          const raw = thread.status;
           const status = String(raw?.type || raw || '').toLowerCase();
           // A connector reload loses its in-memory activeTurnId set while the
           // persistent host continues running. Only an explicitly idle host
@@ -3932,12 +5639,15 @@ class Connector {
   }
 
   startSessionWatcher() {
-    if (this.sessionWatcher) return;
+    if (this.sessionWatcher || this.stopping) return;
     const root = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
     if (!fs.existsSync(root)) return;
-    this.bootstrapRecentRolloutStatuses(root).catch((error) => this.log(error));
+    if (!this._sessionWatcherBootstrapped) {
+      this._sessionWatcherBootstrapped = true;
+      this.bootstrapRecentRolloutStatuses(root).catch((error) => this.log(error));
+    }
     try {
-      this.sessionWatcher = fs.watch(root, { recursive: true }, (_event, filename) => {
+      const watcher = fs.watch(root, { recursive: true }, (_event, filename) => {
         const threadId = sessionThreadId(filename);
         if (!threadId || this.desktopSyncTimers.has(threadId)) return;
         const wait = Math.max(100, 500 - (Date.now() - (this.desktopSyncAt.get(threadId) || 0)));
@@ -3947,8 +5657,57 @@ class Connector {
         }, wait);
         timer.unref(); this.desktopSyncTimers.set(threadId, timer);
       });
-      this.sessionWatcher.unref?.();
+      watcher.on('error', (error) => {
+        this.log(new Error(`session watcher error: ${error?.message || error}`));
+        if (this.sessionWatcher === watcher) this.sessionWatcher = null;
+        try { watcher.close(); } catch {}
+        if (!this.stopping && !this._sessionWatcherRetryTimer) {
+          this._sessionWatcherRetryTimer = setTimeout(() => {
+            this._sessionWatcherRetryTimer = null;
+            if (!this.stopping) this.startSessionWatcher();
+          }, 10_000);
+          this._sessionWatcherRetryTimer.unref?.();
+        }
+      });
+      watcher.unref?.();
+      this.sessionWatcher = watcher;
     } catch (error) { this.log(error); }
+    this.startRolloutPoller(root);
+  }
+
+  // macOS: appends by the Codex app to its session files raise no file event
+  // (2026-11-28, test Mac: our own writes under ~/.codex did, Codex's did not),
+  // so a reply to a turn the Codex app ran reached the phone only when the
+  // conversation was opened again. Look at recently active files instead.
+  startRolloutPoller(root) {
+    if (process.platform !== 'darwin' || this.rolloutPoller) return;
+    let tick = 0;
+    this.rolloutPoller = setInterval(async () => {
+      if (this.rolloutPollBusy || this.stopping) return;
+      this.rolloutPollBusy = true;
+      try {
+        // New files (a new task, a new day) every 10 seconds.
+        if (tick++ % 5 === 0) {
+          this.rolloutFilesByThread ||= new Map();
+          for (const file of await recentRolloutFilesAsync(root, 20)) {
+            const threadId = sessionThreadId(file);
+            if (!threadId || isHiddenRollout(file)) continue;
+            const current = this.rolloutFilesByThread.get(threadId);
+            if (!current || isNewerRolloutFile(file, current)) this.rolloutFilesByThread.set(threadId, file);
+          }
+        }
+        for (const [threadId, file] of [...(this.rolloutFilesByThread || new Map())]) {
+          if (this.stopping) break;
+          let stat; try { stat = fs.statSync(file); } catch { continue; }
+          if (Date.now() - stat.mtimeMs > 15 * 60_000) continue;
+          const offset = this.rolloutOffsets.get(file);
+          if (offset !== undefined && stat.size <= offset) continue;
+          if (this.desktopSyncTimers.has(threadId)) continue;
+          await this.syncDesktopRollout(threadId, file);
+        }
+      } catch (error) { this.log(error); } finally { this.rolloutPollBusy = false; }
+    }, 2000);
+    this.rolloutPoller.unref?.();
   }
 
   async bootstrapRecentRolloutStatuses(root) {
@@ -4024,8 +5783,29 @@ class Connector {
     // A backfill may have been queued after an earlier watcher read. A new
     // watcher must run after that backfill instead of joining the older read.
     if (previous && pending && pending === previous) return pending;
-    const work = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => {
+    const work = (previous ? previous.catch(() => {}) : Promise.resolve()).then(async () => {
       if (pendingKey && this.rolloutPendingLiveReads.get(pendingKey) === work) this.rolloutPendingLiveReads.delete(pendingKey);
+      if (options.prioritizeWorkbenchTail && !this.historyBackfillPromises?.has(threadId)) {
+        const stat = await fs.promises.stat(file).catch(() => null);
+        if (!stat) return false;
+        const offset = this.rolloutOffsets.get(file);
+        const from = offset ?? Math.max(0, stat.size - LIVE_ROLLOUT_TAIL_BYTES);
+        if (stat.size - from > WORKBENCH_LIVE_TAIL_BYTES) {
+          // Publish the newest complete records first. Keep the original
+          // cursor for the ordinary catch-up, including its incomplete line.
+          const partial = this.rolloutPartialOffsets?.get(file);
+          this.rolloutPartialOffsets?.delete(file);
+          try {
+            await this.syncDesktopRolloutStreaming(threadId, file, {
+              offset: stat.size - WORKBENCH_LIVE_TAIL_BYTES, actualSize: stat.size,
+              firstRead: true, discardPartialLine: true, holdTrailingPartial: true, workbenchPreview: true,
+            });
+          } finally {
+            if (offset === undefined) this.rolloutOffsets.delete(file); else this.rolloutOffsets.set(file, offset);
+            if (partial === undefined) this.rolloutPartialOffsets?.delete(file); else this.rolloutPartialOffsets.set(file, partial);
+          }
+        }
+      }
       return this.performDesktopRolloutSync(threadId, file, options);
     });
     this.rolloutSyncTails.set(key, work);
@@ -4180,14 +5960,15 @@ class Connector {
         }
       }
       const userText = rolloutUserText(record);
+      const marker = rolloutRequestMarker(record, threadId);
       const localImagePaths = Array.isArray(record?.payload?.local_images) ? record.payload.local_images : [];
       let started = null;
-      if (userText || localImagePaths.length) {
+      if (marker || userText || localImagePaths.length) {
         const startedAt = Date.parse(record.timestamp) || Date.now();
         const allowFollowupMatch = options.backfillStage !== 'full' || startedAt >= Date.now() - FOLLOWUP_RECONCILE_MAX_AGE_MS;
         if (allowFollowupMatch) {
-          started = userText
-            ? this.followups.matchStarted(threadId, userText, startedAt, rolloutRequestMarker(record))
+          started = marker || userText
+            ? this.followups.matchStarted(threadId, userText, startedAt, marker)
             : this.followups.matchStartedByLocalImagePaths?.(threadId, localImagePaths, startedAt);
         }
         if (started) {
@@ -4195,8 +5976,8 @@ class Connector {
           this.noteMatchedRolloutFollowupStarted(threadId, file, startedAt);
         }
       }
-      if (this.trackCodexWaiting(threadId, record)) waitingChanged = true;
-      const value = rolloutItem(record) || (options.backfillStage && legacyVisibleRecord(record) ? HIDDEN_ITEM : null); if (!value) continue;
+      if (this.trackCodexWaiting(threadId, record, file)) waitingChanged = true;
+      const value = rolloutItem(record, this.asyncQuestionTitleLookup(file)) || (options.backfillStage && legacyVisibleRecord(record) ? HIDDEN_ITEM : null); if (!value) continue;
       if (value.type === 'codexQuestion' && !options.backfillStage) this.announceCodexQuestion(threadId, record, value);
       if (value.type === 'userMessage' && started?.attachments?.length) {
         const images = readHistoryAttachmentPreviews(started.attachments);
@@ -4231,7 +6012,7 @@ class Connector {
     if ((items.length && Date.now() - (this.desktopMetadataAt.get(threadId) || 0) >= 15_000) || waitingChanged) {
       try {
         const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 30_000);
-        const thread = applyDesktopPin(detail.thread || detail, this.desktopPins || { ids: [], orderById: {} });
+        const thread = applyDesktopPin(detail.thread || detail, this.currentDesktopPinState() || { ids: [], orderById: {} });
         await this.syncThreadMetadata(thread, Boolean(thread.archived));
         this.desktopMetadataAt.set(threadId, Date.now());
       } catch (error) {
@@ -4374,7 +6155,7 @@ class Connector {
       metadataSynced = true;
       try {
         const detail = await this.codex.request('thread/read', { threadId, includeTurns: false }, 30_000);
-        const thread = applyDesktopPin(detail.thread || detail, this.desktopPins || { ids: [], orderById: {} });
+        const thread = applyDesktopPin(detail.thread || detail, this.currentDesktopPinState() || { ids: [], orderById: {} });
         await this.syncThreadMetadata(thread, Boolean(thread.archived));
         this.desktopMetadataAt.set(threadId, Date.now());
       } catch (error) {
@@ -4399,14 +6180,15 @@ class Connector {
         }
       }
       const userText = rolloutUserText(record);
+      const marker = rolloutRequestMarker(record, threadId);
       const localImagePaths = Array.isArray(record?.payload?.local_images) ? record.payload.local_images : [];
       let started = null;
-      if (userText || localImagePaths.length) {
+      if (marker || userText || localImagePaths.length) {
         const startedAt = Date.parse(record.timestamp) || Date.now();
         const allowFollowupMatch = options.backfillStage !== 'full' || startedAt >= Date.now() - FOLLOWUP_RECONCILE_MAX_AGE_MS;
         if (allowFollowupMatch) {
-          started = userText
-            ? this.followups.matchStarted(threadId, userText, startedAt, rolloutRequestMarker(record))
+          started = marker || userText
+            ? this.followups.matchStarted(threadId, userText, startedAt, marker)
             : this.followups.matchStartedByLocalImagePaths?.(threadId, localImagePaths, startedAt);
         }
         if (started) {
@@ -4414,8 +6196,8 @@ class Connector {
           this.noteMatchedRolloutFollowupStarted(threadId, file, startedAt);
         }
       }
-      if (this.trackCodexWaiting(threadId, record)) streamWaitingChanged = true;
-      const value = rolloutItem(record) || (options.backfillStage && legacyVisibleRecord(record) ? HIDDEN_ITEM : null);
+      if (this.trackCodexWaiting(threadId, record, file)) streamWaitingChanged = true;
+      const value = rolloutItem(record, this.asyncQuestionTitleLookup(file)) || (options.backfillStage && legacyVisibleRecord(record) ? HIDDEN_ITEM : null);
       if (!value) continue;
       if (value.type === 'codexQuestion' && !options.backfillStage) this.announceCodexQuestion(threadId, record, value);
       if (value.type === 'userMessage' && started?.attachments?.length) {
@@ -4453,10 +6235,11 @@ class Connector {
     // complete current tail and make that the only status authority. The
     // replay cursor remains `end`, so newly appended bytes are processed by
     // the watcher rather than skipped.
-    const authoritative = readRolloutEvidence(file, 16 * 1024 * 1024);
+    const authoritative = readRolloutEvidence(file, options.workbenchPreview ? WORKBENCH_LIVE_TAIL_BYTES : 16 * 1024 * 1024);
     if (authoritative?.status) status = authoritative.status;
     const statusSize = authoritative?.size || end;
-    if (!status && firstRead) status = latestRolloutStatus(file, statusSize);
+    if (options.workbenchPreview && !authoritative?.statusMarker) status = null;
+    else if (!status && firstRead) status = latestRolloutStatus(file, statusSize);
     if (status) {
       if (this.desktopActiveThreads?.has(threadId) && isTerminalRolloutStatus(status) && !rolloutHasTurnStartMarker(file, statusSize)) {
         if (itemCount) this.emit('history.updated', threadId, { threadId, itemCount, updatedAt: lastTime || Date.now() });
@@ -4507,12 +6290,17 @@ class Connector {
     const previous = this.historyBackfills.get(threadId);
     const activityAt = Number(readConversationActivityAt(file)) || 0;
     const checkpoint = previous?.checkpoint;
+    // The same rollout is reachable as C:\Users\…\.codex\sessions\… and,
+    // through a junction, as \\?\G:\…: a plain string compare took the other
+    // spelling for another file and replayed a 200 MB conversation from its
+    // first line when the phone opened it (2026-11-17/18/19, ~1 GB a day).
+    const sameFile = Boolean(previous?.file) && sameRolloutFile(previous.file, file);
     const checkpointValid = previous?.stage === 'full' && previous.version >= HISTORY_BACKFILL_VERSION &&
-      previous.file === file && Number.isSafeInteger(checkpoint?.offset) && checkpoint.offset > 0 &&
+      sameFile && Number.isSafeInteger(checkpoint?.offset) && checkpoint.offset > 0 &&
       checkpoint.offset <= stat.size && typeof checkpoint.hash === 'string' &&
       rolloutCheckpointHash(file, checkpoint.offset) === checkpoint.hash;
     const previousIsFresh = previous?.version >= HISTORY_BACKFILL_VERSION &&
-      previous.file === file && previous.size === stat.size && Number(previous.activityAt) === activityAt &&
+      sameFile && previous.size === stat.size && Number(previous.activityAt) === activityAt &&
       (!checkpoint || checkpointValid);
     if (previousIsFresh && previous.stage === 'full') {
       return { synced: true, queued: false, threadId, mode: 'full-history', already: true };
@@ -4538,6 +6326,13 @@ class Connector {
     // durable, but it starts only after this fast tail has been published.
     const tailStart = checkpointValid ? checkpoint.offset : Math.max(0, stat.size - HISTORY_RECENT_TAIL_BYTES);
     const deferFullReplay = stat.size > HISTORY_FULL_REPLAY_MAX_BYTES;
+    if (!checkpointValid && stat.size > 8 * 1024 * 1024) {
+      // A replay from the first line encrypts every row again: say why, so a
+      // traffic spike in the log can be matched to its cause.
+      const reason = !previous ? 'no record' : !(previous.version >= HISTORY_BACKFILL_VERSION) ? `version ${previous.version}`
+        : !sameFile ? 'another file' : previous.stage !== 'full' ? `stage ${previous.stage}` : !checkpoint ? 'no checkpoint' : 'checkpoint changed';
+      this.log(`[fengzhu-connect] full history replay ${String(threadId).slice(0, 16)} ${(stat.size / 1048576).toFixed(1)} MB: ${reason}`);
+    }
     const promise = (async () => {
       let fullCompleted = tailStart === 0;
       const tailResult = await this.syncDesktopRollout(threadId, file, {
@@ -4681,21 +6476,112 @@ class Connector {
     }
   }
 
-  reconcileStartedFollowups(threadId, file, options = {}) {
-    if (!this.followups?.items) return;
+  dismissFailedCodexReceipt(row) {
+    const queue = this.followups?.get?.(row.id);
+    if (row.state !== 'failed' || queue && (queue.threadId !== row.threadId || queue.state !== 'failed')) return false;
+    // Keep the request fingerprint so an offline phone replay cannot send again.
+    this.sendReceipts.update(row.id, { state: 'cancelled', reason: null });
+    if (queue) {
+      this.releaseFollowupAttachments(queue);
+      this.followups.remove(queue.id);
+    }
+    this.emit('followup.cancelled', row.threadId, { id: row.id, requestId: row.id });
+    return true;
+  }
+
+  dismissAnsweredCodexFailure(row) {
+    if (row.state !== 'failed' || !row.resolvedQuestionIds?.length) return false;
+    const answers = parseAsyncAnswers(row.text, true);
+    return Boolean(answers?.every(a => row.resolvedQuestionIds.includes(a.questionId))) && this.dismissFailedCodexReceipt(row);
+  }
+
+  unresolvedCodexAnswers(threadId, states) {
+    const rows = [];
+    for (const row of this.sendReceipts?.rows?.values() || []) {
+      if (row.backend !== 'codex' || !states.includes(row.state) || threadId && row.threadId !== threadId) continue;
+      const answers = parseAsyncAnswers(row.text, true);
+      if (answers) rows.push({ row, answers });
+    }
+    return rows;
+  }
+
+  retireAnsweredFailures(threadId, record, candidates) {
+    const accepted = recordedAsyncAnswers(record);
+    if (!accepted) return;
+    const at = Date.parse(record.timestamp);
+    if (!Number.isFinite(at)) return;
+    const unresolved = ['dispatching', 'uncertain', 'desktop_queued', 'failed'];
+    for (const { row, answers } of candidates || this.unresolvedCodexAnswers(threadId, unresolved)) {
+      if (!unresolved.includes(row.state) || at < row.createdAt) continue;
+      const seen = new Set(row.resolvedQuestionIds || []);
+      for (const answer of answers) {
+        if (accepted.some(a => a.questionId === answer.questionId && a.question === answer.question)) seen.add(answer.questionId);
+      }
+      // The user may have answered differently in Codex. Retire the obsolete
+      // failure without reporting the failed phone attempt as delivered.
+      if (seen.size > (row.resolvedQuestionIds?.length || 0)) this.sendReceipts.update(row.id, { resolvedQuestionIds: [...seen] });
+      this.dismissAnsweredCodexFailure(row);
+    }
+  }
+
+  async recoverFailedCodexAnswers() {
+    const groups = new Map();
+    for (const candidate of this.unresolvedCodexAnswers(null, ['failed'])) {
+      if (this.dismissAnsweredCodexFailure(candidate.row)) continue;
+      const tid = candidate.row.threadId;
+      if (!groups.has(tid)) groups.set(tid, []);
+      groups.get(tid).push(candidate);
+    }
+    for (const [tid, candidates] of groups) {
+      if (this.stopping) return;
+      const file = this.rolloutFilesByThread?.get(tid) || localCodexThread(tid).path;
+      if (!file || sessionThreadId(file) !== tid) continue;
+      try {
+        const stat = await fs.promises.stat(file);
+        const identity = [stat.dev, stat.ino, stat.birthtimeMs].join('/');
+        const size = stat.size;
+        const start = Math.min(...candidates.map(({ row }) => {
+          const cursor = row.answerHistoryCursor;
+          return cursor?.identity === identity && cursor.size <= size &&
+            (cursor.size < size || cursor.mtime === stat.mtimeMs) ? cursor.size : 0;
+        }));
+        if (!size || start === size) continue;
+        for await (const line of readRolloutLines(file, start, size, { holdTrailingPartial: true })) {
+          if (this.stopping || candidates.every(c => c.row.state !== 'failed')) break;
+          if (!line.includes('send_user_message_question_reply')) continue;
+          let record;
+          try { record = JSON.parse(line); } catch { continue; }
+          this.retireAnsweredFailures(tid, record, candidates);
+        }
+        if (!this.stopping && !needsPartialRolloutLineDiscard(file, size)) {
+          for (const { row } of candidates) if (row.state === 'failed') {
+            this.sendReceipts.update(row.id, { answerHistoryCursor: { identity, size, mtime: stat.mtimeMs } });
+          }
+        }
+      } catch (error) { this.log(error); }
+    }
+  }
+
+  reconcileNativeAsyncFollowups(threadId, file, onlyStarted = false) {
     // A delayed native reply may arrive after a timeout or connector restart.
     // Its raw, unescaped question ID is the receipt; the normal display-text
     // normalization deliberately accepts escaped messages and is not proof.
     const nativeCandidates = this.followups.items.filter((item) => item.threadId === threadId && item.nativeAsync &&
-      (options.onlyStarted ? item.state === 'started' : ['uncertain', 'started'].includes(item.state)));
-    for (const item of options.exactRequestId ? [] : nativeCandidates) {
-      if (!nativeAsyncAnswerAfter(file, item.rolloutOffset, parseAsyncAnswers(item.displayText || item.text))) continue;
+      (onlyStarted ? item.state === 'started' : ['uncertain', 'started'].includes(item.state)));
+    for (const item of nativeCandidates) {
+      const receipt = nativeAsyncAnswerReceipt(file, item.rolloutOffset, parseAsyncAnswers(item.displayText || item.text));
+      if (!receipt) continue;
       const started = this.followups.remove(item.id);
       if (!started) continue;
-      const startedAt = Date.now();
-      if (!options.onlyStarted && item.state !== 'started') this.emit('followup.started', threadId, { ...publicItem(started), startedAt }, started.sourceDeviceId);
+      const startedAt = receipt.at || item.lastAttemptAt || Date.now();
+      if (item.state !== 'started') this.emit('followup.started', threadId, { ...publicItem(started), state: 'started', reason: null, blocking: false, startedAt }, started.sourceDeviceId);
       this.noteMatchedRolloutFollowupStarted(threadId, file, startedAt);
     }
+  }
+
+  reconcileStartedFollowups(threadId, file, options = {}) {
+    if (!this.followups?.items) return;
+    if (!options.exactRequestId) this.reconcileNativeAsyncFollowups(threadId, file, options.onlyStarted);
     const candidates = this.followups.items.filter((item) => !item.nativeAsync && item.threadId === threadId &&
       (!options.exactRequestId || item.requestId === options.exactRequestId) &&
       (options.onlyStarted ? item.state === 'started' : ['desktop_queued', 'dispatching', 'pending', 'uncertain', 'started'].includes(item.state)));
@@ -4727,11 +6613,10 @@ class Connector {
         const lines = `${carry}${decoder.write(buffer.subarray(0, read))}`.split(/\r?\n/); carry = lines.pop() || '';
         for (const line of lines) {
           let record; try { record = JSON.parse(line); } catch { continue; }
-          const text = rolloutUserText(record); if (!text) continue;
+          const text = rolloutUserText(record);
+          const marker = rolloutRequestMarker(record, threadId);
+          if (!text && !marker) continue;
           const startedAt = Date.parse(record.timestamp) || Date.now();
-          // The display-text helpers intentionally remove the invisible
-          // request marker. Inspect the original record for identity instead.
-          const marker = rolloutRequestMarker(record);
           if (options.exactRequestId && marker !== options.exactRequestId) continue;
           const exact = marker && candidates.find((item) => item.requestId === marker);
           const started = options.onlyStarted ? (exact && this.followups.remove(exact.id)) : this.followups.matchStarted(threadId, text, startedAt, marker);
@@ -4769,13 +6654,32 @@ class Connector {
   publishThreadStatus(threadId, status, force = false, meta = null) {
     this.desktopStatuses ||= new Map();
     this.desktopQuietStatuses ||= new Set();
-    if (threadId && isTerminalThreadStatusValue(status)) this.desktopApprovalPending?.delete(threadId);
-    const quiet = meta?.quiet === true;
+    if (threadId && isTerminalThreadStatusValue(status)) {
+      this.desktopApprovalPending?.delete(threadId);
+      if (this.desktopApprovalPrompts?.delete(threadId)) this.refreshCodexDesktopApprovalWaiting(threadId);
+    }
+    // DONT_NOTIFY is a *confirmed* end, unlike a provisional quiet completion.
+    // Keep it terminal for queue delivery, but retire the notification timer
+    // on clients. Forced refreshes of this same turn must stay silent.
+    const silentTurn = this.silentHeartbeatTurns?.get(threadId);
+    const silentHeartbeat = status === 'completed' && (meta?.silentHeartbeat === true ||
+      Boolean(silentTurn && (!meta?.turnId || meta.turnId === silentTurn)));
+    const quiet = !silentHeartbeat && meta?.quiet === true;
+    if (!isLiveThreadStatus(status) || (meta?.turnId && meta.turnId !== this.runningHeartbeatTurns?.get(threadId))) {
+      this.runningHeartbeatTurns?.delete(threadId);
+    }
     // A silent completion (see publishRolloutStatus) only lifts the running
     // badge. The turn's real end still has to be published afterwards, even
     // though the status already reads completed.
     const replacesQuiet = !quiet && this.desktopQuietStatuses.has(threadId);
-    if (!threadId || (!force && this.desktopStatuses.get(threadId) === status && !replacesQuiet)) return;
+    if (!threadId || (!force && this.desktopStatuses.get(threadId) === status && !replacesQuiet &&
+        Boolean(silentTurn) === silentHeartbeat)) return;
+    if (silentHeartbeat) {
+      this.silentHeartbeatTurns ||= new Map();
+      this.silentHeartbeatTurns.set(threadId, meta?.turnId || silentTurn);
+    } else {
+      this.silentHeartbeatTurns?.delete(threadId);
+    }
     this.desktopStatusAt ||= new Map();
     const updatedAt = Date.now();
     // Every running <-> finished change, with the code path that decided it:
@@ -4788,10 +6692,10 @@ class Connector {
     this.desktopStatuses.set(threadId, status);
     if (quiet) this.desktopQuietStatuses.add(threadId); else this.desktopQuietStatuses.delete(threadId);
     this.desktopStatusAt.set(threadId, updatedAt);
-    const payload = { threadId, status, updatedAt };
+    const payload = { threadId, status: silentHeartbeat ? 'unknown' : status, updatedAt };
     if (meta?.turnId) payload.turnId = String(meta.turnId);
     // The phone announces a turn's end, but not a completion inferred from silence.
-    if (quiet) payload.quiet = true;
+    if (quiet || silentHeartbeat) payload.quiet = true;
     this.emit('thread.status', threadId, payload);
     if (!isLiveThreadStatus(status) && this.codexQuestionTracker) this.publishCodexQuestionState(threadId);
     // A message queued behind this turn goes now, not at the next 3-second sweep.
@@ -4817,10 +6721,11 @@ class Connector {
     // Only these fields are needed to establish local ownership and recency;
     // no title, message text, credential or account information is read here.
     try {
-      const { DatabaseSync } = require('./backends/antigravity').loadSqlite();
-      const db = new DatabaseSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'state_5.sqlite'), { readOnly: true });
+      const db = openCodexStateDb(resolveCodexStateFile());
       try {
-        const row = db.prepare('SELECT rollout_path,updated_at_ms,updated_at,originator FROM threads WHERE id=?').get(threadId);
+        const cols = tableColumns(db, 'threads');
+        const col = (name) => (cols.has(name) ? name : `null as ${name}`);
+        const row = db.prepare(`SELECT ${col('rollout_path')},${col('updated_at_ms')},${col('updated_at')},${col('originator')} FROM threads WHERE id=?`).get(threadId);
         if (!row) return null;
         return { path: row.rollout_path, updatedAt: Number(row.updated_at_ms) || Number(row.updated_at) * 1_000 || 0, originator: row.originator };
       } finally { db.close(); }
@@ -4971,10 +6876,16 @@ class Connector {
       compareRolloutMarkers(turnStartMarker, watermark.marker) > 0 &&
       compareRolloutMarkers(terminalMarker, watermark.marker) > 0);
     const protocolTerminalTurn = this.protocolTerminalTurns?.get(threadId);
+    const protocolTerminalAt = Number(this.protocolTerminalTurnAt?.get(threadId)) || 0;
     // A turn/completed notification can beat fs.watch's final read. The
     // protocol's explicit turn ID already proves that a range from that same
     // turn is old, even before its task_complete becomes a rollout watermark.
-    if (isLiveThreadStatus(normalized) && protocolTerminalTurn &&
+    // The newest start record is often the user message, which carries no turn
+    // ID: one written after that turn ended is a new turn (seen on a Mac, where
+    // the next turn's turn/started notification did not arrive).
+    const startedAfterTerminal = Boolean(!evidence?.turnStartTurnId && protocolTerminalAt &&
+      Number(evidence?.turnStartMarker?.at) > protocolTerminalAt);
+    if (isLiveThreadStatus(normalized) && protocolTerminalTurn && !startedAfterTerminal &&
         (!evidence?.turnStartTurnId || evidence.turnStartTurnId === protocolTerminalTurn)) {
       this.log(`status suppressed ${String(threadId).slice(0, 8)} ${current || '-'} -> ${status} (completed protocol turn)`);
       return false;
@@ -4987,13 +6898,19 @@ class Connector {
           this.log(`status suppressed ${String(threadId).slice(0, 8)} ${current || '-'} -> ${status} (stale rollout range)`);
           return false;
         }
-      } else if (isTerminalRolloutStatus(normalized) && terminalMarker &&
-          compareRolloutMarkers(terminalMarker, watermark.marker) <= 0 && isLiveThreadStatus(current)) {
-        // An old task_complete must not close a newer live turn.
-        return false;
+      } else if (isTerminalRolloutStatus(normalized) && terminalMarker) {
+        // A stale page must neither close a live turn nor replace a newer
+        // terminal turn's notification decision.
+        const order = compareRolloutMarkers(terminalMarker, watermark.marker);
+        if (order < 0 || (order === 0 && isLiveThreadStatus(current))) return false;
       }
     }
     if (isTerminalRolloutStatus(normalized) && isTerminalRolloutStatus(evidence?.status) && terminalMarker) {
+      const state = this.threadState?.get(threadId);
+      if (state?.activeTurnId && evidence.statusTurnId === state.activeTurnId) {
+        this.threadState.set(threadId, { ...state, activeTurnId: null });
+        this.withThreadTurnLock(threadId, () => this.afterMobileTurn(threadId)).catch((error) => this.log(error));
+      }
       const previous = this.rolloutTerminalWatermarks.get(threadId);
       if (!previous || compareRolloutMarkers(terminalMarker, previous.marker) > 0) {
         this.rolloutTerminalWatermarks.set(threadId, {
@@ -5003,8 +6920,13 @@ class Connector {
         });
       }
     }
+    if (evidence?.scheduledHeartbeat && isLiveThreadStatus(normalized)) {
+      this.runningHeartbeatTurns ||= new Map();
+      this.runningHeartbeatTurns.set(threadId, evidence.turnStartTurnId);
+    }
     this.publishThreadStatus(threadId, status, force || completedNewTurn, {
       turnId: evidence?.statusTurnId || evidence?.turnStartTurnId || null,
+      silentHeartbeat: evidence?.silentHeartbeat === true,
       quiet: options?.quiet === true,
     });
     return true;
@@ -5014,6 +6936,8 @@ class Connector {
     if (!threadId || !turnId) return;
     this.protocolTerminalTurns ||= new Map();
     this.protocolTerminalTurns.set(threadId, String(turnId));
+    this.protocolTerminalTurnAt ||= new Map();
+    this.protocolTerminalTurnAt.set(threadId, Date.now());
   }
 
   // A compaction Codex runs by itself (or one the phone asked for) shows a line
@@ -5058,14 +6982,17 @@ class Connector {
   }
 
   async refreshAgentAvailability() {
-    // The desktop adapter is a Windows program (UI Automation).
-    if (this.stopping || process.platform !== 'win32' || !this.desktopAdapter?.agentPresence) return false;
+    // Desktop adapters exist on Windows (UI Automation) and macOS (AXUIElement).
+    if (this.stopping || (process.platform !== 'win32' && process.platform !== 'darwin') || !this.desktopAdapter?.agentPresence) return false;
     // The adapter is serialized. Never put a presence request behind a long
     // send/probe, and never time out an in-flight command just to refresh a
     // decorative tab color.
     if (this.desktopAdapter.busy) return false;
     if (this.desktopAgentPresencePromise) return this.desktopAgentPresencePromise;
     this.desktopAgentPresencePromise = this.desktopAdapter.agentPresence().then((response) => {
+      if (typeof response?.axTrusted === 'boolean') {
+        this.macosAxTrusted = response.axTrusted;
+      }
       const raw = response?.agentPresence || response?.agents || {};
       const next = {
         // An app with no window but still running counts as open; see
@@ -5119,28 +7046,36 @@ class Connector {
   }
 
   presencePayload(sentAt = Date.now()) {
-    const pins = readDesktopPinState(this.desktopStateFile) || this.desktopPins;
+    const pins = this.currentDesktopPinState();
     const claudePins = this.claudePinSnapshot?.();
+    const antigravityPins = this.antigravityPinSnapshot?.();
     return {
       deviceName: this.config?.deviceName || null,
       connectorId: this.config?.deviceId || null,
       sentAt,
+      connectorVersion: CONNECTOR_VERSION,
       agents: this.agentAvailabilityPayload(),
       installed: this.agentInstalledPayload(),
       // The phone fills a new task's folder and agent list from this: a Mac
       // has /Users/... folders and no Windows-only agents.
       // hermes: how Hermes runs there ("wsl", "ssh", "local", "windows").
-      system: { platform: process.platform, home: os.homedir(), hermes: this.hermesConfig?.transport || null },
+      // antigravityNew: a new Antigravity task can be started here (on a Mac
+      // through khLink.app from 0.3.15; the phone hides it for older ones).
+      // claudeDesktop: Claude desktop is driven here (on a Mac through
+      // khLink.app from 0.3.21; the phone hides Claude on older Macs).
+      system: { platform: process.platform, home: os.homedir(), hermes: this.hermesConfig?.transport || null, antigravityNew: true, claudeDesktop: process.platform !== 'darwin' || !!this._claudeMacHelperKnown },
       // A full set clears old cached pins even if they changed while the
       // connector/phone was offline or their history row is on an old page.
       codexPins: pins ? { connectorId: this.config?.deviceId, ids: pins.ids } : null,
       claudePins: claudePins ? { connectorId: this.config?.deviceId, ids: claudePins } : null,
+      antigravityPins: antigravityPins ? { connectorId: this.config?.deviceId, ids: antigravityPins } : null,
       pcLoad: this.pcLoad?.snapshot() || null,
       screen: this.screenMonitor?.snapshot() || null,
       // New content cannot reach the relay (null when it can): the phone says
       // so instead of only showing the computer as connected.
       uploadIssue: this.api?.uploadIssue?.(sentAt) || null,
       lightMode: this.lightMode?.enabled() === true, lightModeAt: this.lightMode?.changedAt() || 0,
+      mutedThreads: this.mutedThreads?.snapshot?.() || null,
       // The phone needs an authoritative live-task set to retire cached badges
       // after a completed Desktop task is no longer present in the snapshot.
       activeThreads: this.activeThreadSnapshot(),
@@ -5171,6 +7106,12 @@ class Connector {
     const windows = process.platform === 'win32';
     let claude = exists(path.join(home, '.claude'));
     if (!claude) { try { claude = claudeDataDirs().some((dir) => exists(dir)); } catch {} }
+    // On a Mac other tools leave ~/.claude behind too: count Claude only when
+    // the Claude app or the claude command is there.
+    if (process.platform === 'darwin') {
+      claude = ['/Applications/Claude.app', path.join(home, 'Applications', 'Claude.app'), path.join(home, '.local', 'bin', 'claude'),
+        path.join(home, '.claude', 'local', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'].some(exists);
+    }
     this._agentInstalled = {
       codex: !this.codexMissing,
       claude,
@@ -5179,9 +7120,12 @@ class Connector {
       dsh: Boolean(this.dshOnline) || (windows && exists(process.env.DSH_HOME || path.join(home, '.dsh'))),
       hermes: Boolean(this.hermesTransport),
       pi: Boolean(this.piOnline) || (windows && exists(path.join(home, '.pi'))),
-      // Antigravity keeps its conversations under ~/.gemini/antigravity.
-      antigravity: windows && (exists(path.join(home, '.gemini', 'antigravity'))
-        || exists(path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Antigravity', 'Antigravity.exe'))),
+      // Antigravity keeps its conversations under ~/.gemini/antigravity (Desktop)
+      // or ~/.gemini/antigravity-cli (official `agy acp` background mode).
+      antigravity: Boolean(this.antigravityAcpAvailable?.())
+        || (windows && (exists(path.join(home, '.gemini', 'antigravity'))
+        || exists(path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Antigravity', 'Antigravity.exe'))))
+        || (process.platform === 'darwin' && exists(path.join(home, '.gemini', 'antigravity')) && exists('/Applications/Antigravity.app')),
     };
     this._agentInstalledAt = now;
     return this._agentInstalled;
@@ -5198,7 +7142,7 @@ class Connector {
     if (!this._desktopAppsCheck || now - this._desktopAppsCheck.at > 30_000) {
       this._desktopAppsCheck = { at: now, running: this._desktopAppsCheck?.running ?? { codex: false, antigravity: false } };
       const query = "$p = Get-CimInstance Win32_Process -Filter \"Name='ChatGPT.exe' or Name='Antigravity.exe'\" | ForEach-Object { $_.ExecutablePath }; "
-        + "'codex=' + [int][bool]($p | Where-Object { $_ -like '*\OpenAI.Codex_*' }) + ';antigravity=' + [int][bool]($p | Where-Object { $_ -like '*\Antigravity.exe' })";
+        + "'codex=' + [int][bool]($p | Where-Object { $_ -like '*\\OpenAI.Codex_*' -or $_ -like '*\\OpenAI.CodexBeta_*' }) + ';antigravity=' + [int][bool]($p | Where-Object { $_ -like '*\\Antigravity.exe' })";
       (this.desktopAppsQuery || ((done) => require('node:child_process').execFile('powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', query], { windowsHide: true, timeout: 15_000 },
         (error, stdout) => {
@@ -5214,11 +7158,14 @@ class Connector {
 
   agentAvailabilityPayload() {
     const desktop = this.desktopAgentPresence || {};
+    const agDesktop = typeof desktop.antigravity === 'boolean' ? desktop.antigravity : null;
+    const agBackground = Boolean(this.shouldUseAntigravityAcp?.());
+    const agAvailable = agBackground ? Boolean(this.antigravityAcpAvailable?.()) : agDesktop;
     return {
       codex: typeof desktop.codex === 'boolean' ? desktop.codex : null,
       claude: typeof desktop.claude === 'boolean' ? desktop.claude : null,
       pi: Boolean(this.piOnline),
-      antigravity: typeof desktop.antigravity === 'boolean' ? desktop.antigravity : null,
+      antigravity: agAvailable,
       dsh: Boolean(this.dshOnline),
       ...(this.hermesTransport ? { hermes: Boolean(this.hermesOnline) } : {}),
     };
@@ -5252,19 +7199,24 @@ class Connector {
   // Every agent's waiting messages. The phone replaces its whole queue list
   // with a snapshot, so a snapshot of Codex's alone wiped Claude's and Pi's.
   phoneQueueItems(threadId = null) {
-    return [...this.allFollowupItems(threadId), ...this.claudeQueueItems(threadId), ...(this.piQueueItems?.(threadId) || []), ...(this.antigravityQueueItems?.(threadId) || []), ...(this.sendReceipts?.visible(threadId) || []).filter(row => row.backend !== 'codex' || !this.followups?.get?.(row.id))]
+    const codexQueue = this.allFollowupItems(threadId).filter(item => {
+      const receipt = this.sendReceipts?.get?.(item.id);
+      return receipt?.backend !== 'codex' || receipt.threadId !== item.threadId ||
+        !['started', 'steered', 'cancelled'].includes(receipt.state) || item.state === receipt.state;
+    });
+    return [...codexQueue, ...this.claudeQueueItems(threadId), ...(this.piQueueItems?.(threadId) || []), ...(this.antigravityQueueItems?.(threadId) || []), ...(this.sendReceipts?.visible(threadId) || []).filter(row => row.backend !== 'codex' || !this.followups?.get?.(row.id))]
       .sort((left, right) => (left.createdAt || 0) - (right.createdAt || 0));
   }
 
   allFollowupItems(threadId = null) {
     const local = this.followups.list(threadId || null);
     const mirrored = [...(this.desktopQueueItems || new Map()).values()]
-      .filter((item) => !threadId || item.threadId === threadId);
+      .filter((item) => (!threadId || item.threadId === threadId) && !this.codexBackgroundOnly(item.threadId));
     return [...local, ...mirrored].sort((left, right) => left.createdAt - right.createdAt);
   }
 
   async syncNativeDesktopQueues(activeThreads) {
-    if (!activeThreads.length || process.platform !== 'win32' || !this.desktopAdapter?.listQueued) return;
+    if (!activeThreads.length || (process.platform !== 'win32' && process.platform !== 'darwin') || !this.desktopAdapter?.listQueued) return;
     this.threadState ||= new Map();
     const byTitle = new Map();
     for (const thread of activeThreads) {
@@ -5272,9 +7224,10 @@ class Connector {
       const matches = byTitle.get(thread.title) || [];
       matches.push(thread); byTitle.set(thread.title, matches);
     }
-    const unique = [...byTitle.entries()]
-      .filter(([, threads]) => threads.length === 1)
-      .map(([, threads]) => threads[0]);
+    // Resolve title collisions across both modes before selecting windows.
+    const unique = [...byTitle.values()]
+      .filter(threads => threads.length === 1 && !this.codexBackgroundOnly(threads[0].id))
+      .map(threads => threads[0]);
     if (!unique.length) return;
     // The adapter answers one request at a time; while it is sending or
     // switching tasks a scan would only time out behind it. Try next tick.
@@ -5282,16 +7235,16 @@ class Connector {
     let snapshot;
     try { snapshot = await this.desktopAdapter.listQueued(unique); this.queueScanFailures = 0; }
     catch (error) {
+      if (error?.code === 'ax_permission_required' || (process.platform === 'darwin' && error?.code === 'desktop_not_ready')) return;
       // A single slow scan is harmless; report only when it keeps failing.
       this.queueScanFailures = (this.queueScanFailures || 0) + 1;
       if (this.queueScanFailures === 3) this.log(new Error(`Desktop queue scan keeps failing: ${error.message}`));
       return;
     }
     const activeTitle = String(snapshot?.activeTitle || '');
-    const matching = activeTitle ? byTitle.get(activeTitle) || [] : [];
-    if (matching.length !== 1) return;
-    const thread = matching[0];
-    this.applyDesktopApprovalObservation?.(thread.id, snapshot?.reason);
+    const thread = unique.find(candidate => candidate.title === activeTitle);
+    if (!thread || this.codexBackgroundOnly(thread.id)) return;
+    this.applyDesktopApprovalObservation?.(thread.id, snapshot?.reason, 'desktop_ui', snapshot?.approvalPrompt || null);
     const desktopMode = String(snapshot?.effectiveCollaborationMode || '').toLowerCase();
     if (desktopMode === 'plan' || desktopMode === 'default') {
       const state = this.threadState.get(thread.id) || {};
@@ -5346,24 +7299,39 @@ class Connector {
 
   // Only a snapshot of a uniquely identified, currently visible Desktop task
   // can set or clear this state. Missing/old adapter responses are not proof.
-  applyDesktopApprovalObservation(threadId, reason, source = 'desktop_ui') {
+  applyDesktopApprovalObservation(threadId, reason, source = 'desktop_ui', prompt = null) {
     const current = this.desktopStatuses?.get(threadId);
     if (reason === 'desktop_approval_pending') {
       // After a connector restart an approval may have been waiting longer
       // than the rollout bootstrap window, so there may be no cached status.
       // A fresh, uniquely matched Desktop observation is positive evidence;
       // however, never reopen an explicitly completed/failed turn from it.
-      if (current && !/^desktop_(running|waiting_approval)$/i.test(String(current))) return;
+      // Note: threads originally started from mobile (Fengzhu Mobile originator)
+      // carry `mobile_running` while running inside Codex Desktop.
+      if (current && !/^(?:desktop|mobile)_(running|waiting_approval)$/i.test(String(current))) return;
       this.desktopApprovalPending ||= new Map();
       const sources = this.desktopApprovalPending.get(threadId) || new Set();
       sources.add(source); this.desktopApprovalPending.set(threadId, sources);
+      if (prompt) {
+        const normalized = normalizeDesktopApprovalPrompt(threadId, prompt, Boolean(this.desktopAdapter?.resolveApproval));
+        if (normalized) {
+          this.desktopApprovalPrompts ||= new Map();
+          const prev = this.desktopApprovalPrompts.get(threadId);
+          if (!prev || prev.requestId !== normalized.requestId || prev.answerable !== normalized.answerable) {
+            this.desktopApprovalPrompts.set(threadId, normalized);
+            this.refreshCodexDesktopApprovalWaiting?.(threadId);
+          }
+        }
+      }
       this.publishThreadStatus(threadId, 'desktop_waiting_approval');
     } else if (reason === 'desktop_approval_clear') {
       const sources = this.desktopApprovalPending?.get(threadId);
       if (!sources?.delete(source)) return;
       if (!sources.size) {
         this.desktopApprovalPending.delete(threadId);
-        if (current === 'desktop_waiting_approval') this.publishThreadStatus(threadId, 'desktop_running');
+        const clearedPrompt = Boolean(this.desktopApprovalPrompts?.delete(threadId));
+        if (current === 'desktop_waiting_approval') this.publishThreadStatus(threadId, this.turnStatus(threadId, 'running'));
+        if (clearedPrompt) this.refreshCodexDesktopApprovalWaiting?.(threadId);
       }
     }
   }
@@ -5418,7 +7386,7 @@ class Connector {
           : this.dshThreads?.has(threadId) ? 'dsh' : this.hermesThreads?.has(threadId) ? 'hermes' : this.defaultBackendId);
   }
 
-  async readConversationUsage(threadId, sourceDeviceId = null, historyFrom = 0, requestedPeriods = null) {
+  async readConversationUsage(threadId, sourceDeviceId = null, historyFrom = 0, requestedPeriods = null, { waitForResult = false } = {}) {
     if (!threadId) throw new Error('缺少对话 ID');
     const backend = this.threadBackendId(threadId) || 'codex';
     let file = null;
@@ -5428,6 +7396,15 @@ class Connector {
       file = meta?.transcriptFile || (meta?.sessionId ? usageTranscriptPath(meta.workdir, meta.sessionId, this.claudeDesktop?.projectsRoot) : null);
     }
     if (backend === 'pi') file = this.piThreads?.get(threadId)?.sessionFile || null;
+    let turnActive = null;
+    if (backend === 'antigravity') {
+      const meta = this.antigravityThreads?.get(threadId);
+      turnActive = meta ? Boolean(meta.running) : null;
+      const agHome = this.antigravityConversationHomeDir?.(meta) || this.antigravityHomeDir;
+      if (/^[0-9a-f-]{36}$/i.test(threadId) && agHome) {
+        file = path.join(agHome, 'conversations', `${threadId}.db`);
+      }
+    }
     const periods = validPeriodStarts(requestedPeriods) ? { todayFrom: requestedPeriods.todayFrom, monthFrom: requestedPeriods.monthFrom } : null;
     if (requestedPeriods && !periods) throw new Error('用量统计时间范围无效');
     let work;
@@ -5449,7 +7426,7 @@ class Connector {
     } else {
       const readerKey = periods ? 'distributionUsageReader' : 'conversationUsageReader';
       this[readerKey] ||= new ConversationUsageReader(periods ? { maxHistoryBytes: 64 * 1024 * 1024, maxFiles: 2 } : {});
-      work = this[readerKey].read(backend, file, { historyFrom: periods?.monthFrom || historyFrom, periods });
+      work = this[readerKey].read(backend, file, { historyFrom: periods?.monthFrom || historyFrom, periods, turnActive });
     }
     work = Promise.resolve(work).catch(error => {
       this.log(error);
@@ -5462,6 +7439,7 @@ class Connector {
       status: value.status, periods: value.periods, reason: value.reason, updatedAt: value.usageUpdatedAt || value.updatedAt || Date.now(),
       todayFrom: periods.todayFrom, monthFrom: periods.monthFrom,
       requestKey: typeof requestedPeriods?.requestKey === 'string' ? requestedPeriods.requestKey.slice(0, 64) : '' } : { ...value, connectorId };
+    if (waitForResult) return shape(await work);
     let timer;
     const result = await Promise.race([work, new Promise(resolve => { timer = setTimeout(() => resolve(null), 3_000); })]);
     clearTimeout(timer);
@@ -5574,7 +7552,14 @@ class Connector {
       this.emit('approval.request', threadId, { threadId, backend: 'claude', requestId, method: 'claude/can_use_tool', request: { type: 'tool', tool, input, summary }, updatedAt: Date.now() }));
     c.on('question', ({ threadId, requestId, questions }) =>
       this.emit('approval.request', threadId, { threadId, backend: 'claude', requestId, method: 'claude/ask_user_question', request: { type: 'question', questions }, updatedAt: Date.now() }));
-    c.on('error', ({ threadId, message, terminal }) => this.emit('agent.error', threadId, { threadId, backend: 'claude', error: message, terminal: !!terminal, updatedAt: Date.now() }));
+    c.on('error', ({ threadId, message, terminal }) => {
+      if (terminal && threadId) {
+        const state = this.threadState.get(threadId) || {};
+        if (state.activeTurnId) this.threadState.set(threadId, { ...state, activeTurnId: null });
+        this.emit('approval.resolved', threadId, { rpcId: null, threadId, backend: 'claude' });
+      }
+      this.emit('agent.error', threadId, { threadId, backend: 'claude', error: message, terminal: !!terminal, updatedAt: Date.now() });
+    });
     c.on('turnComplete', ({ threadId, sessionId }) => {
       if (sessionId) this.upsertClaudeThread(threadId, { sessionId });
       this.registerClaudeThreadOnDesktop(threadId);
@@ -5582,9 +7567,10 @@ class Connector {
       const state = this.threadState.get(threadId) || {};
       this.threadState.set(threadId, { ...state, activeTurnId: null });
       this.syncClaudeThreadMetadata(threadId).catch((e) => this.log(e));
+      this.emit('approval.resolved', threadId, { rpcId: null, threadId, backend: 'claude' });
       this.emit('control.release', threadId, { reason: 'turn/completed', backend: 'claude' });
       // Send the next queued mobile instruction once the turn has settled.
-      setImmediate(() => this.drainClaudeQueue(threadId));
+      setImmediate(() => Promise.resolve(this.drainClaudeQueue(threadId)).catch((e) => this.log(e)));
     });
   }
 
@@ -5609,7 +7595,14 @@ class Connector {
   // Route a command that targets a Claude thread. Codex behaviour is untouched.
   async executeClaudeCommand(action, args) {
     const workdir = args.cwd || args.workdir || this.config.workspace;
+    const driverMode = this.workbenchApi?.effectiveDriverMode?.('claude', args.driverMode, args.threadId) || args.driverMode;
+    if (driverMode === 'background' && ['claude.desktop.answer', 'claude.desktop.trust', 'claude.desktop.read'].includes(action)) {
+      throw Object.assign(new Error('此请求来自 Claude 桌面窗口。请在原窗口处理，或将 Claude 切换到前台后重试。'), { delivery: 'not_sent' });
+    }
     if (args.threadId && !['thread.new', 'thread.newWithTurn', 'thread.list'].includes(action)) this.ensureClaudeSession(args.threadId);
+    if (driverMode === 'background' && ['thread.newWithTurn', 'turn.start', 'turn.steer'].includes(action)) {
+      await this.claude.checkWorkbenchLogin(args.threadId, workdir);
+    }
     switch (action) {
       case 'thread.new':
       case 'thread.newWithTurn': {
@@ -5624,7 +7617,7 @@ class Connector {
         // desktop-injected login is used without reading or copying tokens.
         // Attachments supplied as local paths are supported by the UI script;
         // in-memory image data still falls back to the existing CLI path.
-        if (images.length === parts.imagePaths.length && typeof this.startClaudeDesktopNewSession === 'function') {
+        if (driverMode !== 'background' && images.length === parts.imagePaths.length && typeof this.startClaudeDesktopNewSession === 'function') {
           let desktopTurn;
           try { desktopTurn = await this.startClaudeDesktopNewSession(threadId, { ...args, text: parts.text, imagePaths: parts.imagePaths, cwd: workdir }); }
           catch (error) {
@@ -5644,8 +7637,9 @@ class Connector {
         return { threadId, turn, backend: 'claude' };
       }
       case 'turn.start': {
-        // Held open on the desktop: type it into the desktop session (no fork).
-        const viaDesktop = await this.deliverClaudeToDesktop(args.threadId, args);
+        // Held open on the desktop: type it into the desktop session (no fork),
+        // unless the user explicitly selected background CLI mode in the workbench.
+        const viaDesktop = driverMode === 'background' ? null : await this.deliverClaudeToDesktop(args.threadId, args);
         if (viaDesktop) return viaDesktop;
         const meta = this.claudeThreads.get(args.threadId) || {};
         const parts = this.claudeAttachmentParts(args); const images = parts.images;
@@ -5656,7 +7650,7 @@ class Connector {
         return turn;
       }
       case 'turn.steer': {
-        const viaDesktop = await this.deliverClaudeToDesktop(args.threadId, args);
+        const viaDesktop = driverMode === 'background' ? null : await this.deliverClaudeToDesktop(args.threadId, args);
         if (viaDesktop) return viaDesktop;
         const parts = this.claudeAttachmentParts(args); const images = parts.images;
         const turn = this.claude.steerTurn(args.threadId, { text: parts.text, images });
@@ -5664,7 +7658,7 @@ class Connector {
         return turn;
       }
       case 'turn.stop': {
-        if (!this.claude.isRunning?.(args.threadId)) {
+        if (driverMode !== 'background' && !this.claude.isRunning?.(args.threadId)) {
           const viaDesktop = await this.interruptClaudeOnDesktop(args.threadId);
           if (viaDesktop) return viaDesktop;
         }
@@ -5706,7 +7700,7 @@ class Connector {
         if (effort !== undefined) changes.effort = String(effort || '');
         if (s.permissionMode) changes.approveMode = s.permissionMode;
         const claudeMeta = this.claudeThreads.get(args.threadId);
-        if (claudeMeta?.desktopId && await this.desktopShouldTakeClaudeSession(claudeMeta.sessionId)) {
+        if (driverMode !== 'background' && claudeMeta?.desktopId && await this.desktopShouldTakeClaudeSession(claudeMeta.sessionId)) {
           // The desktop runs this session: switch model / effort / permission
           // mode there, in the desktop's own session.
           const desktopChanges = {};
@@ -5740,10 +7734,14 @@ class Connector {
         const applied = this.claude.updateSettings(args.threadId, { model: changes.model, effort: changes.effort, approveMode: changes.approveMode });
         const meta = this.upsertClaudeThread(args.threadId, { model: applied.model, effort: applied.effort, approveMode: applied.approveMode });
         this.threadState.set(args.threadId, { ...(this.threadState.get(args.threadId) || {}), backendId: 'claude', model: meta.model, permissionMode: meta.approveMode });
-        return this.claudeSettingsResult(args.threadId);
+        const settings = this.claudeSettingsResult(args.threadId);
+        this.emit('thread.settings', args.threadId, { threadId: args.threadId, settings, updatedAt: Date.now(), source: 'claude' });
+        return settings;
       }
       case 'thread.pin':
         return this.pinClaudeOnDesktop(args.threadId, Boolean(args.pinned));
+      case 'thread.pin.reorder':
+        return this.reorderClaudePinOnDesktop(args);
       case 'thread.rename': {
         // A desktop session is renamed on the desktop; the sync brings the title back.
         if (this.claudeThreads.get(args.threadId)?.desktopId) return this.renameClaudeOnDesktop(args.threadId, args.name);
@@ -5820,7 +7818,12 @@ class Connector {
     const desktop = [];
     for (const [id, meta] of this.claudeThreads || []) {
       if (threadId && id !== threadId) continue;
-      for (const item of meta.desktopQueue || []) if (!item.internal) desktop.push({ ...item, threadId: id, attachments: publicAttachments(item.attachments) });
+      for (const item of meta.desktopQueue || []) if (!item.internal) {
+        const receipt = item.requestId && this.sendReceipts?.get(item.requestId);
+        const attachments = item.attachments?.length ? item.attachments :
+          receipt?.backend === 'claude' && receipt.threadId === id ? receipt.attachments : [];
+        desktop.push({ ...item, threadId: id, attachments: publicAttachments(attachments) });
+      }
     }
     return [...mine, ...desktop];
   }
@@ -5828,8 +7831,18 @@ class Connector {
   // state/blocking follow the phone's queue panel: blocking rows are listed,
   // 'desktop_queued' rows offer cancel and send-now.
   claudeQueueItem(threadId, requestId, args, state = 'desktop_queued') {
-    return { id: requestId, requestId, threadId, text: String(args.text || '').trim(), attachments: args.attachments || [],
+    return { id: requestId, requestId, threadId, text: String(args.text || '').trim(),
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      ...(!args._inheritClaudeQueueDriver && ['foreground', 'background'].includes(args.driverMode)
+        ? { driverMode: args.driverMode, minimizeForeground: Boolean(args._workbenchMinimize) } : {}),
       title: args.title || null, createdAt: Date.now(), state, origin: 'mobile', blocking: state === 'desktop_queued', backend: 'claude' };
+  }
+
+  claudeQueuedDriverArgs(item) {
+    const driverMode = this.workbenchApi?.effectiveDriverMode?.('claude', item.driverMode, item.threadId) || item.driverMode;
+    if (!['foreground', 'background'].includes(driverMode)) return {};
+    const minimize = item.minimizeForeground ?? this.workbenchApi?.prefs?.autoMinimizeForeground;
+    return { _workbench: true, driverMode, _workbenchMinimize: driverMode === 'foreground' && Boolean(minimize) };
   }
 
   // The phone resends a message it has no answer for (it went to the
@@ -5837,12 +7850,17 @@ class Connector {
   // below only covers messages still waiting; one already handed over would
   // be sent a second time (seen: the same question answered twice). Remember
   // what was delivered and answer a repeat with the first result.
-  async claudeQueueCommand(payload) { return this.deliverOnce(payload, () => this.claudeQueueCommandOnce(payload), 'claude'); }
+  async claudeQueueCommand(payload) { return this.deliverOnce(payload, (resolved) => this.claudeQueueCommandOnce(resolved), 'claude'); }
 
   // Claude/Pi mutations of the same session are serialized. Different
   // sessions can proceed independently; read-only commands never wait.
   async deliverOnce(payload, run, backend = 'claude') {
-    if (!['turn.start', 'turn.steer', 'followup.enqueue', 'followup.cancel', 'followup.steer', 'followup.steer_all'].includes(payload.action)) return run();
+    if (!['turn.start', 'turn.steer', 'followup.enqueue', 'followup.cancel', 'followup.steer', 'followup.steer_all'].includes(payload.action)) {
+      const resolved = Array.isArray(payload.args?.attachments) && payload.args.attachments.length > 0 && payload.args?.threadId && payload.args.attachments.some((a) => !a?.path)
+        ? { ...payload, args: { ...payload.args, attachments: this.resolveAttachments(payload.args.threadId, payload.args.attachments) } }
+        : payload;
+      return run(resolved);
+    }
     return this.serializeAgentMutation(backend, payload.args?.threadId, () => this.deliverAgentOnce(payload, run, backend));
   }
 
@@ -5865,18 +7883,37 @@ class Connector {
     }
     const requestId = payload.requestId || payload.args?.requestId;
     const once = requestId && ['turn.start', 'turn.steer', 'followup.enqueue'].includes(payload.action);
-    if (!once) return run();
+    if (!once) return run(payload);
     this.sendReceipts ||= new SendReceipts();
-    const args = payload.args || {};
+    const rawArgs = payload.args || {};
     const existing = this.sendReceipts.get(requestId);
     if (existing) {
-      if (existing.fingerprint !== this.sendReceipts.fingerprint(backend, args)) throw new Error('重复请求的内容不一致，已取消发送');
+      if (existing.fingerprint !== this.sendReceipts.fingerprint(backend, rawArgs)) throw new Error('重复请求的内容不一致，已取消发送');
       return { ...this.sendReceipts.result(existing), duplicate: true };
     }
+    // Resolve attachments AFTER duplicate-replay check and BEFORE sendReceipts.begin
+    // so DSH image previews and Pi/Claude/Hermes image-hash reconciliation get real paths,
+    // and expired/invalid attachments fail cleanly as not_sent instead of bogus uncertain rows.
+    let resolvedPayload = payload;
+    if (Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0 && rawArgs.threadId && rawArgs.attachments.some((a) => !a?.path)) {
+      try {
+        resolvedPayload = { ...payload, args: { ...rawArgs, attachments: this.resolveAttachments(rawArgs.threadId, rawArgs.attachments) } };
+      } catch (error) {
+        error.delivery = 'not_sent';
+        throw error;
+      }
+    }
+    const args = resolvedPayload.args || {};
     const row = this.sendReceipts.begin(requestId, backend, args);
     this.emit('followup.queued', args.threadId, this.sendReceipts.item(row));
     try {
-      const result = await run();
+      const result = await run(resolvedPayload);
+      if (result?.failed) {
+        const reason = String(result.error || result.reason || '发送失败');
+        const updated = this.sendReceipts.update(requestId, { state: 'failed', reason, delivery: 'not_sent', ...(result.code ? { code: result.code } : {}) });
+        if (updated) this.emit('followup.failed', args.threadId, { ...this.sendReceipts.item(updated), needsConfirmation: false });
+        return this.sendReceipts.result(row);
+      }
       const updated = this.sendReceipts.update(requestId, { state: result?.queued ? 'desktop_queued' : 'started',
         reason: null, startedAt: result?.queued ? null : Date.now(), result: result && typeof result === 'object' ? result : {} });
       // A direct send has no later backend event to retire the phone's
@@ -5885,8 +7922,13 @@ class Connector {
       if (!result?.queued && updated) this.emit('followup.started', args.threadId, this.sendReceipts.item(updated));
       return this.sendReceipts.result(row);
     } catch (error) {
+      if (row.historyId || ['started', 'steered'].includes(row.state)) {
+        this.sendReceipts.update(requestId, { state: row.state === 'steered' ? 'steered' : 'started', reason: null });
+        return this.sendReceipts.result(row);
+      }
       const uncertain = error.delivery !== 'not_sent';
-      this.sendReceipts.update(requestId, { state: uncertain ? 'uncertain' : 'failed', reason: uncertain ? SEND_RECEIPT_UNCERTAIN : String(error.message || error) });
+      this.sendReceipts.update(requestId, { state: uncertain ? 'uncertain' : 'failed', reason: uncertain ? SEND_RECEIPT_UNCERTAIN : String(error.message || error),
+        ...(!uncertain ? { delivery: 'not_sent', code: error.code } : {}) });
       this.emit('followup.failed', args.threadId, { ...this.sendReceipts.item(row), needsConfirmation: uncertain });
       return this.sendReceipts.result(row);
     }
@@ -5901,32 +7943,37 @@ class Connector {
   async claudeQueueCommandOnce(payload) {
     const args = payload.args || {}; const threadId = args.threadId;
     const requestId = payload.requestId || args.requestId || crypto.randomUUID();
+    const sendArgs = args.requestId ? args : { ...args, requestId };
     const queue = this.claudeQueue(threadId);
     const running = (typeof this.claude?.isRunning === 'function' && this.claude.isRunning(threadId)) || this.claudeDesktopBusy(threadId);
     switch (payload.action) {
       case 'turn.start':
       case 'followup.enqueue': {
-        if (queue.some((item) => item.id === requestId)) return { queued: true, duplicate: true, backend: 'claude', item: queue.find((item) => item.id === requestId) };
-        if (!running && !queue.length) {
-          const viaDesktop = await this.deliverClaudeToDesktop(threadId, args);
+        const dup = queue.find((item) => item.id === requestId);
+        if (dup) return { queued: true, duplicate: true, backend: 'claude', item: { ...dup, attachments: publicAttachments(dup.attachments) } };
+        const mode = this.workbenchApi?.effectiveDriverMode?.('claude', args.driverMode, threadId) || args.driverMode;
+        if (!running && !queue.length && mode !== 'background') {
+          const viaDesktop = await this.deliverClaudeToDesktop(threadId, sendArgs);
           if (viaDesktop) {
-            this.emit('followup.started', threadId, { ...this.claudeQueueItem(threadId, requestId, args, 'started'), startedAt: Date.now() });
             return { ...viaDesktop, accepted: true };
           }
         }
         if (running || queue.length) {
+          if (mode === 'background') {
+            await this.claude.checkWorkbenchLogin(threadId, args.cwd || args.workdir || this.claudeThreads?.get(threadId)?.workdir || this.config.workspace);
+          }
           const item = this.claudeQueueItem(threadId, requestId, args);
           queue.push(item);
           this.saveClaudeQueue(threadId, { required: true });
-          this.emit('followup.queued', threadId, item);
-          return { queued: true, backend: 'claude', item, position: queue.length };
+          const publicItem = { ...item, attachments: publicAttachments(item.attachments) };
+          this.emit('followup.queued', threadId, publicItem);
+          return { queued: true, backend: 'claude', item: publicItem, position: queue.length };
         }
-        const result = await this.executeClaudeCommand('turn.start', args);
-        this.emit('followup.started', threadId, { ...this.claudeQueueItem(threadId, requestId, args, 'started'), startedAt: Date.now() });
+        const result = await this.executeClaudeCommand('turn.start', sendArgs);
         return { ...result, accepted: true, backend: 'claude' };
       }
       case 'turn.steer':
-        return this.executeClaudeCommand('turn.steer', args);
+        return this.executeClaudeCommand('turn.steer', sendArgs);
       case 'followup.cancel': {
         const index = queue.findIndex((item) => item.id === args.id);
         if (index >= 0) queue.splice(index, 1);
@@ -5938,7 +7985,10 @@ class Connector {
       case 'followup.steer_all': {
         const ids = payload.action === 'followup.steer' ? [args.id] : (Array.isArray(args.ids) && args.ids.length ? args.ids : queue.map((item) => item.id));
         const picked = queue.filter((item) => ids.includes(item.id));
-        if (!picked.length) return { steered: false, backend: 'claude' };
+        if (!picked.length) return { steered: false, missing: true, backend: 'claude' };
+        if (new Set(picked.map(item => this.claudeQueuedDriverArgs(item).driverMode)).size > 1) {
+          throw Object.assign(new Error('这些消息的发送模式不同，请分别发送'), { delivery: 'not_sent' });
+        }
         const text = picked.map((item) => item.text).filter(Boolean).join('\n\n');
         const attachments = picked.flatMap((item) => item.attachments || []);
         this.sendReceipts ||= new SendReceipts();
@@ -5948,18 +7998,23 @@ class Connector {
         }
         this.saveClaudeQueue(threadId, { required: true });
         try {
-          const result = await this.executeClaudeCommand('turn.steer', { threadId, text, attachments });
+          const result = await this.executeClaudeCommand('turn.steer', { threadId, text, attachments, ...this.claudeQueuedDriverArgs(picked[0]) });
           for (const item of picked) {
             this.sendReceipts.update(item.id, { state: 'steered', startedAt: Date.now(), reason: null });
             this.emit('followup.started', threadId, this.sendReceipts.item(this.sendReceipts.get(item.id)));
           }
-          return { ...result, steered: true, backend: 'claude' };
+          return { ...result, steered: true, count: picked.length, backend: 'claude' };
         } catch (error) {
           const uncertain = error.delivery !== 'not_sent';
+          let anyUnresolved = false;
           for (const item of picked) {
+            const current = this.sendReceipts.get(item.id);
+            if (current?.historyId || ['started', 'steered', 'cancelled'].includes(current?.state)) continue;
+            anyUnresolved = true;
             const row = this.sendReceipts.update(item.id, { state: uncertain ? 'uncertain' : 'failed', reason: uncertain ? SEND_RECEIPT_UNCERTAIN : String(error.message || error) });
             this.emit('followup.failed', threadId, { ...this.sendReceipts.item(row), needsConfirmation: uncertain });
           }
+          if (!anyUnresolved) return { steered: true, backend: 'claude' };
           return { steered: false, uncertain, failed: !uncertain, backend: 'claude' };
         } finally {
           for (const item of picked) queue.splice(queue.indexOf(item), 1);
@@ -5994,11 +8049,22 @@ class Connector {
         item.state = 'dispatching'; this.saveClaudeQueue(threadId, { required: true });
         this.emit('followup.queued', threadId, this.sendReceipts.item(receipt));
         try {
-          const result = await this.executeClaudeCommand('turn.start', { threadId, text: item.text, attachments: item.attachments, title: item.title, requestId: item.id });
+          const result = await this.executeClaudeCommand('turn.start', { threadId, text: item.text, attachments: item.attachments, title: item.title, requestId: item.id, ...this.claudeQueuedDriverArgs(item) });
+          if (result?.failed) {
+            const reason = String(result.error || result.reason || '发送失败');
+            this.sendReceipts.update(item.id, { state: 'failed', reason, delivery: 'not_sent', ...(result.code ? { code: result.code } : {}) });
+            queue.shift(); this.saveClaudeQueue(threadId);
+            this.emit('followup.failed', threadId, { ...this.sendReceipts.item(receipt), needsConfirmation: false });
+            return;
+          }
           this.sendReceipts.update(item.id, { state: 'started', reason: null, startedAt: Date.now(), result });
           queue.shift(); this.saveClaudeQueue(threadId);
           this.emit('followup.started', threadId, this.sendReceipts.item(receipt));
         } catch (error) {
+          if (receipt.historyId || ['started', 'steered', 'cancelled'].includes(receipt.state)) {
+            queue.shift(); this.saveClaudeQueue(threadId);
+            return;
+          }
           const uncertain = error.delivery !== 'not_sent';
           this.sendReceipts.update(item.id, { state: uncertain ? 'uncertain' : 'failed', reason: uncertain ? SEND_RECEIPT_UNCERTAIN : String(error?.message || error) });
           queue.shift(); this.saveClaudeQueue(threadId);
@@ -6025,7 +8091,17 @@ class Connector {
     const meta = this.claudeThreads.get(threadId) || this.upsertClaudeThread(threadId, {});
     const order = Number.isFinite(meta.nextOrder) ? meta.nextOrder : 0;
     this.upsertClaudeThread(threadId, { nextOrder: order + 1 });
-    const value = { type: item.type, text: item.text, tool: item.tool, input: item.input, createdAt: item.at || Date.now() };
+    const clipped = typeof item.text === 'string' ? clip(item.text, 64 * 1024) : { text: item.text, truncated: false };
+    const clippedInput = clipClaudeItemInput(item.input, 32 * 1024);
+    const value = {
+      type: item.type,
+      text: clipped.text,
+      ...(clipped.truncated ? { truncated: true } : {}),
+      tool: item.tool,
+      ...(clippedInput !== undefined ? { input: clippedInput } : {}),
+      ...(Array.isArray(item.images) && item.images.length ? { images: item.images } : {}),
+      createdAt: item.at || Date.now(),
+    };
     const id = item.id || crypto.randomUUID();
     const encrypted = await this.historyItemFrame(threadId, id, value);
     await this.putHistoryItems(threadId, [{ id, order, createdAt: value.createdAt, ...encrypted }]);
@@ -6053,12 +8129,39 @@ class Connector {
     // an unrelated Desktop task; only connector-owned mobile turns can be
     // interrupted here. Desktop tasks continue in Codex Desktop and are
     // recovered from the next presence/history sync.
-    for (const status of this.desktopStatuses?.values?.() || []) if (/^mobile_/i.test(String(status || '')) && isLiveThreadStatus(status)) return true;
+    for (const [threadId, status] of this.desktopStatuses || []) {
+      if (/^mobile_/i.test(String(status || '')) && isLiveThreadStatus(status) && !this.orphanedMobileTurn(threadId)) return true;
+    }
+    return false;
+  }
+
+  // A phone turn this connector does not run (no active turn ID) whose rollout
+  // has not been written for half an hour: what is left of a turn cut off by
+  // an earlier restart (seen on a Mac: the badge stayed "running" for hours
+  // and held back every update). It no longer blocks a restart.
+  orphanedMobileTurn(threadId, now = Date.now()) {
+    if (this.threadState?.get(threadId)?.activeTurnId) return false;
+    const file = this.rolloutFilesByThread?.get(threadId);
+    if (!file) return false;
+    try { return now - fs.statSync(file).mtimeMs > 30 * 60_000; } catch { return false; }
+  }
+
+  hasActiveAgentRuns() {
+    if (this.claude?.sessions) {
+      for (const session of this.claude.sessions.values()) {
+        if (session?.status === 'running') return true;
+      }
+    }
+    if (this._claudeDraining?.size) return true;
+    if (this.hermesRunning?.size) return true;
+    if (this._piWatched?.size || this._piQueueMutating?.size) return true;
+    if (this._dshWatched?.size) return true;
     return false;
   }
 
   canShutdownSafely() {
-    return !this.inFlightCommands?.size && !this.hasActiveTurns();
+    return !this.inFlightCommands?.size && !this.hasActiveTurns() && !this.hasActiveAgentRuns()
+      && !this.antigravityAcpRunning?.size && !this._antigravityAcpStarts?.size;
   }
 
   async waitForIdle(timeoutMs = 0) {
@@ -6075,10 +8178,18 @@ class Connector {
   // host is left running for the next connector to take over.
   async prepareReload() {
     this.stopping = true;
+    this.ws?.disableSkydive?.();
+    this.accountSky?.close();
+    this.stopAntigravityAcp?.();
+    this.videoPreviews?.stop?.();
+    this.phoneShell?.stopAll();
+    clearInterval(this.uploadSweepTimer); this.uploadSweepTimer = null;
+    clearTimeout(this._sessionWatcherRetryTimer); this._sessionWatcherRetryTimer = null;
+    this.closeAllUploads();
     clearInterval(this.desktopAgentPresenceTimer); this.desktopAgentPresenceTimer = null;
     await this.direct?.close();
     await this.directHistory?.flush();
-    this.uploadDigests?.flush(); this.uploadStats?.report();
+    this.uploadDigests?.flush(); this.uploadStats?.report(); this.fileReadStats?.report(); this.api?.putStats?.report();
     if (this._claudeThreadsSaveTimer || this._claudeThreadsWrite) { this._claudeThreadsClosing = true; this.flushClaudeThreads(); }
     await this.writeStatus(false, 'reloading');
     try { this.ws?.close(1012, 'connector update'); } catch { /* already closed */ }
@@ -6093,9 +8204,16 @@ class Connector {
         return { ok: false, code: 'active_tasks', activeThreads: this.activeThreadSnapshot(), inFlight: this.inFlightCommands.size };
       }
       this.stopping = true; this.lifecycle = 'draining';
+      this.ws?.disableSkydive?.();
+      this.accountSky?.close();
+      this.videoPreviews?.stop?.();
+      this.phoneShell?.stopAll();
+      clearInterval(this.uploadSweepTimer); this.uploadSweepTimer = null;
+      clearTimeout(this._sessionWatcherRetryTimer); this._sessionWatcherRetryTimer = null;
+      this.closeAllUploads();
       await this.direct?.close();
       await this.directHistory?.flush();
-    this.uploadDigests?.flush(); this.uploadStats?.report();
+    this.uploadDigests?.flush(); this.uploadStats?.report(); this.fileReadStats?.report(); this.api?.putStats?.report();
       clearInterval(this.heartbeat); this.heartbeat = null;
       clearInterval(this.statusHeartbeat); this.statusHeartbeat = null;
       clearInterval(this.followupRetryTimer); this.followupRetryTimer = null;
@@ -6103,17 +8221,20 @@ class Connector {
       clearInterval(this.codexInstallTimer); this.codexInstallTimer = null;
       clearInterval(this.desktopAgentPresenceTimer); this.desktopAgentPresenceTimer = null;
       clearInterval(this._claudeStatuslineTimer); this._claudeStatuslineTimer = null;
-      try { this.agentAccounts?.stop(); this.stopClaudeDesktopSync?.(); this.claude?.stop(); } catch (error) { this.log(error); }
+      try { this.agentAccounts?.stop(); this.stopClaudeDesktopSync?.(); this.claude?.stop(); this.hermesAcp?.stop(); this.stopAntigravityAcp?.(); } catch (error) { this.log(error); }
+      for (const run of this.hermesRunning?.values?.() || []) { if (run?.cli) killChildTree(run.cli); }
       clearInterval(this.realtimeSyncTimer); this.realtimeSyncTimer = null;
       clearTimeout(this.reconnectTimer); this.reconnectTimer = null; clearInterval(this.stallTimer); this.stallTimer = null; clearInterval(this.codexUsageTimer); this.codexUsageTimer = null; this.pcLoad?.stop(); this.screenMonitor?.stop(); if (this._claudeThreadsSaveTimer || this._claudeThreadsWrite) { this._claudeThreadsClosing = true; this.flushClaudeThreads(); }
       for (const timer of this.desktopSyncTimers.values()) clearTimeout(timer);
       this.desktopSyncTimers.clear();
       try { this.sessionWatcher?.close?.(); } catch {}
       this.sessionWatcher = null;
+      clearInterval(this.rolloutPoller); this.rolloutPoller = null;
       this.followups?.save?.();
       await this.writeStatus(false, 'draining');
       const socket = this.ws; this.ws = null;
       try { socket?.close?.(1000, 'connector maintenance'); } catch {}
+      require('./conversation-search').stopSearch(this.directHistory);
       await this.codex.stop();
       this.lifecycle = 'offline'; await this.writeStatus(false, 'offline');
       this.processLock?.release();
@@ -6128,6 +8249,26 @@ class Connector {
     return this.codexProfileIsolation === true && at > 0 && at <= now && now - at < 30_000;
   }
 
+  setThreadMuted(threadId, muted, changedAt = Date.now()) {
+    this.mutedThreads ||= new MutedThreadsStore(null);
+    const result = this.mutedThreads.set(threadId, Boolean(muted), changedAt);
+    const mutedIds = this.mutedThreads.mutedIds();
+    if (result.changed) {
+      this.presenceFullDue = true;
+      if (typeof this.writeStatus === 'function' && this.statusFile) {
+        this.writeStatus(this.ws?.readyState === WebSocket.OPEN, this.lifecycle);
+      }
+      if (this.isConnected?.()) this.publishPresence?.({ full: true });
+      this.workbenchApi?.pushEvent?.('thread.muted', result.threadId, {
+        threadId: result.threadId,
+        muted: result.muted,
+        changedAt: result.changedAt,
+        mutedThreads: mutedIds,
+      });
+    }
+    return { ok: true, ...result, mutedIds };
+  }
+
   writeStatus(connected, lifecycle = null, extra = {}) {
     try {
       const status = {
@@ -6140,6 +8281,11 @@ class Connector {
         updatedAt: Date.now(),
         deviceName: this.config.deviceName,
         activeThreads: this.activeThreadSnapshot(),
+        // The native tray infers completion when a running row disappears.
+        // Suppress only that edge in its status.json view. Never write these
+        // IDs to preferences or sync them to other clients as user mutes.
+        mutedThreads: [...new Set([...(this.mutedThreads?.mutedIds?.() || []),
+          ...(this.silentHeartbeatTurns?.keys() || [])])],
         restartSafe: this.canShutdownSafely(),
         inFlightCommands: this.inFlightCommands?.size || 0,
         connectorPid: process.pid,
@@ -6150,6 +8296,8 @@ class Connector {
         codexVersion: this.codex?.version || null,
         codexRecoveryAttempts: this.codexRecoveryAttempts || 0,
         codexReason: this.codexLastError || null,
+        // For the khLink window on this computer: which agents the phone can reach right now.
+        agentsOnline: { hermes: Boolean(this.hermesTransport), dsh: Boolean(this.dshOnline), pi: Boolean(this.piOnline) },
         ...extra,
       };
       this._statusWriter ||= new LatestFileWriter(this.statusFile, { onError: (error) => this.log(error) });
@@ -6164,9 +8312,10 @@ class Connector {
     } catch { return null; }
   }
 
-  saveSequence(sequence) {
+  saveSequence(sequence, { force = false } = {}) {
     const value = Number(sequence);
-    if (!Number.isSafeInteger(value) || value <= (this.lastSequence || 0)) return;
+    if (!Number.isSafeInteger(value) || value < 0) return;
+    if (!force && this.lastSequence !== null && value <= this.lastSequence) return;
     this.lastSequence = value;
     try { fs.writeFileSync(this.sequenceFile, JSON.stringify({ lastSequence: value })); }
     catch (error) { this.log(error); }
@@ -6202,6 +8351,17 @@ function isDesktopWriterBusyError(error) {
     /active writer|currently controlling|another codex|already\s+(?:being\s+)?open|open(?:ed)?\s+in\s+(?:another|a different)\s+(?:app|application)|already\s+in\s+use|电脑端正在控制|任务正在运行|已在另一个应用中打开|已在.*(?:应用|程序).*(?:打开|使用)|codex.*busy|writer.*busy/i.test(message);
 }
 
+function assertCodexOrClaudeFallback(action, backend) {
+  if (backend && backend !== 'codex' && backend !== 'claude' &&
+      ['thread.new', 'thread.newWithTurn', 'turn.start', 'turn.steer', 'turn.stop', 'settings.set', 'followup.enqueue'].includes(action)) {
+    throw Object.assign(new Error(`${backend} 未接通，指令尚未发送。请先打开对应智能体。`), { delivery: 'not_sent' });
+  }
+}
+
+function desktopQuestionInBackgroundError() {
+  return Object.assign(new Error('当前为后台模式。此操作需要原窗口的提问控件，请在原窗口操作。'), { delivery: 'not_sent' });
+}
+
 function isThreadNotFoundError(error) {
   return /thread not found/i.test(String(error?.message || error || ''));
 }
@@ -6218,7 +8378,15 @@ function isThreadLoadRetryableError(error) {
   return /thread not found|thread\/resume timed out|thread-store conflict|failed to initialize thread persistence/i.test(message);
 }
 
+function isCodexUnavailableBeforeSend(error) {
+  return error?.delivery === 'not_sent' &&
+    (error.code === 'codex_unavailable' || error.message === 'Codex app-server is unavailable');
+}
+
 function followupRetryReason(error) {
+  if (isCodexUnavailableBeforeSend(error)) {
+    return '电脑端队列因中断而暂停，Codex 后台恢复后会自动发送';
+  }
   if (isDesktopWriterBusyError(error)) {
     return '电脑端正在使用此对话，消息已排队，释放后将自动后台发送';
   }
@@ -6249,7 +8417,7 @@ function isDesktopSettingsRetryableError(error) {
 function isDesktopAdapterUnavailableError(error) {
   const code = String(error?.code || '').toLowerCase();
   const message = String(error?.message || error || '');
-  return /desktop_not_ready/.test(code) || /codex desktop was not found|desktop.*not ready/i.test(message);
+  return /desktop_not_ready|ax_permission_required/.test(code) || /codex desktop was not found|desktop.*not ready|khlink helper is not installed/i.test(message);
 }
 
 function isDesktopModeUiRetryableError(error) {
@@ -6315,17 +8483,7 @@ function queuedTextsMatch(left, right) {
 
 function withAttachmentContext(text, attachments) {
   const value = String(text || '').trim();
-  const rows = normalizeAttachments(attachments).map((item) => {
-    const size = item.size > 0 ? ` (${item.size} bytes)` : '';
-    if (isImageAttachment(item) && item.attachmentId) {
-      // The image is now sent as a first-class input (localImage for the
-      // background protocol or a native UI attachment for Desktop).  Keep
-      // the opaque id for history/debugging, but do not instruct the model to
-      // call an MCP tool that may not be loaded in an already-open window.
-      return `[khLink 图片附件] ${item.name}${size}\n附件编号：${item.attachmentId}`;
-    }
-    return `[风筑附件] ${item.name}${size}\n路径：${item.path}`;
-  });
+  const rows = normalizeAttachments(attachments).map(attachmentContextNote);
   if (!rows.length) return value;
   // Older queued entries may already carry their attachment blocks in text.
   const existing = new Set(value.split(/\r?\n\r?\n/).map((part) => part.replace(/\r\n/g, '\n')));
@@ -6356,7 +8514,42 @@ function readHistoryAttachmentPreviews(attachments) {
   return result;
 }
 
-function publicThreadSettings(value = {}) {
+function updatedThreadSettingsOverrides(previous, changes, at = Date.now()) {
+  const overrides = { ...(previous || {}) };
+  for (const key of ['model', 'effort', 'serviceTier', 'permissionMode', 'collaborationMode']) {
+    if (changes?.[key] !== undefined) overrides[key] = { value: changes[key], at };
+  }
+  return overrides;
+}
+
+function applyDisplayedPermission(settings, mode) {
+  const update = threadSettingsUpdateParams('', {}, { permissionMode: mode });
+  settings.permissionMode = mode;
+  settings.approvalPolicy = update.approvalPolicy;
+  settings.sandboxPolicy = update.sandboxPolicy?.type;
+  settings.approvalsReviewer = update.approvalsReviewer || null;
+  delete settings.nativeCodexPolicy;
+}
+
+function effectiveThreadSettings(observed, state = {}, observedAt = 0) {
+  const result = { ...(observed || {}) };
+  for (const [key, override] of Object.entries(state?.settingsOverrides || {})) {
+    if (!observedAt || override.at > observedAt || result[key] == null) {
+      result[key] = override.value;
+      if (key === 'collaborationMode') result.effectiveCollaborationMode = result.desiredCollaborationMode = override.value;
+      if (key === 'permissionMode') applyDisplayedPermission(result, override.value);
+    }
+  }
+  for (const key of ['model', 'effort', 'serviceTier', 'permissionMode']) {
+    if (state?.pendingDesktopSettings?.[key] !== undefined) {
+      result[key] = state.pendingDesktopSettings[key];
+      if (key === 'permissionMode') applyDisplayedPermission(result, result[key]);
+    }
+  }
+  return result;
+}
+
+function publicThreadSettings(value = {}, internal = false) {
   const source = value || {};
   const collaboration = source.effectiveCollaborationMode || source.effective_collaboration_mode ||
     source.collaborationMode || source.collaboration_mode;
@@ -6369,17 +8562,30 @@ function publicThreadSettings(value = {}) {
     (source.pendingDesktopSettings?.collaborationMode ? 'pending' : 'applied');
   const approvalPolicy = source.approvalPolicy ?? source.approval_policy ?? null;
   const sandbox = source.sandboxPolicy ?? source.sandbox_policy ?? source.sandbox ?? null;
-  const sandboxType = typeof sandbox === 'string' ? sandbox : sandbox?.type || null;
+  const profile = source.permission_profile || source.permissionProfile;
+  const entries = profile?.file_system?.entries;
+  // Current app-server rollouts record named filesystem scopes separately
+  // from approval policy. "never" also occurs on read-only threads.
+  const rootReadOnly = profile?.file_system?.type === 'restricted' && Array.isArray(entries) &&
+    entries.every(entry => entry.access === 'read') &&
+    entries.some(entry => entry.path?.type === 'special' && entry.path.value?.kind === 'root');
+  const sandboxType = (typeof sandbox === 'string' ? sandbox : sandbox?.type) ||
+    (rootReadOnly ? 'readOnly' : profile?.type === 'disabled' ? 'dangerFullAccess' : null);
+  const fullAccess = /^(dangerFullAccess|danger-full-access)$/i.test(sandboxType || '');
+  const readOnly = /^(readOnly|read-only)$/i.test(sandboxType || '');
+  const nativePolicy = nativeCodexPolicy(source, sandbox, readOnly, fullAccess, approvalPolicy);
+  const reviewer = source.approvalsReviewer ?? source.approvals_reviewer ?? null;
   const permissionMode = source.permissionMode || source.permission_mode || source.mode ||
-    (approvalPolicy === 'never' || /dangerfullaccess|danger-full-access/i.test(sandboxType || '') ? 'yolo' :
-      approvalPolicy === 'on-request' ? 'auto' : 'manual');
+    (fullAccess ? 'yolo' :
+      approvalPolicy === 'on-request' && reviewer !== 'user' ? 'auto' : 'manual');
   return {
     model: source.model ?? null,
     effort: source.effort ?? source.reasoningEffort ?? source.reasoning_effort ?? null,
     serviceTier: source.serviceTier ?? source.service_tier ?? null,
     approvalPolicy,
-    approvalsReviewer: source.approvalsReviewer ?? source.approvals_reviewer ?? null,
-    sandboxPolicy: sandboxType,
+    approvalsReviewer: reviewer,
+    sandboxPolicy: sandboxType || (nativePolicy?.workspace ? 'workspaceWrite' : null),
+    ...(internal && nativePolicy ? { nativeCodexPolicy: nativePolicy } : {}),
     permissionMode,
     collaborationMode: effectiveCollaborationMode,
     effectiveCollaborationMode,
@@ -6443,7 +8649,7 @@ function rolloutThreadSettings(record) {
   const payload = record?.payload || {};
   if (record?.type !== 'event_msg') return null;
   if (!/thread_settings_(applied|updated)/i.test(String(payload.type || ''))) return null;
-  return publicThreadSettings(payload.thread_settings || payload.threadSettings || payload.settings || payload);
+  return publicThreadSettings(payload.thread_settings || payload.threadSettings || payload.settings || payload, true);
 }
 
 function readLatestThreadSettings(file, maxBytes = 8 * 1024 * 1024) {
@@ -6456,8 +8662,9 @@ function readLatestThreadSettings(file, maxBytes = 8 * 1024 * 1024) {
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       if (!/thread_settings_(applied|updated)/i.test(lines[index])) continue;
       try {
-        const settings = rolloutThreadSettings(JSON.parse(lines[index]));
-        if (settings) return settings;
+        const record = JSON.parse(lines[index]);
+        const settings = rolloutThreadSettings(record);
+        if (settings) return { ...settings, settingsObservedAt: Date.parse(record.timestamp) || 0 };
       } catch {}
     }
   } catch {
@@ -6526,8 +8733,188 @@ function normalizeMobileInputRequest(method, params = {}) {
   return { kind: 'approval', title: '需要你的确认', detail: String(params?.reason ?? params?.message ?? ''), questions: [] };
 }
 
+function normalizeElicitationPersistModes(raw) {
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' && raw.trim() ? [raw] : []);
+  const modes = [];
+  for (const entry of list) {
+    const v = String(entry || '').trim().toLowerCase();
+    if ((v === 'session' || v === 'always') && !modes.includes(v)) modes.push(v);
+  }
+  return modes;
+}
+
+function isComputerUseElicitation(params = {}) {
+  const meta = params?._meta && typeof params._meta === 'object' ? params._meta : {};
+  return /^computer-use(?:$|[-_])/i.test(String(meta.connector_id || '').trim())
+    || /cua_repl/i.test(String(params?.serverName || '').trim())
+    || /^computer use$/i.test(String(meta.connector_name || '').trim());
+}
+
+function normalizeDesktopApprovalPrompt(threadId, prompt, answerable = false) {
+  if (!prompt || typeof prompt !== 'object') return null;
+  const header = String(prompt.header || 'Codex').trim() || 'Codex';
+  const title = String(prompt.title || '').trim();
+  const detail = String(prompt.detail || '').trim();
+  const buttons = (Array.isArray(prompt.buttons) ? prompt.buttons : [])
+    .map((item) => String(item || '').trim())
+    .filter(Boolean);
+  if (!title && !buttons.length) return null;
+  const summary = title || '电脑端正在等待批准';
+  const digest = crypto.createHash('sha1')
+    .update(`${threadId}\0${header}\0${summary}\0${detail}\0${buttons.join('|')}`)
+    .digest('hex')
+    .slice(0, 12);
+  return {
+    kind: 'permission',
+    tool: header,
+    requestId: `codex-ap:${digest}`,
+    summary,
+    description: detail,
+    questions: [],
+    choices: buttons,
+    answerable: Boolean(answerable) && buttons.length > 0,
+    autoOption: false,
+    canSkip: false,
+    waitingAt: Date.now(),
+  };
+}
+
+function desktopApprovalButtonKind(label) {
+  const value = String(label || '').trim().toLowerCase();
+  if (['允许一次', 'allow once', 'allow_once', 'allow', 'accept'].includes(value)) return 'allow_once';
+  if (['允许此对话', '允许本会话', 'allow this conversation', 'allow for this conversation', 'allow for this session', 'allow_session', 'acceptforsession', 'accept_for_session', 'session'].includes(value)) return 'allow_session';
+  if (['始终允许', 'always allow', 'allow_always', 'acceptalways', 'accept_always', 'always'].includes(value)) return 'allow_always';
+  if (['拒绝', 'deny', 'decline', 'reject'].includes(value)) return 'deny';
+  return null;
+}
+
+function matchDesktopApprovalChoice(choices, requested) {
+  const list = Array.isArray(choices) ? choices.map((c) => String(c || '').trim()).filter(Boolean) : [];
+  const query = String(requested || '').trim();
+  if (!query || !list.length) return null;
+  const exact = list.find((item) => item.toLowerCase() === query.toLowerCase());
+  if (exact) return exact;
+  const wantedKind = desktopApprovalButtonKind(query);
+  if (!wantedKind) return null;
+  const matched = list.find((item) => desktopApprovalButtonKind(item) === wantedKind);
+  if (matched) return matched;
+  // Legacy "allow" button fallback when a card only offers "允许此对话".
+  if (wantedKind === 'allow_once') {
+    return list.find((item) => desktopApprovalButtonKind(item) === 'allow_session') || null;
+  }
+  return null;
+}
+
+function describeMcpElicitation(method, params = {}) {
+  const mode = String(params?.mode || 'form').toLowerCase();
+  const meta = params?._meta && typeof params._meta === 'object' ? params._meta : {};
+  const serverName = String(params?.serverName || '').trim();
+  const connectorName = String(meta.connector_name || '').trim();
+  const approvalKind = String(meta.codex_approval_kind || '').trim();
+  const toolName = String(meta.tool_name || '').trim();
+  const toolTitle = String(meta.tool_title || '').trim();
+  const toolParams = meta.tool_params && typeof meta.tool_params === 'object' ? meta.tool_params : {};
+  const toolParamsDisplay = Array.isArray(meta.tool_params_display) ? meta.tool_params_display : [];
+  const subtitle = String(meta.subtitle || '').trim();
+  const message = String(params?.message || '').trim();
+  const persistModes = normalizeElicitationPersistModes(meta.persist);
+  const isComputerUse = isComputerUseElicitation(params);
+  const schemaProps = params?.requestedSchema && typeof params.requestedSchema === 'object' && params.requestedSchema.properties && typeof params.requestedSchema.properties === 'object'
+    ? params.requestedSchema.properties
+    : {};
+  const propEntries = Object.entries(schemaProps);
+
+  // Interactive MCP form elicitation (non-approval form with actual fields).
+  if (mode === 'form' && propEntries.length > 0 && !isComputerUse && approvalKind !== 'mcp_tool_call') {
+    const requiredSet = new Set(Array.isArray(params.requestedSchema?.required) ? params.requestedSchema.required.map(String) : []);
+    const questions = propEntries.map(([key, schema], index) => {
+      const def = schema && typeof schema === 'object' ? schema : {};
+      const type = String(def.type || 'string').toLowerCase();
+      let options = [];
+      if (Array.isArray(def.enum) && def.enum.length) {
+        const names = Array.isArray(def.enumNames) ? def.enumNames : [];
+        options = def.enum.map((val, i) => ({ value: String(val), label: String(names[i] ?? val) }));
+      } else if (type === 'boolean') {
+        options = [{ value: 'true', label: '是' }, { value: 'false', label: '否' }];
+      }
+      return normalizeMobileQuestion({
+        id: key,
+        title: String(def.title || key),
+        description: String(def.description || ''),
+        options,
+        required: requiredSet.has(key),
+        allowCustomInput: options.length === 0,
+      }, index);
+    });
+    return {
+      kind: 'user_input',
+      title: connectorName || serverName ? `${connectorName || serverName} 需要你的输入` : '需要你的输入',
+      detail: message,
+      questions,
+      blocking: true,
+    };
+  }
+
+  const lines = [];
+  let title = '需要你的确认';
+  let kind = isComputerUse ? 'computer_use' : 'mcp_elicitation';
+  if (isComputerUse) {
+    const appFromDisplay = toolParamsDisplay.find((entry) => String(entry?.name || '').toLowerCase() === 'app')?.value;
+    const appName = String(appFromDisplay || toolParams.app || '').trim();
+    title = appName ? `允许 ChatGPT 使用 ${appName}？` : (message || '允许 Computer Use 执行操作？');
+    lines.push(connectorName || 'Computer Use');
+    if (subtitle) lines.push(subtitle);
+    if (message && message !== title) lines.push(message);
+    for (const entry of toolParamsDisplay) {
+      const name = String(entry?.name || '').trim();
+      const value = entry?.value != null ? String(entry.value).trim() : '';
+      if (!value || name.toLowerCase() === 'app') continue;
+      const label = String(entry?.display_name || name).trim();
+      lines.push(label ? `${label}：${value}` : value);
+    }
+  } else if (mode === 'url') {
+    title = connectorName || serverName ? `允许 ${connectorName || serverName} 打开授权链接？` : '允许打开外部授权链接？';
+    if (message) lines.push(message);
+    if (params?.url) lines.push(String(params.url));
+  } else {
+    const actor = connectorName || serverName || 'MCP 工具';
+    const actionLabel = toolTitle || toolName;
+    title = actionLabel ? `允许 ${actor} 执行「${actionLabel}」？` : (message || `允许 ${actor} 执行操作？`);
+    if (subtitle) lines.push(subtitle);
+    for (const entry of toolParamsDisplay) {
+      const value = entry?.value != null ? String(entry.value).trim() : '';
+      if (!value) continue;
+      const label = String(entry?.display_name || entry?.name || '').trim();
+      lines.push(label ? `${label}：${value}` : value);
+    }
+    if (message && message !== title) lines.push(message);
+  }
+
+  const allowAlways = persistModes.includes('always');
+  const hasSession = persistModes.includes('session');
+  // Computer Use cards mirror Codex Desktop: primary button is "允许此对话",
+  // secondary persistent button is "始终允许", dismiss button is "拒绝".
+  const primaryIsSession = isComputerUse && hasSession;
+  return {
+    kind,
+    title,
+    detail: lines.filter(Boolean).join('\n'),
+    questions: [],
+    blocking: true,
+    allowSession: !primaryIsSession && hasSession,
+    allowAlways,
+    acceptLabel: primaryIsSession ? '允许此对话' : (mode === 'url' ? '确认' : '允许一次'),
+    sessionLabel: !primaryIsSession && hasSession ? '允许此对话' : '',
+    alwaysLabel: allowAlways ? '始终允许' : '',
+    declineLabel: '拒绝',
+  };
+}
+
 // What the phone shows for a Codex approval: which command or which files.
 function describeApproval(method, params = {}, item = null) {
+  if (method === 'mcpServer/elicitation/request' || /elicitation/i.test(String(method || ''))) {
+    return describeMcpElicitation(method, params);
+  }
   const request = normalizeMobileInputRequest(method, params);
   if (request.kind !== 'approval') return request;
   const reason = String(params?.reason ?? params?.message ?? '').trim();
@@ -6555,8 +8942,27 @@ function describeApproval(method, params = {}, item = null) {
 }
 
 function semanticAnswerResult(pending, semanticAnswer) {
-  const rawQuestions = Array.isArray(pending.params?.questions) ? pending.params.questions : [];
   const answers = semanticAnswer?.answers || {};
+  if (pending.method === 'mcpServer/elicitation/request') {
+    const props = pending.params?.requestedSchema?.properties && typeof pending.params.requestedSchema.properties === 'object'
+      ? pending.params.requestedSchema.properties
+      : {};
+    const content = {};
+    for (const [key, schema] of Object.entries(props)) {
+      const value = answers[key] || {};
+      const selected = Array.isArray(value.selected) ? value.selected.map(String).filter((a) => a && a !== '__custom__') : [];
+      const customText = String(value.customText ?? '').trim();
+      const raw = customText || selected[0];
+      if (raw === undefined || raw === '') continue;
+      const type = String(schema?.type || 'string').toLowerCase();
+      if (type === 'boolean') content[key] = raw === 'true' || raw === '是' || raw === '1';
+      else if (type === 'integer') { const n = Number.parseInt(raw, 10); content[key] = Number.isNaN(n) ? raw : n; }
+      else if (type === 'number') { const n = Number(raw); content[key] = Number.isNaN(n) ? raw : n; }
+      else content[key] = raw;
+    }
+    return { action: 'accept', content, _meta: null };
+  }
+  const rawQuestions = Array.isArray(pending.params?.questions) ? pending.params.questions : [];
   if (pending.method === 'item/tool/requestUserInput' || rawQuestions.length || Array.isArray(pending.params?.options)) {
     const questions = rawQuestions.length ? rawQuestions : [{ id: 'decision', options: pending.params?.options || [] }];
     const mapped = {};
@@ -6590,11 +8996,12 @@ function isTerminalThreadStatus(thread) { return /idle|completed|failed|cancelle
 function isExplicitTerminalThreadStatus(thread) { return /completed|failed|cancelled|aborted|interrupted/i.test(threadStatus(thread)); }
 
 function threadPollSignature(thread) {
-  return JSON.stringify([thread?.updatedAt || 0, threadStatus(thread), thread?.name || '', thread?.preview || '',
+  return JSON.stringify([thread?.updatedAt || 0, threadStatus(thread), thread?.name || '', thread?.title || '', thread?.preview || '', Boolean(thread?.archived),
     Boolean(thread?._fengzhuPinned), Number(thread?._fengzhuPinOrder) || 0, Boolean(thread?._fengzhuUnread)]);
 }
 
 function notificationStatus(method, params = {}) {
+  if (params?.willRetry === true || params?.will_retry === true) return null;
   const value = String(method || '');
   if (/turn\/(started|resumed)$/i.test(value)) return 'running';
   if (/turn\/(completed)$/i.test(value)) {
@@ -6653,6 +9060,11 @@ function isTerminalThreadStatusValue(status) {
   return /^(completed|failed|cancelled|aborted|interrupted)$/i.test(String(status || ''));
 }
 
+function isUnwrittenCodexThread(thread) {
+  return (thread?.status?.type || thread?.status) === 'idle' && typeof thread.path === 'string' &&
+    thread.path.length > 0 && !thread.preview && !fs.existsSync(thread.path);
+}
+
 function isTerminalRolloutStatus(status) {
   return /^(completed|failed|cancelled|aborted|interrupted)$/i.test(String(status || ''));
 }
@@ -6681,6 +9093,36 @@ function compareRolloutMarkers(left, right) {
     (Number(left.offset) || 0) - (Number(right.offset) || 0);
 }
 
+// What the user would type after the panel is gone: the choice itself, or
+// one "question：answer" line per question of a group.
+function asyncAnswerPlainText(replies) {
+  if (replies.length === 1) return replies[0].value;
+  return replies.map((reply) => `${reply.question}：${reply.value}`).join('\n');
+}
+
+// A plain-message answer (asyncAnswerPlainText + answer tag) shown in the
+// history as the reply it stands for, in the phone's own reply form, so the
+// phone matches it to its sent answer and marks the question answered.
+// questionTitles(callId) gives the asked titles when they are known.
+function taggedAnswerReply(raw, visible, questionTitles = null) {
+  const tag = answerTag(raw);
+  if (!tag || !String(visible || '').trim() || isCodexQuestionReply(visible)) return visible;
+  const titles = (typeof questionTitles === 'function' && questionTitles(tag.callId)) || [];
+  let lines = tag.indexes.length > 1 ? String(visible).split('\n') : [String(visible)];
+  if (lines.length !== tag.indexes.length) lines = tag.indexes.map(() => String(visible));
+  const rows = tag.indexes.map((index, i) => {
+    const line = lines[i].trim(); const title = typeof titles[index] === 'string' ? titles[index] : null;
+    let question = title || '', answer = line;
+    if (tag.indexes.length > 1) {
+      const prefix = title ? title + '：' : null;
+      if (prefix && line.startsWith(prefix)) answer = line.slice(prefix.length).trim();
+      else if (!title && line.indexOf('：') > 0) { question = line.slice(0, line.indexOf('：')); answer = line.slice(line.indexOf('：') + 1).trim(); }
+    }
+    return { questionItemId: JSON.stringify(['request_user_input_async', tag.callId, index]), question, answer: answer || line };
+  });
+  return '<send_user_message_question_reply>\n' + JSON.stringify(rows) + '\n</send_user_message_question_reply>';
+}
+
 // A rollout's directory mtime is not a reliable activity clock on Windows:
 // Codex can keep the JSONL file open and append for tens of minutes without
 // updating the directory entry.  Keep status and activity together so every
@@ -6704,6 +9146,8 @@ function readRolloutEvidence(file, maxStatusBytes = 4 * 1024 * 1024) {
       turnStartMarker: evidence?.turnStartMarker || null,
       statusTurnId: evidence?.statusTurnId || null,
       turnStartTurnId: evidence?.turnStartTurnId || null,
+      ...(evidence?.scheduledHeartbeat ? { scheduledHeartbeat: true } : {}),
+      ...(evidence?.silentHeartbeat ? { silentHeartbeat: true } : {}),
       questionEvents: evidence?.questionEvents || [],
     };
   } catch {
@@ -6747,6 +9191,8 @@ function rolloutStatus(record) {
   const payload = record?.payload || {};
   if (rolloutCompactionStatus(record) === 'started') return 'running';
   if (record?.type === 'event_msg') {
+    if (payload.will_retry === true || payload.willRetry === true) return null;
+    if (/^stream_error$/i.test(payload.type || '') && payload.will_retry !== false && payload.willRetry !== false) return null;
     if (rolloutErrorText(record)) return 'failed';
     if (payload.type === 'user_message') return 'running';
     if (payload.type === 'task_started') return 'running';
@@ -6761,8 +9207,14 @@ function rolloutStatus(record) {
   return null;
 }
 
-function rolloutRequestMarker(record) {
+function rolloutRequestMarker(record, threadId) {
   const payload = record?.payload;
+  // An inline image can have no visible caption and no local_images paths.
+  // Codex also records acceptance on the completed user item, scoped to its thread.
+  if (record?.type === 'event_msg' && payload?.type === 'item_completed' &&
+      payload.thread_id === threadId && payload.item?.type === 'UserMessage' && typeof payload.item.client_id === 'string') {
+    return payload.item.client_id || null;
+  }
   if (record?.type === 'event_msg' && payload?.type === 'user_message') return requestMarkerId(payload.message || payload.text);
   if (record?.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') return requestMarkerId(extractRolloutText(payload));
   return null;
@@ -6837,7 +9289,9 @@ function isDuplicateRolloutUserCopy(record, eventUsers) {
 function rolloutErrorText(record) {
   if (record?.type !== 'event_msg') return '';
   const payload = record?.payload || {};
+  if (payload.will_retry === true || payload.willRetry === true) return '';
   const type = String(payload.type || '').toLowerCase();
+  if (type === 'stream_error' && payload.will_retry !== false && payload.willRetry !== false) return '';
   const explicitFailure = /^(error|failed|failure|exception|fatal_error|stream_error|task_failed|turn_failed)$/.test(type);
   const terminalFailure = type === 'task_complete' && Boolean(payload.error ?? payload.failure ?? payload.exception ?? payload.errorMessage);
   if (!explicitFailure && !terminalFailure) return '';
@@ -7007,11 +9461,11 @@ async function* readRolloutLines(file, start, end, options = {}) {
   let discard = Boolean(options.discardPartialLine);
   const decoder = new StringDecoder('utf8');
   try {
-    fd = fs.openSync(file, 'r');
+    fd = await fs.promises.open(file, 'r');
     while (position < limit) {
       const length = Math.min(chunkSize, limit - position);
       const buffer = Buffer.alloc(length);
-      const read = fs.readSync(fd, buffer, 0, length, position);
+      const { bytesRead: read } = await fd.read(buffer, 0, length, position);
       if (!read) break;
       position += read;
       let text = decoder.write(buffer.subarray(0, read));
@@ -7047,13 +9501,46 @@ async function* readRolloutLines(file, start, end, options = {}) {
       if (line.trim()) yield line;
     }
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) await fd.close();
   }
 }
 
 function shouldDiscardPartialRolloutLine(firstRead, offset) { return firstRead && offset > 0; }
 
 function latestRolloutStatusEvidence(file, size, maxBytes = 16 * 1024 * 1024) {
+  if (!size || maxBytes <= 0) return null;
+  const fd = fs.openSync(file, 'r');
+  try { return scanRolloutStatusEvidence(fd, size, maxBytes); }
+  finally { fs.closeSync(fd); }
+}
+
+// Only a matching, scheduled Codex turn may opt out. Never match on the
+// conversation title, a tool result, or a mention in a normal answer.
+function isScheduledHeartbeat(start) {
+  if (!start?.turnId) return false;
+  const task = start.record.payload;
+  if (task.type !== 'task_started' || task.turn_attribution?.turn_trigger !== 'automation_heartbeat_scheduled') return false;
+  return !task.turn_attribution.turn_id || task.turn_attribution.turn_id === start.turnId;
+}
+
+function isSilentHeartbeat(start, end) {
+  if (!isScheduledHeartbeat(start) || start.turnId !== end.turnId || end.status !== 'completed') return false;
+  const answer = end.record.payload.last_agent_message;
+  return typeof answer === 'string' &&
+    /^\s*<heartbeat>\s*<automation_id>[^<>\s]+<\/automation_id>\s*<decision>\s*DONT_NOTIFY\s*<\/decision>\s*<message>[\s\S]*<\/message>\s*<\/heartbeat>\s*$/.test(answer) &&
+    answer.indexOf('<decision>') === answer.lastIndexOf('<decision>');
+}
+
+function isRolloutEnvironmentOnly(record) {
+  // Codex may inject an environment update as a synthetic user item just
+  // after task_started. A real question or attachment must still take priority.
+  const content = record?.payload?.content;
+  return record.type === 'response_item' && Array.isArray(content) && content.length === 1 &&
+    content[0]?.type === 'input_text' &&
+    /^\s*<environment_context>[\s\S]*?<\/environment_context>\s*$/.test(content[0].text);
+}
+
+function scanRolloutStatusEvidence(fd, size, maxBytes) {
   const chunkSize = 512 * 1024; let end = size; let suffix = ''; let scanned = 0;
   let sawProgress = false;
   let statusEvidence = null;
@@ -7061,8 +9548,8 @@ function latestRolloutStatusEvidence(file, size, maxBytes = 16 * 1024 * 1024) {
   const questionEvents = [];
   while (end > 0 && scanned < maxBytes) {
     const length = Math.min(chunkSize, end, maxBytes - scanned); const start = end - length;
-    const buffer = Buffer.alloc(length); const fd = fs.openSync(file, 'r');
-    try { fs.readSync(fd, buffer, 0, length, start); } finally { fs.closeSync(fd); }
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, start);
     const lines = `${buffer.toString('utf8')}${suffix}`.split(/\r?\n/);
     suffix = start > 0 ? (lines.shift() || '') : '';
     for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -7073,7 +9560,7 @@ function latestRolloutStatusEvidence(file, size, maxBytes = 16 * 1024 * 1024) {
         const question = questionEvent(record);
         if (question) questionEvents.push(question);
         const marker = rolloutMarker(record);
-        if (!turnStartEvidence && isRolloutTurnStartRecord(record)) {
+        if (!turnStartEvidence && isRolloutTurnStartRecord(record) && !isRolloutEnvironmentOnly(record)) {
           turnStartEvidence = { ...marker, record };
         }
         const status = rolloutStatus(record);
@@ -7102,6 +9589,8 @@ function latestRolloutStatusEvidence(file, size, maxBytes = 16 * 1024 * 1024) {
     turnStartMarker: turnStartEvidence ? { at: turnStartEvidence.at, ordinal: turnStartEvidence.ordinal } : null,
     statusTurnId: statusEvidence.turnId,
     turnStartTurnId: turnStartEvidence?.turnId || null,
+    ...(isScheduledHeartbeat(turnStartEvidence) ? { scheduledHeartbeat: true } : {}),
+    ...(isSilentHeartbeat(turnStartEvidence, statusEvidence) ? { silentHeartbeat: true } : {}),
     questionEvents: questionEvents.reverse(),
   };
 }
@@ -7131,13 +9620,14 @@ function rolloutHasTurnStartMarker(file, size, maxBytes = 4 * 1024 * 1024) {
 }
 
 function recentIndexedRolloutFiles(root, limit = 30) {
-  const dbFile = path.join(path.dirname(root), 'state_5.sqlite');
-  if (!fs.existsSync(dbFile)) return [];
+  const dbFile = resolveCodexStateFile(path.dirname(root));
+  if (!dbFile || !fs.existsSync(dbFile)) return [];
   let db;
   try {
-    const { DatabaseSync } = require('./backends/antigravity').loadSqlite();
-    db = new DatabaseSync(dbFile, { readOnly: true });
-    const rows = db.prepare('select id, rollout_path from threads where archived = 0 order by updated_at_ms desc limit ?').all(limit);
+    db = openCodexStateDb(dbFile);
+    const cols = tableColumns(db, 'threads');
+    const orderCol = cols.has('updated_at_ms') ? 'updated_at_ms' : 'updated_at';
+    const rows = db.prepare(`select id, rollout_path from threads where archived = 0 order by ${orderCol} desc limit ?`).all(limit);
     return rows.map((row) => ({ id: row.id, file: String(row.rollout_path || '') }))
       .filter(({ id, file }) => file && sessionThreadId(file) === id && fs.existsSync(file))
       .map(({ file }) => file);
@@ -7299,6 +9789,7 @@ function isSubagentThread(thread) {
 // them as they are, so the common ones are said in Chinese.
 const PHONE_ERROR_TEXT = [
   [/already has an active writer/i, '这个任务正被电脑端 Codex 占用，请稍后再试'],
+  [/no rollout found for thread id/i, 'Codex 暂时读不到这条原对话的历史，请刷新后再试。'],
   [/Desktop adapter timed out/i, '电脑端 Codex 窗口没有及时响应，请稍后再试'],
   [/Codex Desktop shows no running turn in this task/i, '电脑端未检测到可停止的任务，请在电脑上检查这个对话的状态'],
   [/failed to archive (?:thread|session).*?(?:os error (?:17|18)|EXDEV|cross-device)/i, 'Codex 的归档目录和会话文件不在同一磁盘，暂时无法归档；请在电脑检查归档目录设置。'],
@@ -7388,14 +9879,16 @@ function codexSandboxShellBlocked() {
 function localCodexThread(threadId) {
   const fallback = { id: threadId, name: sessionIndexTitle(threadId) || null };
   try {
-    const { DatabaseSync } = require('./backends/antigravity').loadSqlite();
-    const db = new DatabaseSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'state_5.sqlite'), { readOnly: true });
+    const db = openCodexStateDb(resolveCodexStateFile());
     try {
-      const row = db.prepare('select name, title, preview, first_user_message, cwd, rollout_path, updated_at_ms, created_at_ms, archived from threads where id = ?').get(threadId);
+      const cols = tableColumns(db, 'threads');
+      const col = (name) => (cols.has(name) ? name : `null as ${name}`);
+      const row = db.prepare(`select ${col('name')}, ${col('title')}, ${col('preview')}, ${col('first_user_message')}, ${col('cwd')}, ${col('rollout_path')}, ${col('updated_at_ms')}, ${col('updated_at')}, ${col('created_at_ms')}, ${col('created_at')}, ${col('archived')} from threads where id = ?`).get(threadId);
       if (!row) return fallback;
       const firstLine = String(row.first_user_message || row.preview || '').trim().split(/\r?\n/)[0].slice(0, 60);
       return { id: threadId, name: row.name || fallback.name || row.title || firstLine || null, cwd: String(row.cwd || '').replace(/^\\\\\?\\/, ''),
-        path: row.rollout_path, updatedAt: Number(row.updated_at_ms) || 0, createdAt: Number(row.created_at_ms) || 0, archived: Boolean(row.archived) };
+        path: row.rollout_path, updatedAt: Number(row.updated_at_ms) || Number(row.updated_at) * 1_000 || 0,
+        createdAt: Number(row.created_at_ms) || Number(row.created_at) * 1_000 || 0, archived: Boolean(row.archived) };
     } finally { db.close(); }
   } catch { return fallback; }
 }
@@ -7463,7 +9956,7 @@ function asyncQuestions(payload) {
   })).filter((question) => question.question);
 }
 
-function rolloutItem(record) {
+function rolloutItem(record, questionTitles = null) {
   const compaction = rolloutCompactionStatus(record);
   if (compaction) {
     const payload = record.payload || {};
@@ -7489,8 +9982,11 @@ function rolloutItem(record) {
     const error = rolloutErrorText(record);
     if (error) return { type: 'turnError', ...clip(error), status: 'failed' };
     if (payload.type === 'item_completed') return typedRolloutItem(payload.item, payload);
+    const route = routeNoticeFromRollout(payload);
+    if (route) return { type: 'modelReroute', ...clip(routeNoticeText(route)), status: 'completed', fromModel: route.fromModel, toModel: route.toModel, routeKind: route.kind };
     if (payload.type === 'user_message') {
-      const text = normalizeDesktopQuestionReply(stripRequestMarker(stripLocalImageMarkup(payload.message || payload.text || '')));
+      const raw = payload.message || payload.text || '';
+      const text = taggedAnswerReply(raw, normalizeDesktopQuestionReply(stripRequestMarker(stripLocalImageMarkup(raw))), questionTitles);
       const localImages = Array.isArray(payload.local_images) ? payload.local_images : [];
       const imageRows = localImages.map((value) => {
         const rawName = String(value || '').split(/[\\/]/).pop() || '图片附件';
@@ -7512,7 +10008,7 @@ function rolloutItem(record) {
     const images = extractInlineImages(payload);
     const user = payload.role === 'user';
     const cleaned = stripProposedPlanMarkup(stripRequestMarker(stripLocalImageMarkup(text)));
-    const visible = user ? normalizeDesktopQuestionReply(cleaned) : cleaned;
+    const visible = user ? taggedAnswerReply(text, normalizeDesktopQuestionReply(cleaned), questionTitles) : cleaned;
     const fallback = user && images.length ? '图片附件' : '';
     return visible || fallback ? { type: user ? 'userMessage' : 'agentMessage', ...clip(visible || fallback), ...(images.length ? { images } : {}), status: null } : null;
   }
@@ -7676,6 +10172,8 @@ claudeDesktopSync.install(Connector);
 piSync.install(Connector);
 antigravitySync.install(Connector);
 dshSync.install(Connector);
+usageSummary.install(Connector);
+usageDashboard.install(Connector);
 hermesSync.install(Connector);
 
-module.exports = { Connector, threadSettingsUpdateParams, modeSettings, presenceSignature, PRESENCE_FULL_MS, phoneErrorText, typedRolloutItem, describeApproval, approvalOptions, normalizeMobileInputRequest, semanticAnswerResult, assertCommandThread, isActiveThread, isTerminalThreadStatus, isExplicitTerminalThreadStatus, threadPollSignature, sessionThreadId, isHiddenRollout, chunkByEncodedSize, rolloutItem, rolloutStatus, rolloutUserText, isDuplicateRolloutUserCopy, rolloutErrorText, notificationErrorText, shouldDiscardPartialRolloutLine, notificationStatus, contextCompactionStatus, rolloutCompactionStatus, mobileOwnedStatus, desktopOwnedStatus, latestRolloutStatus, latestRolloutStatusEvidence, readRolloutEvidence, recentRolloutFiles, readHistoryAttachmentPreviews, codexInput, withAttachmentContext, stripLocalImageMarkup, readRolloutLines, HISTORY_RECENT_TAIL_BYTES, HISTORY_BACKFILL_VERSION, HISTORY_FULL_REPLAY_MAX_BYTES, ROLLOUT_STREAM_CHUNK_BYTES, DESKTOP_STATUS_REACTIVATE_GRACE_MS, DESKTOP_STATUS_IDLE_GRACE_MS };
+module.exports = { Connector, threadSettingsUpdateParams, modeSettings, presenceSignature, PRESENCE_FULL_MS, codexUsageSignature, USAGE_HEARTBEAT_MS, phoneErrorText, typedRolloutItem, describeApproval, normalizeDesktopApprovalPrompt, matchDesktopApprovalChoice, approvalOptions, normalizeMobileInputRequest, semanticAnswerResult, assertCommandThread, isActiveThread, isTerminalThreadStatus, isExplicitTerminalThreadStatus, threadPollSignature, sessionThreadId, isHiddenRollout, chunkByEncodedSize, rolloutItem, rolloutStatus, rolloutUserText, isDuplicateRolloutUserCopy, rolloutErrorText, notificationErrorText, shouldDiscardPartialRolloutLine, notificationStatus, contextCompactionStatus, rolloutCompactionStatus, mobileOwnedStatus, desktopOwnedStatus, latestRolloutStatus, latestRolloutStatusEvidence, readRolloutEvidence, recentRolloutFiles, readHistoryAttachmentPreviews, codexInput, withAttachmentContext, stripLocalImageMarkup, readRolloutLines, HISTORY_RECENT_TAIL_BYTES, HISTORY_BACKFILL_VERSION, HISTORY_FULL_REPLAY_MAX_BYTES, ROLLOUT_STREAM_CHUNK_BYTES, DESKTOP_STATUS_REACTIVATE_GRACE_MS, DESKTOP_STATUS_IDLE_GRACE_MS };

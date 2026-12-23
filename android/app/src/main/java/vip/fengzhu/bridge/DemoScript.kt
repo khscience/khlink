@@ -114,6 +114,16 @@ internal class DemoScript(private val scope: CoroutineScope, private val host: H
             }
             "claude.desktop.answer" -> answer(requestId, id ?: return, args)
             "thread.newWithTurn", "thread.new" -> newThread(requestId, args)
+            "codex.question.skip" -> {
+                val rows = args.getJSONArray("rows")
+                val skipped = JSONArray()
+                for (i in 0 until rows.length()) {
+                    val row = rows.getJSONObject(i)
+                    if (row.optBoolean("skip")) skipped.put(row.getString("id"))
+                }
+                host.emit("codex.question.skipped", id, JSONObject().put("ids", skipped))
+                reply(requestId, id, true, JSONObject().put("skipped", skipped))
+            }
             "capabilities" -> reply(requestId, null, true, codexCapabilities())
             "backends.capabilities" -> reply(requestId, null, true, claudeCapabilities())
             "thread.settings.read" -> reply(requestId, id, true, settingsOf(id ?: return).put("updatedAt", System.currentTimeMillis()))
@@ -354,7 +364,7 @@ internal class DemoScript(private val scope: CoroutineScope, private val host: H
         val modes = JSONObject().put("data", JSONArray()
             .put(JSONObject().put("name", "Default").put("mode", "default"))
             .put(JSONObject().put("name", "Plan").put("mode", "plan")))
-        return JSONArray().put(JSONObject().put("data", models)).put(limits).put(JSONObject()).put(modes)
+        return JSONArray().put(JSONObject().put("data", models)).put(limits).put(JSONObject().put("questionSkip", true)).put(modes)
     }
 
     /** Claude's model list as the connector reads it from the desktop app. */

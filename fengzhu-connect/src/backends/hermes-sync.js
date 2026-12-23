@@ -16,6 +16,7 @@ const crypto = require('node:crypto');
 const writeFileAtomic = require('../atomic-file').writeFileAtomic;
 const { encryptJson } = require('../crypto');
 const { clip } = require('../history');
+const { requestMarkerId, withRequestMarker } = require('../request-marker');
 const { HermesTransport, readTransportConfig } = require('./hermes-transport');
 const { HermesAcp } = require('./hermes-acp');
 const { fileKind } = require('./claude-sent-files');
@@ -39,7 +40,7 @@ const FILE_MAX_BYTES = 25 * 1024 * 1024;
 // Shown for a turn that ended without a reply, and why.
 const NO_REPLY = 'Hermes 没有回复';
 const CLI_ONLY_TEXT = '这个会话是在电脑上的 Hermes 里建的，这台电脑的 Hermes 只能从手机给它发文字（图片请在电脑上发，或在手机上新建会话）。';
-const HERMES_OFFLINE = 'Hermes 没有响应：请确认 Hermes 主机（WSL）已开机、hermes-gateway 正在运行。';
+const HERMES_OFFLINE = '未能连接 Hermes 会话，请检查电脑上 Hermes 的运行状态。';
 const BACKGROUND_READ = /(\.read|\.get|\.list|capabilities|usage)$/;
 const SKIP_DISPLAY = new Set(['hidden', 'internal_notification', 'auto_continue', 'steer', 'model_switch']);
 // Files Hermes leaves on its host (screenshots, charts, exports). Absolute
@@ -206,7 +207,12 @@ const methods = {
   },
 
   readHermesThreads() {
-    try { return new Map(Object.entries(JSON.parse(fs.readFileSync(this.hermesThreadsFile, 'utf8')))); } catch { return new Map(); }
+    try {
+      const entries = Object.entries(JSON.parse(fs.readFileSync(this.hermesThreadsFile, 'utf8')));
+      // Permission RPCs live only in memory; clear stale waiting state after restart.
+      for (const [, meta] of entries) { if (meta && meta.waiting) meta.waiting = null; }
+      return new Map(entries);
+    } catch { return new Map(); }
   },
 
   saveHermesThreads() {
@@ -225,7 +231,7 @@ const methods = {
       status: this.hermesThreadStatus(meta), updatedAt: meta.updatedAt || Date.now(), activityAt: meta.activityAt ?? meta.updatedAt ?? 0,
       note: meta.waiting?.summary || '', waiting: meta.waiting || null,
       backend: 'hermes', archived: Boolean(meta.archived), pinned: Boolean(meta.pinned),
-      pinOrder: meta.pinned ? 0 : -1, unread: false, origin: meta.origin || 'desktop', model: meta.model || '',
+      pinOrder: meta.pinned ? (Number.isInteger(meta.pinOrder) && meta.pinOrder >= 0 ? meta.pinOrder : 0) : -1, unread: false, origin: meta.origin || 'desktop', model: meta.model || '',
       source: meta.source || '',
     };
   },
@@ -243,10 +249,15 @@ const methods = {
 
   async uploadHermesItems(id, items) {
     let batch = []; let bytes = 0;
+    const meta = this.hermesThreads?.get?.(id);
+    let prevAt = Number(meta?.createdAt) || 0;
     const flush = async () => { if (!batch.length) return; await this.putHistoryItems(id, batch); batch = []; bytes = 0; };
     for (const item of items) {
       const value = { ...item.value, ...clip(item.value.text || '', 32 * 1024) };
-      const row = { id: item.id, order: item.order, createdAt: item.at || Date.now(), ...await this.historyItemFrame(id, item.id, value) };
+      const rawAt = Number(item.at) || Number(value.createdAt) || 0;
+      const createdAt = rawAt > 0 ? rawAt : (prevAt > 0 ? prevAt + 1 : Math.max(1, Number(item.order) || 1));
+      prevAt = Math.max(prevAt, createdAt);
+      const row = { id: item.id, order: item.order, createdAt, ...await this.historyItemFrame(id, item.id, value) };
       const size = row.ciphertext.length + 200;
       if (batch.length >= UPLOAD_BATCH || (batch.length && bytes + size > UPLOAD_BATCH_BYTES)) await flush();
       batch.push(row); bytes += size;
@@ -340,6 +351,7 @@ const methods = {
     const indexChanged = Boolean(meta.indexed) && (meta.title !== title || Boolean(meta.pinned) !== pinned || Boolean(meta.archived) !== archived);
     Object.assign(meta, {
       sessionId, title, model, pinned, archived, running, source: summary.source || meta.source || '',
+      createdAt: Number(meta.createdAt) || seconds(summary.started_at) || 0,
       gatewayActive: execution === 'running' || (uncertain && Boolean(meta.gatewayActive)),
       gatewayActiveMessageId: execution === 'running' ? maxId : Number(meta.gatewayActiveMessageId) || 0,
       cwd: summary.cwd || meta.cwd || '', updatedAt,
@@ -397,7 +409,7 @@ const methods = {
   async hermesItemsForMessage(threadId, meta, row) {
     const items = [];
     const rowId = Number(row.id) || 0;
-    const at = seconds(row.timestamp) || Date.now();
+    const at = seconds(row.timestamp) || (Number(meta.createdAt) > 0 ? Number(meta.createdAt) + Math.max(0, rowId) : Math.max(1, rowId));
     const push = (suffix, slot, value) => items.push({ id: `${threadId}-m${rowId}${suffix}`, order: rowId * SLOTS + slot, at, value: { createdAt: at, status: null, ...value } });
     if (row.active === 0 || row.active === false) return items;
     if (row.display_kind && SKIP_DISPLAY.has(row.display_kind)) return items;
@@ -412,8 +424,21 @@ const methods = {
       // A picture reaches Hermes' history as its description plus a cache
       // path; the phone shows the user's own words and the picture.
       const attached = imageInput(content.text);
-      const text = attached ? attached.text : content.text;
-      const images = attached ? await this.hermesUserImages(attached.paths) : [];
+      let text = attached ? attached.text : content.text;
+      let images = attached ? await this.hermesUserImages(attached.paths) : [];
+      const sent = meta.desktopImageTurns?.[requestMarkerId(text)];
+      if (sent && (!sent.rowId || sent.rowId === rowId)) {
+        sent.rowId = rowId;
+        text = sent.text;
+        if (!images.length && this.workbenchApi) {
+          try {
+            const attachments = this.workbenchApi.workbenchAttachments(sent.uploads);
+            images = this.claudeAttachmentParts({ threadId, attachments }).images.map(image => ({
+              data: `data:${image.mediaType};base64,${image.data}`, mimeType: image.mediaType,
+            }));
+          } catch { /* The original desktop attachment can have been removed. */ }
+        }
+      }
       const shown = text.trim() || (images.length || content.images ? '图片附件' : '');
       // "/goal X" and "/moa X" are already shown as the user's row; Hermes
       // stores X again as the message it acts on.
@@ -436,6 +461,8 @@ const methods = {
         const item = { id: `${threadId}-c-${callId}`, order: rowId * SLOTS + 4 + index, at, value: { type: kind.type, text: kind.text, status: 'inProgress', createdAt: at, tool: name, callId } };
         meta.pendingCalls ||= {};
         meta.pendingCalls[callId] = { id: item.id, order: item.order, at, value: item.value };
+        const pendingKeys = Object.keys(meta.pendingCalls);
+        while (pendingKeys.length > 200) delete meta.pendingCalls[pendingKeys.shift()];
         items.push(item);
       });
       const files = await this.hermesMirrorFiles(mediaPaths(text, { windows: this.hermesTransport?.windows }), rowId, meta);
@@ -543,7 +570,10 @@ const methods = {
     if (!run || !meta) return;
     const now = Date.now();
     if (!force && now - (run.lastFlushAt || 0) < LIVE_FLUSH_MS) {
-      if (!run.flushTimer) run.flushTimer = setTimeout(() => { run.flushTimer = null; this.flushHermesLive(sessionId, true).catch((error) => this.log(error)); }, LIVE_FLUSH_MS);
+      if (!run.flushTimer) {
+        run.flushTimer = setTimeout(() => { run.flushTimer = null; this.flushHermesLive(sessionId, true).catch((error) => this.log(error)); }, LIVE_FLUSH_MS);
+        run.flushTimer.unref?.();
+      }
       return;
     }
     // Uploads of the live row run one after another, so a late text update
@@ -577,14 +607,25 @@ const methods = {
   },
 
   onHermesAcpExit(error) {
-    // A running phone turn's outcome is now unknown; Hermes keeps executing
-    // gateway-side, so the next poll shows what really happened.
-    for (const [sessionId] of this.hermesRunning || []) {
-      const meta = this.hermesThreads.get(threadIdOf(sessionId));
-      if (meta) meta.waiting = null;
+    // A running phone ACP turn's outcome is now unknown; preserve live CLI turns
+    // and clear any ACP waiting cards whose RPCs died with the ACP process.
+    let waitingCleared = false;
+    for (const [id, meta] of this.hermesThreads || []) {
+      if (meta?.waiting) {
+        meta.waiting = null;
+        waitingCleared = true;
+        this.announceHermesStatus(id, meta);
+        this.uploadHermesIndex(id, meta, true).catch((e) => this.log(e));
+      }
     }
-    this.hermesRunning?.clear();
+    for (const [sessionId, run] of [...(this.hermesRunning || [])]) {
+      if (!run?.cli) {
+        if (run?.flushTimer) { clearTimeout(run.flushTimer); run.flushTimer = null; }
+        this.hermesRunning.delete(sessionId);
+      }
+    }
     this.hermesPermissions?.clear();
+    if (waitingCleared) this.saveHermesThreads();
     if (!this.stopping) this.log(error);
     this.nudgeHermes([1000]);
   },
@@ -622,7 +663,15 @@ const methods = {
   async answerHermesPermission(id, meta, args) {
     const requestId = meta?.waiting?.requestId;
     const pending = requestId ? this.hermesPermissions.get(requestId) : null;
-    if (!pending) return { ok: false, error: '这个授权已经处理过了' };
+    if (!pending) {
+      if (meta?.waiting) {
+        meta.waiting = null;
+        await this.uploadHermesIndex(id, meta, true).catch((e) => this.log(e));
+        this.saveHermesThreads();
+        this.announceHermesStatus(id, meta);
+      }
+      return { ok: false, error: '这个授权已经处理过了' };
+    }
     const label = String((Array.isArray(args.answers) ? args.answers[0]?.labels?.[0] : '') || args.option || '').trim();
     const option = pending.options.find((item) => item.label === label) || pending.options.find((item) => item.optionId === label);
     if (!option) throw new Error('请选择一个选项');
@@ -656,7 +705,7 @@ const methods = {
     setTimeout(tick, 600).unref?.();
   },
 
-  async hermesPromptBlocks(args) {
+  async hermesPromptBlocks(args, meta) {
     const parts = typeof this.claudeAttachmentParts === 'function' ? this.claudeAttachmentParts(args) : { text: String(args.text || ''), images: [] };
     const blocks = [];
     let text = parts.text || '';
@@ -673,6 +722,19 @@ const methods = {
       } catch (error) { this.log(error); }
     }
     if (notes.length) text = [String(args.text || '').trim(), ...notes].filter(Boolean).join('\n\n');
+    // ACP writes only "[screenshot]" to its database. Link this exact desktop
+    // submission to its local upload so reads can restore the original photo.
+    if (args._workbench && parts.images?.length && meta && this.workbenchApi) {
+      const uploads = this.workbenchApi.workbenchAttachments(args.attachments || []).filter(f => parts.imagePaths?.includes(f.path));
+      if (uploads.length) {
+        const marker = crypto.randomUUID();
+        (meta.desktopImageTurns ||= {})[marker] = { uploads, text: text.trim() };
+        const turnKeys = Object.keys(meta.desktopImageTurns);
+        while (turnKeys.length > 100) delete meta.desktopImageTurns[turnKeys.shift()];
+        this.saveHermesThreads();
+        text = withRequestMarker(text, marker);
+      }
+    }
     if (text.trim()) blocks.push({ type: 'text', text });
     for (const image of parts.images || []) blocks.push({ type: 'image', mimeType: image.mediaType || 'image/png', data: image.data });
     return blocks;
@@ -704,16 +766,29 @@ const methods = {
     this.saveHermesThreads();
   },
 
-  // Run one phone turn. Returns once Hermes accepted it; the turn itself
-  // continues in the background and is followed through the session store.
-  async startHermesTurn(id, meta, blocks) {
+  // Run one phone turn. When `detach` is true, resolves once attach + prompt
+  // dispatch have started (surfacing pre-send attach failures to the caller),
+  // while the turn itself finishes in the background.
+  async startHermesTurn(id, meta, blocks, { detach = false } = {}) {
     const sessionId = meta.sessionId;
-    await this.attachHermes(meta);
-    if (this.hermesAcp.resumable && !this.hermesAcp.resumable(sessionId)) return this.startHermesCliTurn(id, meta, blocks);
-    const run = { startedAt: Date.now(), text: '', flushedText: '', lastFlushAt: 0, syncedAtStart: Number(meta.syncedMessageId) || 0,
-      promptText: blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n').trim() };
-    run.allText = '';
-    this.hermesRunning.set(sessionId, run);
+    const placeholder = { startedAt: Date.now(), text: '', flushedText: '', lastFlushAt: 0, syncedAtStart: Number(meta.syncedMessageId) || 0,
+      promptText: blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n').trim(), allText: '' };
+    // Register busy before awaiting attachHermes so a rapid follow-up uses /queue or /steer.
+    this.hermesRunning.set(sessionId, placeholder);
+    try {
+      await this.attachHermes(meta);
+    } catch (error) {
+      if (this.hermesRunning.get(sessionId) === placeholder) this.hermesRunning.delete(sessionId);
+      if (!error.delivery) error.delivery = 'not_sent';
+      throw error;
+    }
+    if (this.hermesAcp.resumable && !this.hermesAcp.resumable(sessionId)) {
+      if (this.hermesRunning.get(sessionId) === placeholder) this.hermesRunning.delete(sessionId);
+      const cliPromise = this.startHermesCliTurn(id, meta, blocks);
+      if (detach) { cliPromise.catch((error) => this.log?.(error)); return { started: true }; }
+      return cliPromise;
+    }
+    const run = placeholder;
     meta.running = true; meta.terminalStatus = null; meta.activityAt = Date.now();
     this.announceHermesStatus(id, meta);
     // Hermes stores a command's effect (a goal's turns, a MoA answer), not the
@@ -778,8 +853,12 @@ const methods = {
       this.emit('history.updated', id, { threadId: id, itemCount: 1, updatedAt: Date.now(), backend: 'hermes' });
       this.announceHermesStatus(id, meta);
       this.saveHermesThreads();
-    });
+    }).catch((error) => this.log?.(error));
     this.watchHermesTurn(sessionId);
+    if (detach) {
+      promise.catch(() => {});
+      return { started: true };
+    }
     return promise;
   },
 
@@ -842,7 +921,7 @@ const methods = {
       this.emit('history.updated', id, { threadId: id, itemCount: 1, updatedAt: Date.now(), backend: 'hermes' });
       this.announceHermesStatus(id, meta);
       this.saveHermesThreads();
-    });
+    }).catch((error) => this.log?.(error));
     this.watchHermesTurn(sessionId);
     return done;
   },
@@ -903,8 +982,8 @@ const methods = {
           this.saveHermesThreads();
         }
         if (String(args.text || '').trim() || args.attachments?.length) {
-          const blocks = await this.hermesPromptBlocks(args);
-          this.startHermesTurn(newId, newMeta, blocks).catch(() => {});
+          const blocks = await this.hermesPromptBlocks(args, newMeta);
+          await this.startHermesTurn(newId, newMeta, blocks, { detach: true });
         }
         this.emit('threads.updated', null, { updatedAt: Date.now() });
         return { thread: { id: newId }, threadId: newId, backend: 'hermes' };
@@ -914,7 +993,7 @@ const methods = {
       case 'turn.steer': {
         if (!meta) throw Object.assign(new Error('没有找到这个 Hermes 会话'), { delivery: 'not_sent' });
         const busy = this.hermesRunning.has(meta.sessionId);
-        let blocks = await this.hermesPromptBlocks(args);
+        let blocks = await this.hermesPromptBlocks(args, meta);
         if (!blocks.length) throw Object.assign(new Error('消息是空的'), { delivery: 'not_sent' });
         if (busy && this.hermesRunning.get(meta.sessionId)?.cli) {
           throw Object.assign(new Error('上一条消息还在电脑上的 Hermes 里运行，请等它结束（或先停止）再发。'), { delivery: 'not_sent' });
@@ -942,7 +1021,7 @@ const methods = {
         if (this.hermesAcp.resumable && !this.hermesAcp.resumable(meta.sessionId) && blocks.some((block) => block.type === 'image')) {
           throw Object.assign(new Error(CLI_ONLY_TEXT), { delivery: 'not_sent' });
         }
-        this.startHermesTurn(id, meta, blocks).catch(() => {});
+        await this.startHermesTurn(id, meta, blocks, { detach: true });
         return { accepted: true, queued: false, backend: 'hermes' };
       }
       case 'turn.stop': {
@@ -979,10 +1058,61 @@ const methods = {
         const result = await this.hermesTransport.hermes(['sessions', args.pinned ? 'pin' : 'unpin', meta.sessionId], { timeoutMs: 60_000 });
         if (result.code !== 0) throw new Error(`置顶失败：${result.stderr.trim().slice(0, 200)}`);
         meta.pinned = Boolean(args.pinned);
+        if (meta.pinned) {
+          for (const [otherId, otherMeta] of this.hermesThreads) {
+            if (otherId !== id && otherMeta.pinned && Number.isInteger(otherMeta.pinOrder) && otherMeta.pinOrder >= 0) {
+              otherMeta.pinOrder += 1;
+            }
+          }
+          meta.pinOrder = 0;
+        } else {
+          meta.pinOrder = -1;
+        }
         await this.uploadHermesIndex(id, meta, true);
         this.saveHermesThreads();
         this.emit('threads.updated', null, { updatedAt: Date.now() });
-        return { pinned: meta.pinned, pinOrder: meta.pinned ? 0 : -1, backend: 'hermes' };
+        return { pinned: meta.pinned, pinOrder: meta.pinned ? meta.pinOrder : -1, backend: 'hermes' };
+      }
+      case 'thread.pin.reorder': {
+        const pinnedEntries = [...this.hermesThreads.entries()]
+          .filter(([, m]) => m?.pinned && !m?.archived)
+          .sort((a, b) => ((Number.isInteger(a[1].pinOrder) && a[1].pinOrder >= 0 ? a[1].pinOrder : Number.MAX_SAFE_INTEGER) -
+            (Number.isInteger(b[1].pinOrder) && b[1].pinOrder >= 0 ? b[1].pinOrder : Number.MAX_SAFE_INTEGER)) ||
+            ((b[1].activityAt ?? b[1].updatedAt ?? 0) - (a[1].activityAt ?? a[1].updatedAt ?? 0)));
+        const currentIds = pinnedEntries.map(([tid]) => tid);
+        let nextIds = [...currentIds];
+        if (Array.isArray(args.orderedIds) && args.orderedIds.length) {
+          const valid = args.orderedIds.filter((tid) => currentIds.includes(tid));
+          const rest = currentIds.filter((tid) => !valid.includes(tid));
+          nextIds = [...valid, ...rest];
+        } else {
+          const movedId = String(args.threadId || id || '').trim();
+          const targetId = String(args.targetId || '').trim();
+          const pos = args.position === 'after' ? 'after' : 'before';
+          const fromIdx = nextIds.indexOf(movedId);
+          if (fromIdx < 0 || !nextIds.includes(targetId) || movedId === targetId) throw new Error('只有已置顶的 Hermes 会话才能排序');
+          nextIds.splice(fromIdx, 1);
+          const toIdx = nextIds.indexOf(targetId);
+          nextIds.splice(pos === 'after' ? toIdx + 1 : toIdx, 0, movedId);
+        }
+        const pinOrderById = {};
+        let changed = false;
+        for (let idx = 0; idx < nextIds.length; idx += 1) {
+          const tid = nextIds[idx];
+          const tmeta = this.hermesThreads.get(tid);
+          if (!tmeta) continue;
+          pinOrderById[tid] = idx;
+          if (tmeta.pinOrder !== idx) {
+            tmeta.pinOrder = idx;
+            changed = true;
+            await this.uploadHermesIndex(tid, tmeta, true);
+          }
+        }
+        if (changed) {
+          this.saveHermesThreads();
+          this.emit('threads.updated', null, { updatedAt: Date.now() });
+        }
+        return { synced: true, changed, backend: 'hermes', orderedIds: nextIds, pinOrderById };
       }
       case 'thread.archive': {
         if (!meta) throw new Error('没有找到这个 Hermes 会话');

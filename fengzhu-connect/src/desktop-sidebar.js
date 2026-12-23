@@ -25,6 +25,8 @@ const SIDEBAR_ERRORS = {
   status_not_set: '没能把电脑端侧边栏切到「已归档」列表，请在电脑上操作',
   status_not_restored: '操作已执行，但电脑侧栏筛选未恢复，请检查电脑；不要重复操作',
   cleanup_failed: '操作结果待确认，电脑界面未完全恢复，请在电脑上检查',
+  not_pinned: '只有电脑端已置顶的会话才能同步拖拽排序',
+  drag_failed: '未能在电脑端完成拖拽排序，请确认电脑未锁屏且桌面端侧边栏可见',
   bad_output: '电脑端的操作脚本没有正常返回结果，请在电脑上操作',
   script_failed: '电脑端的操作脚本没能运行，请在电脑上操作',
   timeout: '电脑端操作超时，请在电脑上看看是否已经完成',
@@ -33,12 +35,14 @@ const SIDEBAR_ERRORS = {
 let chain = Promise.resolve();
 
 // Resolves to the script's {ok, reason, state}; never rejects.
-function runSidebarScript({ app, action, title, name = '', threadId = '', sessionId = '', viaToolbar = false, execFileFn = execFile }) {
+function runSidebarScript({ app, action, title, name = '', targetTitle = '', position = '', threadId = '', sessionId = '', viaToolbar = false, execFileFn = execFile }) {
   const run = chain.then(() => new Promise((resolve) => {
     const temp = [];
     const file = (text) => { const f = path.join(os.tmpdir(), `kh-link-sidebar-${crypto.randomUUID()}.txt`); fs.writeFileSync(f, String(text), { encoding: 'utf8', mode: 0o600 }); temp.push(f); return f; };
     const args = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', SIDEBAR_SCRIPT, '-App', app, '-Action', action, '-TitleFile', file(title)];
     if (name) args.push('-NameFile', file(name));
+    if (targetTitle) args.push('-TargetTitleFile', file(targetTitle));
+    if (position) args.push('-Position', position);
     if (threadId) args.push('-ThreadId', threadId);
     if (viaToolbar && sessionId) args.push('-SessionId', sessionId, '-ViaToolbar');
     execFileFn('powershell.exe', args, { windowsHide: true, timeout: 45_000 }, (error, stdout) => {
@@ -63,4 +67,30 @@ async function waitUntil(check, { timeoutMs = 6_000, stepMs = 300 } = {}) {
   }
 }
 
-module.exports = { runSidebarScript, sidebarError, waitUntil, SIDEBAR_ERRORS };
+function isPinAlreadyInPosition(order, movedId, targetId, position) {
+  if (!Array.isArray(order) || !movedId || !targetId || movedId === targetId) return false;
+  const mi = order.indexOf(movedId);
+  const ti = order.indexOf(targetId);
+  if (mi < 0 || ti < 0) return false;
+  return position === 'after' ? mi === ti + 1 : mi === ti - 1;
+}
+
+function pinReorderApplied(beforeOrder, afterOrder, movedId, targetId, position) {
+  if (!Array.isArray(afterOrder) || !movedId || !targetId || movedId === targetId) return false;
+  const mi = afterOrder.indexOf(movedId);
+  const ti = afterOrder.indexOf(targetId);
+  if (mi < 0 || ti < 0) return false;
+  const beforeMi = Array.isArray(beforeOrder) ? beforeOrder.indexOf(movedId) : -1;
+  if (position === 'after') return mi === ti + 1 || (mi > ti && mi !== beforeMi);
+  return mi === ti - 1 || (mi < ti && mi !== beforeMi);
+}
+
+function pinOrderMap(orderedIds) {
+  const out = {};
+  (Array.isArray(orderedIds) ? orderedIds : []).forEach((id, index) => {
+    if (id && out[id] === undefined) out[id] = index;
+  });
+  return out;
+}
+
+module.exports = { runSidebarScript, sidebarError, waitUntil, SIDEBAR_ERRORS, isPinAlreadyInPosition, pinReorderApplied, pinOrderMap };

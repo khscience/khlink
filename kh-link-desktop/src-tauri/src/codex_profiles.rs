@@ -62,11 +62,11 @@ fn decorate(mut state: Value, installed: Result<Value, String>) -> Value {
                 profile["running"] = json!(data["processes"].as_array().is_some_and(|rows| rows.iter().any(|p| same_profile(p, profile))));
                 // Filesystem paths stay in the Rust helper. Only the managed
                 // root and public account/usage data reach the WebView.
-                profile.as_object_mut().unwrap().remove("home"); profile.as_object_mut().unwrap().remove("userData");
+                if let Some(obj) = profile.as_object_mut() { obj.remove("home"); obj.remove("userData"); }
             } }
         }
         Err(_) => { state["available"] = json!(false); state["message"] = json!("未找到可用的官方 Codex Desktop。安装后可在这里管理账号。");
-            if let Some(profiles) = state["profiles"].as_array_mut() { for p in profiles { p["running"] = json!(false); p.as_object_mut().unwrap().remove("home"); p.as_object_mut().unwrap().remove("userData"); } }
+            if let Some(profiles) = state["profiles"].as_array_mut() { for p in profiles { p["running"] = json!(false); if let Some(obj) = p.as_object_mut() { obj.remove("home"); obj.remove("userData"); } } }
         }
     }
     state

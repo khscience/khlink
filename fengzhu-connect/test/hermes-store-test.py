@@ -56,6 +56,14 @@ class HermesStoreTest(unittest.TestCase):
                                          env=env, text=True, encoding="utf-8")
         return json.loads(output)
 
+    def test_list_reads_a_wal_store_while_hermes_is_not_running(self):
+        # Hermes keeps state.db in WAL mode; once it exits the -wal/-shm files
+        # are gone and a plain read-only open fails ("unable to open database file").
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.close()
+        self.assertFalse(os.path.exists(self.db + "-wal"))
+        self.assertIn("root", self.list_sessions())
+
     def test_list_works_on_a_store_without_last_activity(self):
         # Hermes v0.19 (its Windows installer) has no last_activity_at column.
         other = os.path.join(self.temp.name, "old")

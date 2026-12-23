@@ -7,11 +7,13 @@ let directEpoch = 0;
 let directQrId = null;
 
 async function openDirect() {
-  show('account-sheet', false); show('direct-dialog'); ++directEpoch;
+  show('account-sheet', false); show('direct-dialog'); const epoch = ++directEpoch;
   $('direct-mode-note').textContent = KhConnection.view(desktopState).direct ?
     '手机扫码后自动连接。断开后可重新扫码，或返回账户连接。' : '生成二维码时保留账户连接，手机扫码并完成认证后自动切换为直连；账户连接在后台待命，直连连不上时手机可改用账号登录。';
   await pollDirect(true);
+  if (epoch !== directEpoch) return;
   if (['idle', 'failed', 'expired'].includes(directView?.status)) await generateDirect();
+  if (epoch !== directEpoch) return;
   if (!directPoll) directPoll = setInterval(pollDirect, 1000);
 }
 
@@ -34,7 +36,7 @@ function renderDirect(value) {
     connecting: '已收到手机握手，正在自动建立加密直连…', connected: `已直连 ${value.phoneName || '手机'}，消息和文件直接传输。`,
     expired: '二维码已过期，请重新生成。', failed: value.error || '直连未成功，请重新扫码或使用账户连接。' };
   $('direct-status').textContent = labels[value.status] || labels.idle;
-  if (waiting && value.singleScan === false) $('direct-status').textContent = '请更新电脑连接器和手机端，然后重新生成二维码。';
+  if (waiting && value.singleScan === false) $('direct-status').textContent = '请更新 khLink 桌面端和手机端，然后重新生成二维码。';
   $('direct-dialog').querySelector('.direct-dialog').classList.toggle('connected', connected);
   $('direct-step-1').classList.toggle('active', waiting || value.status === 'gathering');
   $('direct-step-2').classList.toggle('active', value.status === 'connecting');
@@ -53,6 +55,7 @@ function renderDirect(value) {
 
 async function pollDirect(qr = false) {
   if (directPollBusy || directOperationBusy) return;
+  if (!qr && document.hidden) return;
   directPollBusy = true; const epoch = directEpoch;
   try {
     let value = await invoke('direct_status', { qr: qr === true });

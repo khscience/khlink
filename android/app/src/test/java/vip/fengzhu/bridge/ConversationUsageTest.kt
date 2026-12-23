@@ -28,6 +28,22 @@ class ConversationUsageTest {
         assertNull(meter.observe("重写", 3000))
         assertEquals("正文输出 2 字符/秒", meter.observe("重写完成", 4000))
     }
+    @Test fun workbenchMetadataProducesTheSameFooterWithoutCopyingTheTranscript() {
+        val prompt = answer("u", 1, 1000, "userMessage")
+        val reply = answer("r", 2, 2000, source = "source-r").copy(text = "好🙂")
+        val full = listOf(prompt, reply)
+        val metadata = full.map { it.copy(text = "") }
+        val counts = mapOf("r" to 2)
+        val cached = ConversationTokenUsage.fromFields(fields()).copy(fromCache = true,
+            completedTurns = listOf(turn(finalId = "source-r", finalAt = 2000)))
+        for (usage in listOf(null, cached)) {
+            val native = messageUsageFooters(full, usage, false).getValue("r").summary(TokenDisplayUnit.TenThousands)
+            val workbench = messageUsageFooters(metadata, usage, false, visibleCodePoints = counts).getValue("r")
+            assertEquals(native, workbench.summary(TokenDisplayUnit.TenThousands))
+        }
+        assertEquals("", messageUsageFooters(metadata, null, false).getValue("r").summary(TokenDisplayUnit.TenThousands))
+        assertTrue(messageUsageFooters(metadata, null, true, visibleCodePoints = counts).isEmpty())
+    }
     @Test fun aFooterNeedsANativeFinishedTurnAndNeverUsesCumulativeOrLatestCall() {
         val usage = ConversationTokenUsage.fromFields(fields())
         assertTrue(completedTurnFooters(listOf(answer("final", 1)), usage).isEmpty())
@@ -253,5 +269,55 @@ class ConversationUsageTest {
     @Test fun typicalSmallChatsKeepMoreThanTwoFractionDigitsInScaledUnits() {
         assertEquals("0.0154 M", formatTokenDisplay(15_390, TokenDisplayUnit.Millions))
         assertEquals("0.1539 万", formatTokenDisplay(1_539, TokenDisplayUnit.TenThousands))
+    }
+    @Test fun antigravityTokenUsageParsesRequestSpeedAndTurnFooters() {
+        val completedAt = 1_795_250_619_405L
+        val finalAt = 1_795_250_610_000L
+        val startedAt = 1_795_250_500_000L
+        val speed = mapOf(
+            "method" to "antigravity_request_elapsed_v1",
+            "outputTokens" to 600L,
+            "durationMs" to 6_000L,
+            "completedAt" to completedAt,
+            "turnId" to "ag-10",
+            "messageId" to "ag-12",
+        )
+        val raw = mapOf<String, Any?>(
+            "schemaVersion" to 1,
+            "backend" to "antigravity",
+            "status" to "ready",
+            "totals" to mapOf("input" to 50_000L, "output" to 1_000L, "total" to 51_000L, "cacheRead" to 40_000L, "reasoning" to 300L),
+            "turn" to mapOf("input" to 20_000L, "output" to 600L, "total" to 20_600L, "cacheRead" to 15_000L, "reasoning" to 200L),
+            "latest" to mapOf("input" to 20_000L, "output" to 600L, "total" to 20_600L, "cacheRead" to 15_000L, "reasoning" to 200L),
+            "turnId" to "ag-10",
+            "turnActive" to false,
+            "latestOutputSpeed" to speed,
+            "model" to "Gemini 4 Neon (High)",
+            "updatedAt" to completedAt,
+            "usageUpdatedAt" to completedAt,
+            "completedTurns" to listOf(
+                mapOf(
+                    "turnId" to "ag-10",
+                    "startedAt" to startedAt,
+                    "completedAt" to completedAt,
+                    "finalMessageAt" to finalAt,
+                    "finalMessageId" to "ag-12",
+                    "durationMs" to (completedAt - startedAt),
+                    "firstTokenMs" to 1_200L,
+                    "finalOutputSpeed" to speed,
+                    "usage" to mapOf("input" to 20_000L, "output" to 600L, "total" to 20_600L, "cacheRead" to 15_000L, "reasoning" to 200L),
+                ),
+            ),
+        )
+        val parsed = ConversationTokenUsage.fromFields(raw)
+        assertEquals("ready", parsed.status)
+        assertEquals("antigravity", parsed.backend)
+        assertEquals(51_000L, parsed.totals!!.total)
+        assertEquals(100L * 6, parsed.latestOutputSpeed!!.outputTokens)
+        assertEquals("antigravity_request_elapsed_v1", parsed.latestOutputSpeed!!.method)
+        assertEquals(1, parsed.completedTurns.size)
+        assertEquals(1_200L, parsed.completedTurns.single().firstTokenMs)
+        val footers = messageUsageFooters(listOf(answer("ag-12", 1, at = finalAt)), parsed, busy = false)
+        assertEquals("本轮 2.06 万 · 累计 5.1 万 · 输出约 100 Token/秒", footers.getValue("ag-12").summary(TokenDisplayUnit.TenThousands))
     }
 }

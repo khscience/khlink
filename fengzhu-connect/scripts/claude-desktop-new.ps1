@@ -13,7 +13,8 @@ param(
   [string]$Folder = '',
   [string]$ImageFiles = '',
   [string]$RestoreId = '',
-  [switch]$ConfirmTrust
+  [switch]$ConfirmTrust,
+  [switch]$MinimizeAfter
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'claude-desktop-native.ps1')
@@ -131,6 +132,14 @@ function Get-Buttons($name) {
   return @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond))
 }
 function Get-FolderKey($path) { ([string]$path).Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+# Claude Desktop 19.39161 shows only the folder's own name on the chip
+# ("Folder: khlink-test"); older builds showed the whole path. Accept either.
+function Test-FolderChip($chip, $wantKey) {
+  $have = Get-FolderKey $chip
+  if (-not $have -or -not $wantKey) { return $false }
+  if ($have -eq $wantKey) { return $true }
+  return ($have -eq (Split-Path -Leaf $wantKey))
+}
 # Claude Desktop 2.42304.2 keeps showing the trust prompt for a folder passed
 # by the deep link even when it is trusted, and after it is confirmed the page
 # still shows the folder but starts the session in a fresh scratch workspace
@@ -150,7 +159,7 @@ function Open-FolderFromSidebar {
       Start-Sleep -Milliseconds 250
       # An open session in the same folder shows the same chip: also require
       # the new-session page, so the text never goes into an existing session.
-      if ((Get-FolderKey (Get-FolderChip)) -eq $want -and (Test-NewSessionPage)) { return $true }
+      if ((Test-FolderChip (Get-FolderChip) $want) -and (Test-NewSessionPage)) { return $true }
     }
   }
   return $false
@@ -165,7 +174,7 @@ function Test-NewSessionPage {
 }
 function Wait-NewSessionPage($wantKey) {
   for ($i = 0; $i -lt 16; $i++) {
-    if ((Test-NewSessionPage) -and (-not $wantKey -or (Get-FolderKey (Get-FolderChip)) -eq $wantKey)) { return $true }
+    if ((Test-NewSessionPage) -and (-not $wantKey -or (Test-FolderChip (Get-FolderChip) $wantKey))) { return $true }
     Start-Sleep -Milliseconds 250
   }
   return $false
@@ -194,12 +203,13 @@ function Finish($ok, $reason) {
   if ($RestoreId) {
     Start-Sleep -Milliseconds 600
     Start-Process "claude://claude.ai/epitaxy/$RestoreId"
-    if ($wasMinimized) {
-      foreach ($wait in 1500, 1200) {
-        Start-Sleep -Milliseconds $wait
-        $p = Get-ClaudeWindow
-        if ($p -and -not [KhClaudeNative]::IsIconic($p.MainWindowHandle)) { [KhClaudeNative]::ShowWindow($p.MainWindowHandle, 6) | Out-Null }
-      }
+  }
+  if ($wasMinimized -or $MinimizeAfter) {
+    $waits = if ($RestoreId) { @(1200, 900) } else { @(300, 700) }
+    foreach ($wait in $waits) {
+      Start-Sleep -Milliseconds $wait
+      $p = Get-ClaudeWindow
+      if ($p -and -not [KhClaudeNative]::IsIconic($p.MainWindowHandle)) { [KhClaudeNative]::ShowWindow($p.MainWindowHandle, 6) | Out-Null }
     }
   }
   Out-Result $ok $reason
@@ -249,7 +259,11 @@ for ($i = 0; $i -lt 120 -and -not $composer; $i++) {
   $composer = Get-Composer
   # Still the old session's composer: the new-task page has not opened yet.
   # (The sidebar path already checked the new page's folder chip.)
-  if ($composer -and -not $viaSidebar -and -not $sawTrustPrompt -and $oldComposerId -and (Get-ComposerId $composer) -eq $oldComposerId) { $composer = $null }
+  # Claude Desktop 19.39161 keeps one composer element for every page, so the
+  # same id is also what the new-task page shows: then the page itself must say
+  # so (its "New session" heading and the requested folder on the chip).
+  if ($composer -and -not $viaSidebar -and -not $sawTrustPrompt -and $oldComposerId -and (Get-ComposerId $composer) -eq $oldComposerId -and
+      -not ((Test-NewSessionPage) -and (-not $Folder -or (Test-FolderChip (Get-FolderChip) (Get-FolderKey $Folder))))) { $composer = $null }
 }
 # The renderer can expose the underlying composer a moment before the modal
 # is attached. Check again so timing cannot turn a trust prompt into a paste.
@@ -307,7 +321,13 @@ if ($images.Count -gt 0) {
 }
 
 $send = $null
-for ($i = 0; $i -lt 20 -and (-not $send -or -not $send.Current.IsEnabled); $i++) { Start-Sleep -Milliseconds 250; $send = Get-Button 'Send' }
+for ($i = 0; $i -lt 20 -and (-not $send -or -not $send.Current.IsEnabled); $i++) {
+  Start-Sleep -Milliseconds 250
+  foreach ($label in @('Send message', 'Start task', 'Send')) {
+    $candidate = Get-Button $label
+    if ($candidate -and $candidate.Current.IsEnabled) { $send = $candidate; break }
+  }
+}
 if (-not $send -or -not $send.Current.IsEnabled) { Finish $false 'send_not_ready' }
 $log = Desktop-LogPath
 $logMark = if ($log) { (Get-Item $log).Length } else { 0 }

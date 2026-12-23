@@ -1,4 +1,4 @@
-# Registers, starts, stops or removes the bundled khLink connector task.
+﻿# Registers, starts, stops or removes the bundled khLink connector task.
 #
 # The combined desktop installer copies this script next to the bundled Node
 # runtime and connector, then calls it from NSIS. It is also usable by hand:
@@ -10,7 +10,7 @@
 # normal priority (5). Auto-start is enabled by the combined installer; pass
 # -NoAutoStart to register a demand-only task.
 param(
-  [ValidateSet('install', 'start', 'stop', 'remove')][string]$Action = 'install',
+  [ValidateSet('install', 'start', 'stop', 'remove', 'pause', 'resume', 'set-autostart')][string]$Action = 'install',
   [string]$TaskName = 'FengzhuAgentBridge',
   [string]$ConnectorDir = $PSScriptRoot,
   [switch]$NoAutoStart,
@@ -97,10 +97,47 @@ function Stop-Legacy {
   Write-Log ("stopped previous connector paths: {0}" -f (($paths | Sort-Object) -join '; '))
 }
 
+function Set-TaskAutoStart([bool]$EnableAutoStart) {
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if (-not $task) { return }
+  $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+  if ($EnableAutoStart) {
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 20 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew -Priority 5
+    $triggers = @(
+      (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME),
+      (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650))
+    )
+  } else {
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 0 -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 5
+    $triggers = @()
+  }
+  $register = @{ TaskName = $TaskName; Action = $task.Actions; Settings = $settings; Principal = $principal; Description = 'khLink background connector'; Force = $true }
+  if (@($triggers).Count -gt 0) { $register.Trigger = $triggers }
+  Register-ScheduledTask @register | Out-Null
+  Write-Log ("task triggers updated: autostart={0}" -f $EnableAutoStart)
+}
+
 switch ($Action) {
   'stop' {
     Stop-Bundled
     Write-Log 'connector stopped'
+  }
+  'pause' {
+    # Disable repeating triggers before stopping so Task Scheduler does not
+    # resurrect the engine 2 minutes after "完全退出 khLink".
+    Set-TaskAutoStart $false
+    Stop-Bundled
+    Write-Log 'connector paused and stopped'
+  }
+  'resume' {
+    Set-TaskAutoStart (-not $NoAutoStart)
+    if (-not $NoStart) {
+      Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+      Write-Log 'connector task resumed'
+    }
+  }
+  'set-autostart' {
+    Set-TaskAutoStart (-not $NoAutoStart)
   }
   'remove' {
     Stop-Bundled

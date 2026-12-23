@@ -12,6 +12,30 @@ const waiting = { requestId: 'call-one', questions: [question], answerable: true
 const args = { threadId: 'thread-one', requestId: 'call-one', answers: [{ labels: ['咖啡'], other: '' }] };
 const record = (type, payload) => JSON.stringify({ type, payload }) + '\n';
 
+test('question routing uses the unique active display name even with an archived namesake', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-question-names-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const oldHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => { if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome; });
+  const { DatabaseSync } = require('../src/backends/antigravity').loadSqlite();
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  try {
+    db.exec('create table threads (id text, name text, title text, rollout_path text, archived integer)');
+    const insert = db.prepare('insert into threads values (?, ?, ?, ?, ?)');
+    insert.run('active', '5.NAS', '原标题', 'current.jsonl', 0);
+    insert.run('renamed', '另一个会话', '5.NAS', 'renamed.jsonl', 0);
+    const lookup = id => Connector.prototype.codexQuestionThreadInfo(id);
+    assert.deepEqual(lookup('active'), { title: '5.NAS', file: 'current.jsonl', archivedNamesake: false });
+    insert.run('archived', null, '5.NAS', 'old.jsonl', 1);
+    assert.deepEqual(lookup('active'), { title: '5.NAS', file: 'current.jsonl', archivedNamesake: true });
+    assert.equal(lookup('archived'), null);
+    insert.run('second-active', ' ', '5.NAS', 'second.jsonl', 0);
+    assert.equal(lookup('active'), null);
+    assert.equal(lookup('second-active'), null);
+  } finally { db.close(); }
+});
+
 function rollout(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-answer-test-'));
   const file = path.join(dir, 'rollout.jsonl');
@@ -104,4 +128,13 @@ test('desktop-only question mapping exposes only supported cards on a Windows dr
   row.payload.arguments = JSON.stringify({ questions: [{ ...question, multiSelect: true }] });
   self.trackCodexWaiting('thread-one', row);
   assert.equal(self.codexWaiting.get('thread-one').answerable, false);
+});
+
+test('skip uses the original empty desktop RPC response', () => {
+  const skip = desktopQuestionAnswer(waiting, { requestId: waiting.requestId, choice: 'skip' });
+  assert.deepEqual(skip, { skip: true, questionId: 'drink' });
+  assert.equal(questionAnswerMatches({ state: 'answered', output: { answers: {} } }, skip), true);
+  assert.equal(questionAnswerMatches({ state: 'answered', output: { answers: { drink: { answers: ['跳过'] } } } }, skip), false);
+  assert.equal(questionAnswerMatches({ state: 'answered', output: null }, skip), false);
+  assert.throws(() => desktopQuestionAnswer(waiting, { ...args, choice: 'skip' }));
 });

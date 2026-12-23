@@ -72,20 +72,83 @@ function normalizeThread(thread) {
     unread: Boolean(thread._fengzhuUnread) };
 }
 
+let sqliteModule = null;
+function loadSqlite() {
+  if (sqliteModule) return sqliteModule;
+  const emit = process.emitWarning;
+  process.emitWarning = (warning, ...rest) => {
+    if (/SQLite is an experimental feature/i.test(String(warning?.message || warning))) return;
+    emit.call(process, warning, ...rest);
+  };
+  try { sqliteModule = require('node:sqlite'); } finally { process.emitWarning = emit; }
+  return sqliteModule;
+}
+
+function ownerAtomState(value) {
+  if (!value || typeof value !== 'object') return null;
+  const owner = typeof value['electron-renderer-content-owner'] === 'string'
+    ? value['electron-renderer-content-owner'].trim()
+    : '';
+  if (owner) {
+    const scoped = value[`electron-owner-atoms:${owner}`];
+    if (scoped && typeof scoped === 'object') return scoped;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (!/^electron-owner-atoms:/i.test(key) || /^electron-owner-atoms:signed-out$/i.test(key)) continue;
+    if (entry && typeof entry === 'object' && (
+      Array.isArray(entry['app-server-pinned-thread-order-v1'])
+      || Array.isArray(entry['unified-sidebar-pinned-order-v1'])
+    )) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 function desktopPinState(value) {
-  const memberIds = Array.isArray(value?.['pinned-thread-ids']) ? value['pinned-thread-ids'].filter((id) => typeof id === 'string') : [];
-  const members = new Set(memberIds);
-  const rawOrder = value?.['electron-persisted-atom-state']?.['unified-sidebar-pinned-order-v1'];
-  const ordered = Array.isArray(rawOrder) ? rawOrder.map((entry) => {
-    const match = String(entry).match(/^codex:thread:local:([0-9a-f-]{36})$/i);
-    return match?.[1] || null;
-  }).filter((id) => id && members.has(id)) : [];
+  const memberIds = Array.isArray(value?.['pinned-thread-ids']) ? value['pinned-thread-ids'].filter((id) => typeof id === 'string' && id) : [];
+  const ownerAtoms = ownerAtomState(value);
+  const appServerOrder = ownerAtoms?.['app-server-pinned-thread-order-v1'];
   const uniqueOrdered = [];
   const seen = new Set();
-  for (const id of ordered) if (!seen.has(id)) { seen.add(id); uniqueOrdered.push(id); }
-  for (const id of memberIds) if (!seen.has(id)) { seen.add(id); uniqueOrdered.push(id); }
+  if (Array.isArray(appServerOrder)) {
+    // Codex Desktop 26.1215+ moved sidebar pins to the app-server Pinned section
+    // and mirrors its authoritative membership + order in this per-owner atom;
+    // legacy `pinned-thread-ids` stops tracking later pin/unpin changes.
+    for (const id of appServerOrder) {
+      if (typeof id === 'string' && id && !seen.has(id)) { seen.add(id); uniqueOrdered.push(id); }
+    }
+  } else {
+    const members = new Set(memberIds);
+    const rawOrder = ownerAtoms?.['unified-sidebar-pinned-order-v1']
+      ?? value?.['electron-persisted-atom-state']?.['unified-sidebar-pinned-order-v1'];
+    const ordered = Array.isArray(rawOrder) ? rawOrder.map((entry) => {
+      const match = String(entry).match(/^codex:thread:local:([0-9a-f-]{36})$/i);
+      return match?.[1] || null;
+    }).filter((id) => id && members.has(id)) : [];
+    for (const id of ordered) if (!seen.has(id)) { seen.add(id); uniqueOrdered.push(id); }
+    for (const id of memberIds) if (!seen.has(id)) { seen.add(id); uniqueOrdered.push(id); }
+  }
   const unreadIds = desktopUnreadIds(value);
   return { ids: uniqueOrdered, orderById: Object.fromEntries(uniqueOrdered.map((id, index) => [id, index])), unreadIds };
+}
+
+function mergeServerPinState(filePins, serverPinnedIds) {
+  if (!Array.isArray(serverPinnedIds)) return filePins || null;
+  const uniqueOrdered = [];
+  const seen = new Set();
+  for (const id of serverPinnedIds) {
+    if (typeof id === 'string' && id && !seen.has(id)) {
+      seen.add(id);
+      uniqueOrdered.push(id);
+    }
+  }
+  const unreadIds = Array.isArray(filePins?.unreadIds) ? filePins.unreadIds : [];
+  return {
+    ids: uniqueOrdered,
+    orderById: Object.fromEntries(uniqueOrdered.map((id, index) => [id, index])),
+    unreadIds,
+  };
 }
 
 // Threads the desktop sidebar shows with an unread dot. Current Codex keeps
@@ -106,15 +169,79 @@ function desktopUnreadIds(value) {
   return [...ids];
 }
 
-// Polled every 2 s; the file is ~400 KB, so re-read it only when it changed.
-const desktopPinCache = new Map(); // file -> { mtimeMs, size, value }
+function safeStatSync(target) {
+  try { return fs.statSync(target); } catch { return null; }
+}
+
+function sqlitePinStamp(sqliteFile) {
+  const main = safeStatSync(sqliteFile);
+  if (!main) return null;
+  const wal = safeStatSync(`${sqliteFile}-wal`);
+  const shm = safeStatSync(`${sqliteFile}-shm`);
+  return {
+    stamp: `${main.mtimeMs}:${main.size}|${wal?.mtimeMs || 0}:${wal?.size || 0}|${shm?.mtimeMs || 0}:${shm?.size || 0}`,
+    maxMtime: Math.max(main.mtimeMs, wal?.mtimeMs || 0, shm?.mtimeMs || 0),
+  };
+}
+
+function readDesktopPinStateFromSqlite(sqliteFile) {
+  const { DatabaseSync } = loadSqlite();
+  const db = new DatabaseSync(sqliteFile, { readOnly: true });
+  try {
+    try { db.exec('PRAGMA busy_timeout = 100'); } catch { /* ignore */ }
+    const rows = db.prepare(`
+      SELECT scope, key, value FROM settings
+      WHERE (scope = 'global' AND key IN ('pinned-thread-ids', 'electron-renderer-content-owner', 'electron-thread-read-state-v1'))
+         OR (scope = 'atom' AND key IN ('unified-sidebar-pinned-order-v1', 'unread-thread-ids-by-host-v1'))
+         OR (scope LIKE 'electron-owner-atoms:%' AND key IN ('app-server-pinned-thread-order-v1', 'unified-sidebar-pinned-order-v1'))
+    `).all();
+    const state = {};
+    for (const row of rows) {
+      if (typeof row?.scope !== 'string' || typeof row?.key !== 'string' || typeof row?.value !== 'string') continue;
+      let parsed;
+      try { parsed = JSON.parse(row.value); } catch { continue; }
+      if (row.scope === 'global') {
+        state[row.key] = parsed;
+      } else if (row.scope === 'atom') {
+        state['electron-persisted-atom-state'] ||= {};
+        state['electron-persisted-atom-state'][row.key] = parsed;
+      } else if (row.scope.startsWith('electron-owner-atoms:')) {
+        state[row.scope] ||= {};
+        state[row.scope][row.key] = parsed;
+      }
+    }
+    return desktopPinState(state);
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+// Polled every 2 s; re-read only when the active state file (SQLite or JSON)
+// changed. Codex Desktop 26.1215+ writes live state to `.codex-global-state.sqlite`
+// while leaving `.codex-global-state.json` frozen at migration time.
+const desktopPinCache = new Map(); // file -> { source, stamp|mtimeMs/size, value }
 function readDesktopPinState(file) {
-  const fs = require('node:fs');
-  let stat; try { stat = fs.statSync(file); } catch { desktopPinCache.delete(file); return null; }
+  if (!file || typeof file !== 'string') return null;
+  const directSqlite = /\.sqlite$/i.test(file);
+  const sqliteFile = directSqlite ? file : (/\.json$/i.test(file) ? `${file.slice(0, -5)}.sqlite` : null);
+  const sqliteInfo = sqliteFile ? sqlitePinStamp(sqliteFile) : null;
+  const jsonStat = directSqlite ? null : safeStatSync(file);
+  if (!sqliteInfo && !jsonStat) { desktopPinCache.delete(file); return null; }
   const cached = desktopPinCache.get(file);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.value;
+  if (sqliteInfo && (!jsonStat || sqliteInfo.maxMtime >= jsonStat.mtimeMs)) {
+    if (cached && cached.source === 'sqlite' && cached.stamp === sqliteInfo.stamp) return cached.value;
+    try {
+      const value = readDesktopPinStateFromSqlite(sqliteFile);
+      desktopPinCache.set(file, { source: 'sqlite', stamp: sqliteInfo.stamp, value });
+      return value;
+    } catch {
+      return cached?.source === 'sqlite' ? cached.value : null;
+    }
+  }
+  if (!jsonStat) { desktopPinCache.delete(file); return null; }
+  if (cached && cached.source === 'json' && cached.mtimeMs === jsonStat.mtimeMs && cached.size === jsonStat.size) return cached.value;
   let value; try { value = desktopPinState(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch { return null; }
-  desktopPinCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  desktopPinCache.set(file, { source: 'json', mtimeMs: jsonStat.mtimeMs, size: jsonStat.size, value });
   return value;
 }
 
@@ -262,4 +389,4 @@ function normalizeItems(thread, limit = null) {
   return result;
 }
 
-module.exports = { clip, extractInlineImages, hasGeneratedImageMarker, hasLocalImageMarkup, stripLocalImageMarkup, stripProposedPlanMarkup, isInternalContextText, normalizeThread, normalizeItems, desktopPinState, readDesktopPinState, applyDesktopPin };
+module.exports = { clip, extractInlineImages, hasGeneratedImageMarker, hasLocalImageMarkup, stripLocalImageMarkup, stripProposedPlanMarkup, isInternalContextText, normalizeThread, normalizeItems, desktopPinState, mergeServerPinState, readDesktopPinState, applyDesktopPin };

@@ -332,6 +332,38 @@ test('a completed replay resumes at its verified boundary after a rollout grows'
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a rollout reached through a junction resumes at its checkpoint instead of replaying from the first line', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-history-junction-'));
+  const threadId = 'abcdef12-9012-1234-1234-123456789abc';
+  const real = path.join(root, 'real'); fs.mkdirSync(real);
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const line = (at, text) => JSON.stringify({ timestamp: at, type: 'event_msg', payload: { type: 'user_message', message: text } }) + '\n';
+  const realFile = path.join(real, `rollout-${threadId}.jsonl`);
+  const aliasFile = path.join(alias, `rollout-${threadId}.jsonl`);
+  fs.writeFileSync(realFile, line('2026-11-09T01:00:00Z', '第一条'));
+  try {
+    const c = Object.create(Connector.prototype);
+    Object.assign(c, { rolloutFilesByThread: new Map([[threadId, aliasFile]]), rolloutOffsets: new Map(),
+      historyBackfills: new Map(), historyBackfillPromises: new Map(), stopping: false,
+      saveHistoryDigests() {}, emit() {} });
+    const calls = [];
+    c.syncDesktopRollout = async (_id, target, options) => {
+      if (!options) return true;
+      calls.push(options); c.rolloutOffsets.set(target, fs.statSync(target).size); return true;
+    };
+    c.requestHistoryBackfill(threadId); await c.historyBackfillPromises.get(threadId);
+    const offset = c.historyBackfills.get(threadId).checkpoint.offset;
+    // The watcher now knows the same file by its other spelling.
+    c.rolloutFilesByThread.set(threadId, realFile);
+    assert.equal(c.requestHistoryBackfill(threadId).already, true);
+    fs.appendFileSync(realFile, line('2026-11-09T01:01:00Z', '第二条'));
+    c.requestHistoryBackfill(threadId); await c.historyBackfillPromises.get(threadId);
+    assert.equal(calls.at(-1).backfillStage, 'incremental');
+    assert.equal(calls.at(-1).startOffset, offset);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('an incomplete incremental record keeps the verified checkpoint retryable', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-history-checkpoint-partial-'));
   const threadId = 'abcdef12-9012-1234-1234-123456789abc';
@@ -1253,6 +1285,10 @@ test('does not turn normal rollout messages or tool metadata into failures', () 
     assert.notEqual(rolloutStatus(record), 'failed');
     assert.equal(rolloutItem(record), null);
   }
+  // Transient stream/retryable mid-run errors must not flip the turn to failed.
+  assert.equal(rolloutStatus({ type: 'event_msg', payload: { type: 'stream_error', message: 'reconnecting' } }), null);
+  assert.equal(rolloutStatus({ type: 'event_msg', payload: { type: 'error', will_retry: true, message: 'retry 1' } }), null);
+  assert.equal(notificationStatus('turn/failed', { willRetry: true }), null);
 });
 
 test('recognizes both Codex user-message record shapes for follow-up delivery', () => {
@@ -1344,7 +1380,7 @@ test('replays only active task states for a newly connected mobile client', () =
   ]);
 });
 
-test('desktop polling refreshes metadata for the newest task and active tasks', async () => {
+test('desktop polling refreshes all visible metadata once, including older idle tasks', async () => {
   const connector = Object.create(Connector.prototype);
   connector.stopping = false;
   connector.realtimeSyncRunning = false;
@@ -1365,7 +1401,7 @@ test('desktop polling refreshes metadata for the newest task and active tasks', 
   await connector.syncDesktopActivity();
   await connector.syncDesktopActivity();
 
-  assert.deepEqual(reads, ['newest', 'active']);
+  assert.deepEqual(reads, ['newest', 'active', 'old']);
 });
 
 test('desktop polling keeps a live state when Codex only reports idle', () => {
@@ -1716,7 +1752,7 @@ test('a task renamed on the desktop is re-uploaded even when it is not the newes
   name = 'new name';
   connector.archivedSyncAt = Date.now();
   await connector.syncDesktopActivity();
-  assert.deepEqual(reads, ['newest:false', 'gone:true', 'other:false']);
+  assert.deepEqual(reads, ['newest:false', 'other:false', 'gone:true', 'other:false']);
 });
 
 test('an old thread with an unfinished last turn that gets loaded again is not reported running', () => {

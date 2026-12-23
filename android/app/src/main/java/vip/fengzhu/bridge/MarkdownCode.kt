@@ -20,3 +20,10 @@ fun markdownCodeText(node: ASTNode, content: String): String = when (node.type) 
     }
     else -> content.substring(node.startOffset, node.endOffset)
 }.trimEnd('\n', '\r')
+
+/** The language named after the opening fence (```powershell), if any. */
+fun markdownFenceLanguage(node: ASTNode, content: String): String? {
+    if (node.type != MarkdownElementTypes.CODE_FENCE) return null
+    val lang = node.children.firstOrNull { it.type == MarkdownTokenTypes.FENCE_LANG } ?: return null
+    return content.substring(lang.startOffset, lang.endOffset).trim().split(Regex("\\s+")).firstOrNull()?.takeIf { it.isNotBlank() }
+}

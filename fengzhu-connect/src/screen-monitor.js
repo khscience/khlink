@@ -1,16 +1,23 @@
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 
-// Windows session status and an opt-in, process-scoped power request. The
-// helper is persistent: no PowerShell process is started on each heartbeat.
+function defaultMacScreenHelper() {
+  return require('./mac-helper-path').macHelperBin();
+}
+
+// Desktop session lock status and an opt-in, process-scoped keep-awake request
+// (Windows PowerShell helper or macOS khLinkHelper.app).
 class ScreenMonitor {
-  constructor(home, { platform = process.platform, spawnFn = spawn, onChange = () => {}, now = Date.now, intervalMs = 5_000 } = {}) {
+  constructor(home, { platform = process.platform, spawnFn = spawn, helperBin = null, onChange = () => {}, now = Date.now, intervalMs = 5_000 } = {}) {
     this.file = path.join(home, 'screen-wake.json');
     this.platform = platform; this.spawnFn = spawnFn; this.onChange = onChange; this.now = now; this.intervalMs = intervalMs;
-    this.supported = platform === 'win32'; this.locked = null; this.wakeActive = null; this.wakeError = false; this.enabled = false;
+    this.macHelperBin = platform === 'darwin' ? (helperBin || defaultMacScreenHelper()) : null;
+    this.supported = platform === 'win32' || (platform === 'darwin' && (Boolean(helperBin) || fs.existsSync(this.macHelperBin)));
+    this.locked = null; this.wakeActive = null; this.wakeError = false; this.enabled = false;
     this.lastKnownLocked = null; this.lockId = null;
     try {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -43,10 +50,16 @@ class ScreenMonitor {
     const now = this.now();
     if (this.stopped || this.child || (this.lastStartAt && now - this.lastStartAt < this.intervalMs)) return;
     this.lastStartAt = now;
-    const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const script = path.join(__dirname, '..', 'scripts', 'screen-monitor.ps1');
     let child;
-    try { child = this.spawnFn(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }); }
+    try {
+      if (this.platform === 'darwin') {
+        child = this.spawnFn(this.macHelperBin, ['--screen-monitor'], { stdio: ['pipe', 'pipe', 'ignore'] });
+      } else {
+        const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const script = path.join(__dirname, '..', 'scripts', 'screen-monitor.ps1');
+        child = this.spawnFn(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      }
+    }
     catch { this.update({ locked: null, wakeActive: null, wakeError: this.enabled }); return; }
     this.child = child; this.buffer = ''; this.lastReplyAt = 0;
     child.stdout?.setEncoding?.('utf8');

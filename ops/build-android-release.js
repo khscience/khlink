@@ -18,5 +18,12 @@ if (fs.existsSync(path.join(secretsDir, 'android-signing.json'))) {
   env.FENGZHU_RELEASE_STORE_PASSWORD = secrets.storePassword;
   env.FENGZHU_RELEASE_KEY_PASSWORD = secrets.keyPassword;
 }
-const result = spawnSync('bash', ['gradlew', '--no-daemon', '-q', 'assembleRelease'], { cwd: path.join(root, 'android'), env, stdio: 'inherit' });
+const isWin = process.platform === 'win32';
+const result = spawnSync(
+  isWin ? 'cmd.exe' : 'bash',
+  // A full path: cmd.exe started from Git Bash may not search the working
+  // directory (NoDefaultCurrentDirectoryInExePath), seen 2026-12-09.
+  isWin ? ['/c', path.join(root, 'android', 'gradlew.bat'), '--no-daemon', '-q', 'assembleRelease'] : ['gradlew', '--no-daemon', '-q', 'assembleRelease'],
+  { cwd: path.join(root, 'android'), env, stdio: 'inherit' },
+);
 process.exit(result.status ?? 1);

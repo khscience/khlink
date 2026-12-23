@@ -99,7 +99,7 @@ class ClaudeStatusline {
 
 // The hook's quota in the shape Claude Code's rate_limit_event uses.
 function rateLimitInfo(snapshot) {
-  const window = (value) => value ? { utilization: value.used / 100, resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : undefined } : undefined;
+  const window = (value) => value ? { utilization: value.used / 100, resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : undefined, observedAt: value.observedAt || snapshot.at } : undefined;
   return { unifiedWindows: { five_hour: window(snapshot.fiveHour), seven_day: window(snapshot.sevenDay) } };
 }
 

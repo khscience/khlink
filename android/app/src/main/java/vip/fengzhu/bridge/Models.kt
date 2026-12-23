@@ -114,8 +114,13 @@ fun isFinishedUnseen(thread: ThreadSummary, status: String, now: Long = System.c
  * on a row, and exactly the finished rows that lead the list. Older unread
  * marks stay quiet so days-old tasks do not crowd the top.
  */
-fun isFinishedHighlight(thread: ThreadSummary, status: String, now: Long = System.currentTimeMillis()): Boolean =
-    now - thread.updatedAt in 0 until FINISHED_HIGHLIGHT_MS &&
+fun isFinishedHighlight(
+    thread: ThreadSummary,
+    status: String,
+    now: Long = System.currentTimeMillis(),
+    muted: Boolean = false,
+): Boolean =
+    !muted && now - thread.updatedAt in 0 until FINISHED_HIGHLIGHT_MS &&
         ((thread.unread && isCompletedThreadStatus(status)) || isFinishedUnseen(thread, status, now))
 
 /** The home tab a thread belongs to: "codex", "dsh", "claude", "hermes", "pi" or "antigravity". */
@@ -223,20 +228,36 @@ data class DesktopWaiting(
     val phoneCanAnswer: Boolean = true,
     /** False when the desktop's dialog has no "Allow and switch to Auto" (an MCP tool's request). */
     val autoOption: Boolean = true,
+    val canSkip: Boolean = false,
+    /** Explicit decision button labels from Codex Desktop approval cards (e.g. 允许此对话 / 始终允许 / 拒绝). */
+    val choices: List<String> = emptyList(),
 ) {
     /** Whether it can be answered from the phone (otherwise: open it on the computer). */
     val answerable: Boolean get() = phoneCanAnswer && requestId.isNotBlank() && when (kind) {
-        "permission" -> summary.isNotBlank()
+        "permission" -> summary.isNotBlank() || choices.isNotEmpty()
         "question" -> questions.isNotEmpty() && questions.none { it.options.isEmpty() }
         "plan" -> true
         else -> false
     }
 }
 
+internal fun isDenyApprovalChoice(label: String): Boolean {
+    val trimmed = label.trim()
+    return trimmed.equals("拒绝", ignoreCase = true) || trimmed.equals("Deny", ignoreCase = true)
+}
+
+internal fun isAlwaysApprovalChoice(label: String): Boolean {
+    val trimmed = label.trim()
+    return trimmed.equals("始终允许", ignoreCase = true) || trimmed.equals("Always allow", ignoreCase = true)
+}
+
 /** The answer to one question: the options picked and/or free "other" text. */
 data class QuestionAnswer(val labels: List<String>, val other: String = "")
 
 /** A single-choice question takes exactly one answer; a multi-select one at least one. */
+internal fun DesktopWaiting.submitOnOptionTap(backend: String, writingOther: Boolean): Boolean =
+    backend == "claude" && kind == "question" && answerable && !writingOther && questions.none { it.multiSelect }
+
 fun isCompleteAnswer(question: WaitingQuestion, answer: QuestionAnswer?): Boolean {
     val count = (answer?.labels?.size ?: 0) + if (answer?.other.isNullOrBlank()) 0 else 1
     return if (question.multiSelect) count >= 1 else count == 1
@@ -255,7 +276,7 @@ fun recentWorkdirs(threads: List<ThreadSummary>): List<String> = threads
     .distinctBy { it.lowercase().trimEnd('\\', '/') }
 
 /** A computer's operating system as its connector reports it. */
-data class ComputerSystem(val platform: String, val home: String? = null, val hermes: String? = null) {
+data class ComputerSystem(val platform: String, val home: String? = null, val hermes: String? = null, val antigravityNew: Boolean = false, val claudeDesktop: Boolean = false) {
     /** macOS / Linux: folders look like /Users/me, and Hermes runs on the computer itself. */
     val unix: Boolean get() = platform != "win32"
     /** Hermes works in this computer's own folders (a Mac, or Hermes's Windows install), not in WSL. */
@@ -471,6 +492,39 @@ fun effectiveUnread(sourceUnread: Boolean, updatedAt: Long, readAt: Long): Boole
 fun withAllThreadsRead(items: List<ThreadSummary>, readAt: Long = Long.MAX_VALUE): List<ThreadSummary> =
     items.map { it.copy(unread = false, phoneReadAt = maxOf(it.phoneReadAt, if (readAt == Long.MAX_VALUE) it.updatedAt else readAt)) }
 
+internal fun mergeRefreshedThreads(
+    current: List<ThreadSummary>,
+    decoded: List<ThreadSummary>,
+    latestReads: ThreadReadSnapshot,
+): List<ThreadSummary> {
+    val currentById = current.associateBy { it.id }
+    val decodedMerged = decoded.associateBy { it.id }.mapValues { (id, fresh) ->
+        val known = currentById[id]
+        val readAt = maxOf(fresh.phoneReadAt, known?.phoneReadAt ?: 0L, latestReads.readAt(id))
+        val updatedAt = if (known != null) mergeThreadActivityAt(fresh, known) else fresh.updatedAt
+        val activityAt = if (fresh.activityAt != null) updatedAt else known?.activityAt
+        fresh.copy(
+            updatedAt = updatedAt,
+            activityAt = activityAt,
+            phoneReadAt = readAt,
+            unread = effectiveUnread(fresh.unread, updatedAt, readAt),
+        )
+    }
+    val preservedCurrent = currentById.mapValues { (id, known) ->
+        val readAt = maxOf(known.phoneReadAt, latestReads.readAt(id))
+        if (readAt == known.phoneReadAt && (!known.unread || known.updatedAt > readAt)) known
+        else known.copy(phoneReadAt = readAt, unread = effectiveUnread(known.unread, known.updatedAt, readAt))
+    }
+    return (preservedCurrent + decodedMerged).values.toList()
+}
+
+internal fun shouldAutoCloseMissingThread(
+    threadsLoaded: Boolean,
+    selectedId: String?,
+    shownId: String,
+    targetFound: Boolean,
+): Boolean = threadsLoaded && !targetFound && selectedId == shownId
+
 fun sortThreadSummaries(items: List<ThreadSummary>): List<ThreadSummary> = items.sortedWith(
     compareBy<ThreadSummary> { if (it.pinned) 0 else 1 }
         .thenBy { if (it.pinned && it.pinOrder >= 0) it.pinOrder else Int.MAX_VALUE }
@@ -508,7 +562,7 @@ fun isNewCompletionForSort(eventAt: Long, turnId: String?, previousAt: Long, pre
     eventAt > previousAt && (turnId.isNullOrBlank() || turnId != previousTurnId)
 
 /** Tabs whose pinned section is a copy of the desktop app's sidebar pins. */
-val DESKTOP_MIRRORED_PIN_TABS = setOf("codex", "claude", "dsh", "hermes")
+val DESKTOP_MIRRORED_PIN_TABS = setOf("codex", "claude", "dsh", "hermes", "antigravity")
 
 // Codex's, Claude's and DSH's pinned sections mirror their desktop even while
 // a pinned chat also appears in Recent. Other backends keep their compact grouping.
@@ -554,18 +608,21 @@ fun shouldNotifyDesktopApproval(previous: String, status: String, kind: String, 
     kind == "thread.status" && applied && isDesktopApprovalStatus(status) && !isDesktopApprovalStatus(previous) &&
         eventAt > lastNoticeAt && eventAt > now - 120_000L && eventAt <= now + 10_000L
 
+/** A conversation whose main turn is idle while a background task (e.g. Antigravity) is still running. */
+fun isBackgroundTaskStatus(status: String): Boolean = status.contains("background", true)
+
 /** The connector cannot yet determine whether this turn has finished. */
 fun isUnknownThreadStatus(status: String): Boolean = status.contains("unknown", true)
 
 fun isCompletedThreadStatus(status: String): Boolean =
-    !isRunningThreadStatus(status) && !isNeedsReplyStatus(status) && !isUnknownThreadStatus(status) &&
+    !isRunningThreadStatus(status) && !isBackgroundTaskStatus(status) && !isNeedsReplyStatus(status) && !isUnknownThreadStatus(status) &&
         !status.contains("waiting", true) && !status.contains("input", true) && !status.contains("approval", true) &&
         !status.contains("queued", true) && !status.contains("fail", true) && !status.contains("error", true) &&
         !status.contains("cancel", true) && !status.contains("abort", true) && !status.contains("interrupt", true)
 
-/** A status change that is new activity: running or waiting now, or ending a run. */
+/** A status change that is new activity: running, background task or waiting now, or ending a run. */
 fun isStatusActivity(previous: String, status: String): Boolean {
-    val active = { value: String -> isRunningThreadStatus(value) || isWaitingThreadStatus(value) }
+    val active = { value: String -> isRunningThreadStatus(value) || isBackgroundTaskStatus(value) || isWaitingThreadStatus(value) }
     return active(status) || active(previous)
 }
 
@@ -574,25 +631,33 @@ fun isWaitingThreadStatus(status: String): Boolean =
         (status.contains("waiting", true) || status.contains("input", true) || status.contains("approval", true))
 
 /**
- * The "recent" section: sessions waiting for the user first (they need
- * attention), then finished-but-unread ones, then those still running.
+ * The "recent" section: failed/unconfirmed mobile sends first so they stay
+ * pinned at the top with a reminder, then sessions sending now, waiting for
+ * the user, finished-but-unread ones, then those still running.
  */
 fun recentThreadHighlights(
     items: List<ThreadSummary>,
     now: Long = System.currentTimeMillis(),
+    sendingAt: Map<String, Long> = emptyMap(),
+    failedAt: Map<String, Long> = emptyMap(),
+    mutedIds: Set<String> = emptySet(),
     statusOf: (ThreadSummary) -> String = { it.status },
 ): List<ThreadSummary> {
+    val failed = items.filter { it.id in failedAt }.sortedByDescending { failedAt[it.id] }
+    val sending = items.filter { it.id in sendingAt }.sortedByDescending { sendingAt[it.id] }
     val newestFirst = compareByDescending<ThreadSummary> { it.updatedAt }
     val titleCollator = Collator.getInstance(Locale.CHINA).apply { strength = Collator.PRIMARY }
-    val waiting = items.filter { isWaitingThreadStatus(statusOf(it)) }.sortedWith(newestFirst)
-    val unreadCompleted = items.filter { item -> isFinishedHighlight(item, statusOf(item), now) }.sortedWith(newestFirst)
+    val waiting = items.filter { it.id !in mutedIds && isWaitingThreadStatus(statusOf(it)) }.sortedWith(newestFirst)
+    val unreadCompleted = items.filter { item -> isFinishedHighlight(item, statusOf(item), now, muted = item.id in mutedIds) }.sortedWith(newestFirst)
     val running = items.filter { item ->
-        isRunningThreadStatus(statusOf(item))
+        if (item.id in mutedIds) return@filter false
+        val s = statusOf(item)
+        isRunningThreadStatus(s) || isBackgroundTaskStatus(s)
     }.sortedWith { left, right ->
         naturalTitleCompare(left.title, right.title, titleCollator).takeIf { it != 0 }
             ?: left.id.compareTo(right.id)
     }
-    return (waiting + unreadCompleted + running).distinctBy { it.id }
+    return (failed + sending + waiting + unreadCompleted + running).distinctBy { it.id }
 }
 
 private fun naturalTitleCompare(left: String, right: String, collator: Collator): Int {
@@ -631,8 +696,10 @@ data class HistoryItem(
     val createdAt: Long = 0L,
     /** Images produced by Codex image generation, deferred until the answer has finished. */
     val generatedImages: List<HistoryImage> = emptyList(),
-    /** Images a Claude tool returned, only referenced: loaded from the computer on request. */
+    /** Images kept on the computer, only referenced: loaded from it when shown or tapped. */
     val imageRefs: List<HistoryImageRef> = emptyList(),
+    /** Referenced generated images, deferred to the answer like [generatedImages]. */
+    val generatedImageRefs: List<HistoryImageRef> = emptyList(),
     /** A question Codex asked without stopping (codexQuestion), with the options to answer it. */
     val questions: List<CodexQuestion> = emptyList(),
     /** How long it took (contextCompaction). */
@@ -667,8 +734,6 @@ fun parseSentFiles(array: org.json.JSONArray?): List<SentFile> = (0 until (array
 /** One question of a codexQuestion item; [id] is the one Codex Desktop answers with. */
 data class CodexQuestion(val id: String, val question: String, val options: List<String>)
 
-/** Questions Codex has just asked in [threadId], offered at once on the phone. */
-data class CodexQuestionPrompt(val threadId: String, val itemId: String, val questions: List<CodexQuestion>)
 
 fun parseCodexQuestions(array: org.json.JSONArray?): List<CodexQuestion> = (0 until (array?.length() ?: 0)).mapNotNull { index ->
     val question = array?.optJSONObject(index) ?: return@mapNotNull null
@@ -774,6 +839,18 @@ fun questionReplyDisplay(text: String): String? = parseQuestionReplies(text).tak
 /** An image kept on the computer; `bytes` is its size, shown before loading. */
 data class HistoryImageRef(val ref: String, val mimeType: String, val bytes: Long)
 
+/** A content-hash reference (connector 0.2.187+ `history.image`), as opposed to a Claude transcript reference. */
+fun isStoredImageRef(ref: String): Boolean = ref.length == 64 && ref.all { it in '0'..'9' || it in 'a'..'f' }
+
+fun sha256Hex(bytes: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+/** Referenced images shown as soon as their row is on screen; tool screenshots wait for a tap. */
+fun autoLoadsImageRefs(item: HistoryItem): Boolean = item.type !in setOf("imageView", "mcpToolCall", "toolImages")
+
+val HistoryItem.hasMessagePictures: Boolean
+    get() = images.isNotEmpty() || imageRefs.isNotEmpty() || localImages.isNotEmpty()
+
 fun historyItemTimestamp(item: HistoryItem): Long? =
     item.createdAt.takeIf { it > 0L }
         ?: (item.order / 1000L).takeIf { it > 1_000_000_000_000L }
@@ -789,7 +866,12 @@ data class HistoryLoadState(
     val recovering: Boolean = false,
     /** The relay cleared this conversation's older history (prune-history). */
     val trimmed: Boolean = false,
+    /** Raw boundary of a verified page, including records hidden from the transcript. */
+    val oldestFetchedOrder: Long? = null,
 )
+
+internal fun HistoryLoadState.beforeOrder(items: List<HistoryItem>): Long? =
+    listOfNotNull(oldestFetchedOrder, items.firstOrNull()?.order).minOrNull()
 
 data class TurnDuration(
     val startedAt: Long = 0L,
@@ -840,10 +922,17 @@ fun mergeLatestHistoryPage(existing: List<HistoryItem>, latest: List<HistoryItem
     if (latest.isEmpty()) return LatestHistoryMerge(existing.sortedBy { it.order }, false)
     if (existing.isEmpty()) return LatestHistoryMerge(latest.distinctBy { it.id }.sortedBy { it.order }, false)
 
+    val latestUnique = latest.distinctBy { it.id }
+    val latestIds = latestUnique.mapTo(HashSet()) { it.id }
+    val latestAtOrder = latestUnique.associate { it.order to it.id }
+    val kept = existing.filter { item ->
+        item.id !in latestIds && (latestAtOrder[item.order] ?: item.id) == item.id
+    }
     return LatestHistoryMerge(
         // A missing middle page is recoverable. Never discard locally cached items
-        // just because the newest server page does not overlap them.
-        items = (latest + existing).distinctBy { it.id }.sortedBy { it.order },
+        // just because the newest server page does not overlap them, while retiring
+        // superseded rows replaced at the same itemOrder.
+        items = (kept + latestUnique).sortedBy { it.order },
         resetToLatest = false,
     )
 }
@@ -866,12 +955,13 @@ fun showGeneratedImagesForItem(id: String, previousTurnIds: Set<String>, taskExe
     !taskExecuting || id in previousTurnIds
 
 fun deferGeneratedImagesToAnswerEnd(items: List<HistoryItem>): List<HistoryItem> {
-    if (items.none { it.type == "imageGeneration" && it.images.isNotEmpty() }) return items
+    fun generatedRow(item: HistoryItem) = item.type == "imageGeneration" && (item.images.isNotEmpty() || item.imageRefs.isNotEmpty())
+    if (items.none(::generatedRow)) return items
     val output = mutableListOf<HistoryItem>()
     var segmentStart = 0
     var index = 0
     fun flushSegment(segment: List<HistoryItem>) {
-        val generated = segment.filter { it.type == "imageGeneration" && it.images.isNotEmpty() }
+        val generated = segment.filter(::generatedRow)
         val targetIndex = segment.indexOfLast { it.type == "agentMessage" }
         if (generated.isEmpty() || targetIndex < 0) {
             output += segment
@@ -881,9 +971,11 @@ fun deferGeneratedImagesToAnswerEnd(items: List<HistoryItem>): List<HistoryItem>
         // image_generation_end and once from the tool output. Keep distinct
         // generated results, but never show the exact same data URI twice.
         val generatedImages = generated.flatMap { it.images }.distinctBy { it.data }
+        val generatedRefs = generated.flatMap { it.imageRefs }.distinctBy { it.ref }
         segment.forEachIndexed { position, item ->
-            if (item.type == "imageGeneration" && item.images.isNotEmpty()) return@forEachIndexed
-            if (position == targetIndex) output += item.copy(generatedImages = item.generatedImages + generatedImages)
+            if (generatedRow(item)) return@forEachIndexed
+            if (position == targetIndex) output += item.copy(generatedImages = item.generatedImages + generatedImages,
+                generatedImageRefs = (item.generatedImageRefs + generatedRefs).distinctBy { it.ref })
             else output += item
         }
     }
@@ -1030,6 +1122,12 @@ data class ApprovalRequest(
     val allowSession: Boolean = false,
     val blocking: Boolean = true,
     val submitting: Boolean = false,
+    /** Codex Computer Use / MCP elicitations can offer a persistent "always allow" decision. */
+    val allowAlways: Boolean = false,
+    val acceptLabel: String = "",
+    val sessionLabel: String = "",
+    val alwaysLabel: String = "",
+    val declineLabel: String = "",
 )
 
 /** Original RPC plus thread identity protects a newer dialog from late ACKs. */
@@ -1197,6 +1295,17 @@ fun shouldOfferUpdate(
 ): Boolean = versionCode > currentVersionCode &&
     (manual || (versionCode != skippedVersionCode && versionCode !in postponed))
 
+/**
+ * When background auto-download is enabled, automatic checks skip the download
+ * dialog and download silently, prompting only once the verified package is
+ * ready to install. Manual checks always prompt immediately.
+ */
+fun shouldPromptUpdateImmediately(
+    autoDownloadEnabled: Boolean,
+    manual: Boolean,
+    readyToInstall: Boolean,
+): Boolean = manual || !autoDownloadEnabled || readyToInstall
+
 data class QuotaSnapshot(val remainingPercent: Int, val resetAt: Long?)
 
 /** A cached quota whose reset time has passed describes a window that has since started over. */
@@ -1247,6 +1356,7 @@ data class QueuedInstruction(
     /** When this phone sent it, by the phone's clock; 0 when unknown (another
      * device, or read back after a restart). */
     val sentAt: Long = 0L,
+    val connectorReportedFailure: Boolean = false,
 )
 
 /** How long a message just sent may sit in the computer's queue before it counts as waiting. */
@@ -1278,6 +1388,53 @@ fun showInstructionInQueue(
     return isFiledBehindTurn(item) && !isSettlingInQueue(item, now)
 }
 
+data class ThreadSendFailure(
+    val state: String,
+    val label: String,
+    val detail: String,
+    val at: Long,
+    val count: Int = 1,
+)
+
+/**
+ * Latest failed or unconfirmed mobile send for a conversation, used to pin the
+ * conversation to the top of the home list with an unmistakable reminder.
+ */
+internal fun latestSendFailure(instructions: List<QueuedInstruction>): ThreadSendFailure? {
+    val broken = instructions.filter { it.origin != "desktop" && it.state in setOf("failed", "uncertain") }
+    if (broken.isEmpty()) return null
+    val hasFailed = broken.any { it.state == "failed" }
+    val state = if (hasFailed) "failed" else "uncertain"
+    val primary = broken
+        .filter { !hasFailed || it.state == "failed" }
+        .maxByOrNull { maxOf(it.sentAt, it.createdAt) }
+        ?: broken.maxBy { maxOf(it.sentAt, it.createdAt) }
+    val at = broken.maxOf { maxOf(it.sentAt, it.createdAt) }
+    val label = when {
+        hasFailed && broken.size > 1 -> "${broken.size} 条发送失败"
+        hasFailed -> "发送失败"
+        broken.size > 1 -> "${broken.size} 条待确认"
+        else -> "发送待确认"
+    }
+    val reason = visibleQueuedInstructionReason(primary.state, primary.reason)
+    val preview = queuedInstructionDisplay(primary).trim()
+    val detail = when {
+        !reason.isNullOrBlank() -> reason
+        preview.isNotBlank() -> preview
+        hasFailed -> "消息未发送成功，请点进查看"
+        else -> "发送结果未确认，请点进查看"
+    }
+    return ThreadSendFailure(state = state, label = label, detail = detail, at = at, count = broken.size)
+}
+
+/** Use the same inline-delivery rules as the chat without changing the computer's execution state. */
+internal fun latestInlineSendAt(
+    instructions: List<QueuedInstruction>, backend: String, status: String, now: Long,
+): Long? = instructions.asSequence()
+    .filter { it.origin == "mobile" && (it.sentAt > 0 || it.state == "sending") && !it.queueRequested }
+    .filter { outboundBubbleStatus(it) == "sending" && !showInstructionInQueue(it, now, backend, status) }
+    .maxOfOrNull { it.sentAt.takeIf { time -> time > 0 } ?: it.createdAt }
+
 private fun isFiledBehindTurn(item: QueuedInstruction) =
     item.blocking && item.state in setOf("pending", "dispatching", "desktop_queued")
 
@@ -1293,21 +1450,35 @@ fun isSettlingInQueue(item: QueuedInstruction, now: Long): Boolean =
  */
 fun mergeQueuedInstruction(existing: QueuedInstruction, incoming: QueuedInstruction): QueuedInstruction {
     val confirmed = incoming.state in setOf("started", "steered")
-    val received = if (confirmed) incoming.copy(blocking = false, reason = null) else incoming
+    val received = if (confirmed) incoming.copy(blocking = false, reason = null) else if (
+        existing.id == incoming.id && existing.connectorReportedFailure && incoming.state == "failed"
+    ) incoming.copy(connectorReportedFailure = true) else incoming
     if (existing.id != incoming.id) return received
     val queueRequested = existing.queueRequested || incoming.queueRequested
     // A request is sent once. A late timeout/failure cannot undo its own
     // confirmed receipt, even if a retry produced a larger state version.
-    if (existing.state in setOf("started", "steered") && incoming.state in setOf("pending", "sending", "dispatching", "desktop_queued", "uncertain", "failed")) return existing.copy(blocking = false, reason = null, queueRequested = queueRequested)
+    if (existing.state in setOf("started", "steered") && incoming.state in setOf("pending", "sending", "dispatching", "desktop_queued", "uncertain", "failed")) {
+        return existing.copy(
+            blocking = false,
+            reason = null,
+            queueRequested = queueRequested,
+            attachments = mergeAttachments(incoming.attachments, existing.attachments),
+        )
+    }
     val existingRank = queuedStateRank(existing.state)
     val incomingRank = queuedStateRank(incoming.state)
-    if (!confirmed && incoming.stateVersion > 0L && existing.stateVersion > incoming.stateVersion) return existing.copy(queueRequested = queueRequested)
+    if (!confirmed && incoming.stateVersion > 0L && existing.stateVersion > incoming.stateVersion) {
+        return existing.copy(
+            queueRequested = queueRequested,
+            attachments = mergeAttachments(incoming.attachments, existing.attachments),
+        )
+    }
     if (!confirmed && existingRank > incomingRank && incoming.stateVersion <= existing.stateVersion) {
         return existing.copy(
             queueRequested = queueRequested,
             reason = existing.reason ?: incoming.reason,
             startedAt = existing.startedAt ?: incoming.startedAt,
-            attachments = if (existing.attachments.isNotEmpty()) existing.attachments else incoming.attachments,
+            attachments = if (existing.attachments.isNotEmpty()) mergeAttachments(incoming.attachments, existing.attachments) else incoming.attachments,
         )
     }
     // A direct ACK can arrive after the phone's watchdog, without a new
@@ -1329,11 +1500,15 @@ fun mergeQueuedInstruction(existing: QueuedInstruction, incoming: QueuedInstruct
  */
 private fun mergeAttachments(existing: List<QueuedAttachment>, incoming: List<QueuedAttachment>): List<QueuedAttachment> {
     if (incoming.isEmpty()) return existing
+    val remaining = existing.toMutableList()
     return incoming.map { attachment ->
-        if (attachment.localUri != null) attachment
-        else attachment.copy(localUri = existing.firstOrNull { old ->
-            (attachment.attachmentId != null && old.attachmentId == attachment.attachmentId) || old.name == attachment.name
-        }?.localUri)
+        val match = remaining.firstOrNull { attachment.attachmentId != null && it.attachmentId == attachment.attachmentId }
+            ?: remaining.firstOrNull {
+                (attachment.attachmentId == null || it.attachmentId == null) && it.name == attachment.name &&
+                    (attachment.size == 0L || it.size == 0L || it.size == attachment.size)
+            }
+        if (match != null) remaining.remove(match)
+        if (attachment.localUri != null || match?.localUri == null) attachment else attachment.copy(localUri = match.localUri)
     }
 }
 
@@ -1361,11 +1536,16 @@ fun mergeTransientUserInstructions(
     // "发送中" bubble. `uncertain`/`failed` always stay in the bottom queue
     // panel regardless of `blocking`, since they need their retry/confirm
     // affordances there.
-    val transient = instructions.filter { !showInstructionInQueue(it, now, backend, threadStatus) && it.state !in setOf("completed", "cancelled") && !isQueuedInstructionDelivered(it, history) }
+    val transient = instructions.filter { !showInstructionInQueue(it, now, backend, threadStatus) && it.state !in setOf("completed", "cancelled") && !isQueuedInstructionDelivered(it, history, now) }
         .mapIndexed { index, item ->
             HistoryItem(
                 id = "outbound:${item.id}",
-                order = (item.startedAt ?: item.createdAt) * 1000 + index,
+                // Right after the last history row known when it was sent, so the
+                // replies that come later sort below it. A send-time order sorts
+                // after every row of a backend whose order is a line number
+                // (Claude): a long turn whose own copy of the message is above
+                // the loaded page left "修复吧" below its own answer (2026-11-27).
+                order = item.historyAfterOrder ?: ((item.startedAt ?: item.createdAt) * 1000 + index),
                 type = "userMessage",
                 text = if (isPictureOnlyText(item.text) && outboundLocalImages(item).isNotEmpty()) "" else outboundBubbleText(item),
                 status = outboundBubbleStatus(item),
@@ -1374,7 +1554,12 @@ fun mergeTransientUserInstructions(
                 createdAt = item.startedAt ?: item.createdAt,
             )
     }
-    return (history + transient).sortedBy { it.order }
+    // A sent bubble goes after the history row it follows (same order), in send order.
+    val sendIndex = transient.withIndex().associate { (index, item) -> item.id to index }
+    // An explicit queue event can arrive in an older history snapshot too.
+    // A delivered userMessage stays visible even if it has the same wording.
+    return (history.filterNot { it.type == "queuedInstruction" } + transient)
+        .sortedWith(compareBy<HistoryItem>({ it.order }, { if (it.id.startsWith("outbound:")) 1 else 0 }, { sendIndex[it.id] ?: 0 }))
 }
 
 /**
@@ -1421,8 +1606,27 @@ fun queuedInstructionHistoryBoundary(threadId: String, history: List<HistoryItem
     return if (!syncing && !state.loading && !state.hasMore && state.loadedPages > 0 && state.error == null) -1L else null
 }
 
-fun isQueuedInstructionDelivered(item: QueuedInstruction, history: List<HistoryItem>): Boolean {
+/** A started message older than this whose history row lies above the loaded page is retired. */
+const val CONFIRMED_OUTBOUND_MAX_AGE_MS = 5 * 60_000L
+private const val CONFIRMED_OUTBOUND_PAGE_MARGIN_MS = 2 * 60_000L
+
+/**
+ * The computer confirmed this message started long ago, and every loaded
+ * history row is clearly newer, so its own row is in older, unloaded history.
+ * Matching only the loaded page left such a bubble for good, sorted below
+ * everything as if unanswered (2026-11-19: "用中文" sent the night before).
+ */
+private fun confirmedAboveLoadedHistory(item: QueuedInstruction, history: List<HistoryItem>, now: Long): Boolean {
+    if (item.state !in setOf("started", "steered")) return false
+    val confirmedAt = item.startedAt ?: item.createdAt
+    if (confirmedAt <= 0L || now - confirmedAt < CONFIRMED_OUTBOUND_MAX_AGE_MS) return false
+    val oldest = history.asSequence().filterNot { it.id.startsWith("outbound:") }.mapNotNull(::historyItemTimestamp).minOrNull() ?: return false
+    return oldest > confirmedAt + CONFIRMED_OUTBOUND_PAGE_MARGIN_MS
+}
+
+fun isQueuedInstructionDelivered(item: QueuedInstruction, history: List<HistoryItem>, now: Long = System.currentTimeMillis()): Boolean {
     if (item.state !in setOf("pending", "sending", "dispatching", "desktop_queued", "uncertain", "started", "steered")) return false
+    if (confirmedAboveLoadedHistory(item, history, now)) return true
     val text = normalizeInstructionText(item.text)
     val attachmentNames = item.attachments.map { normalizeInstructionText(it.name) }
         .filter { it.isNotBlank() }
@@ -1560,14 +1764,18 @@ fun retireLongAbsentBusyStatuses(
     snapshotAt: Long,
     lastEventAt: Map<String, Long>,
     graceMs: Long = LIVE_ABSENCE_RETIRE_MS,
+    scopeIds: Set<String>? = null,
 ): Set<String> {
-    absentSince.keys.retainAll { it in current && it !in active }
+    absentSince.keys.retainAll { id ->
+        if (scopeIds != null && id !in scopeIds) true
+        else id in current && id !in active
+    }
     if (snapshotAt <= 0L) return emptySet()
     val retire = mutableSetOf<String>()
     current.forEach { (threadId, status) ->
         // A question nobody answers here may be answered on the computer; its
         // status frame can be missed like an end event.
-        if (threadId in active || !(isTurnBusyStatus(status) || isCompactingThreadStatus(status) || isNeedsReplyStatus(status))) return@forEach
+        if (threadId in active || !(isTurnBusyStatus(status) || isBackgroundTaskStatus(status) || isCompactingThreadStatus(status) || isNeedsReplyStatus(status))) return@forEach
         // A snapshot taken before the task's last event says nothing about it.
         if (snapshotAt < (lastEventAt[threadId] ?: 0L)) return@forEach
         val since = absentSince.getOrPut(threadId) { snapshotAt }
@@ -1616,6 +1824,7 @@ data class CapabilityState(
     val collaborationModes: List<String> = emptyList(),
     // Codex's sandbox cannot start this computer's (Store) PowerShell: only full access runs commands.
     val codexSandboxBlocked: Boolean = false,
+    val questionSkip: Boolean = false,
     /** The model Codex uses when a task leaves it at "默认". */
     val defaultModel: String? = null,
     /** Each model's own reasoning effort when none is chosen. */
@@ -1755,7 +1964,11 @@ fun computerPathFromLink(link: String, cwd: String): String? {
 }
 
 /** A computer file the user asked to open: awaiting confirmation, loading, or failed. */
-data class ComputerFileLoad(val path: String, val confirmed: Boolean, val received: Long = 0, val total: Long = 0, val error: String? = null, val bytesPerSecond: Long = 0, val threadId: String? = null, val force: Boolean = false, val legacyFile: java.io.File? = null)
+data class ComputerFileLoad(val path: String, val confirmed: Boolean, val received: Long = 0, val total: Long = 0, val error: String? = null, val bytesPerSecond: Long = 0, val threadId: String? = null, val force: Boolean = false, val legacyFile: java.io.File? = null,
+    /** Playing the computer's small copy of a video ([path] is still the original). */
+    val preview: Boolean = false,
+    /** The computer is still making that copy (0..1). */
+    val preparing: Float? = null)
 
 /** A computer file already fetched to the phone, shown in the in-app viewer. */
 data class ComputerFileView(val path: String, val file: java.io.File, val threadId: String? = null)
@@ -1764,7 +1977,7 @@ data class ComputerFileView(val path: String, val file: java.io.File, val thread
 data class FetchedFile(val file: java.io.File, val path: String, val fetchedAt: Long, val threadId: String? = null, val legacy: Boolean = false)
 
 /** How the in-app viewer shows a fetched file. */
-enum class ComputerFileKind { MARKDOWN, HTML, TEXT, IMAGE, VIDEO, AUDIO, PDF, OTHER }
+enum class ComputerFileKind { MARKDOWN, HTML, TEXT, IMAGE, VIDEO, AUDIO, PDF, SPREADSHEET, OTHER }
 
 private val VIEWER_TEXT_EXTENSIONS = setOf("txt", "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf",
     "xml", "css", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "kt", "kts", "java", "rs", "go", "c", "h", "cpp", "hpp",
@@ -1772,6 +1985,7 @@ private val VIEWER_TEXT_EXTENSIONS = setOf("txt", "log", "csv", "tsv", "json", "
 private val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp")
 private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "oga", "3ga")
 private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "svg")
+private val SPREADSHEET_EXTENSIONS = setOf("xlsx", "xlsm")
 
 fun computerFileKind(name: String): ComputerFileKind = when (name.substringAfterLast('.', "").lowercase()) {
     "md", "markdown" -> ComputerFileKind.MARKDOWN
@@ -1781,6 +1995,7 @@ fun computerFileKind(name: String): ComputerFileKind = when (name.substringAfter
     in VIDEO_EXTENSIONS -> ComputerFileKind.VIDEO
     in AUDIO_EXTENSIONS -> ComputerFileKind.AUDIO
     "pdf" -> ComputerFileKind.PDF
+    in SPREADSHEET_EXTENSIONS -> ComputerFileKind.SPREADSHEET
     else -> ComputerFileKind.OTHER
 }
 
@@ -1811,9 +2026,13 @@ fun fixCjkEmphasis(markdown: String): String {
     if (!markdown.contains("**")) return markdown
     var fence: String? = null
     return markdown.split('\n').joinToString("\n") { line ->
-        val marker = Regex("^\\s{0,3}(`{3,}|~{3,})").find(line)?.groupValues?.get(1)
+        val marker = ANY_FENCE_MARKER.find(line)?.groupValues?.get(1)
         when {
-            fence != null -> { if (marker != null && marker[0] == fence!![0] && marker.length >= fence!!.length) fence = null; line }
+            fence != null -> {
+                val close = ANY_FENCE_CLOSE.find(line)?.groupValues?.get(1)
+                if (close != null && close[0] == fence!![0] && close.length >= fence!!.length) fence = null
+                line
+            }
             marker != null -> { fence = marker; line }
             else -> fixEmphasisLine(line)
         }
@@ -1821,13 +2040,18 @@ fun fixCjkEmphasis(markdown: String): String {
 }
 
 private fun fixEmphasisLine(line: String): String {
-    // Star pairs outside inline code, in order.
+    // Star pairs outside inline code, in order. Match CommonMark backtick runs.
     val stars = mutableListOf<Int>()
-    var i = 0; var inCode = false
+    var i = 0
     while (i < line.length) {
         when {
-            line[i] == '`' -> { inCode = !inCode; i++ }
-            !inCode && line.startsWith("**", i) && !line.startsWith("***", i) && (i == 0 || line[i - 1] != '*') -> { stars += i; i += 2 }
+            line[i] == '`' -> {
+                var ticks = 0
+                while (i + ticks < line.length && line[i + ticks] == '`') ticks++
+                val close = findClosingBackticks(line, i + ticks, ticks)
+                i = if (close >= 0) close + ticks else i + ticks
+            }
+            line.startsWith("**", i) && !line.startsWith("***", i) && (i == 0 || line[i - 1] != '*') -> { stars += i; i += 2 }
             else -> i++
         }
     }
@@ -1851,7 +2075,27 @@ private fun fixEmphasisLine(line: String): String {
     return out.toString()
 }
 
-private val CODE_SPAN_PATH =Regex("(?<![\\[`])`([A-Za-z]:[\\\\/][^`\\n]*\\.[A-Za-z0-9]{1,8}(?::\\d+){0,2})`(?![`\\]])")
+// The phone cannot stat the computer's filesystem while rendering chat history.
+private val chatSpecialFileNames = setOf(
+    "readme", "license", "licence", "copying", "notice", "changelog", "authors", "contributing",
+    "makefile", "gnumakefile", "dockerfile", "containerfile", "jenkinsfile", "gemfile", "rakefile", "procfile",
+    ".gitignore", ".gitattributes", ".gitmodules", ".gitkeep", ".editorconfig", ".env", ".npmrc", ".nvmrc", ".dockerignore",
+)
+private val chatDirectoryBundleSuffixes = setOf("app", "xcodeproj", "xcworkspace")
+private val chatFileSuffix = Regex("[a-z0-9]{1,16}", RegexOption.IGNORE_CASE)
+private val chatFileLineMarker = Regex("(?::\\d+){1,2}$|#L\\d+(?:-L?\\d+)?$", RegexOption.IGNORE_CASE)
+
+internal fun isChatFileTarget(reference: String): Boolean {
+    val decoded = runCatching { java.net.URLDecoder.decode(reference.replace("+", "%2B"), "UTF-8") }.getOrDefault(reference)
+    val name = decoded.replace(chatFileLineMarker, "").substringAfterLast('/').substringAfterLast('\\')
+    if (name.lowercase() in chatSpecialFileNames) return true
+    val dot = name.lastIndexOf('.')
+    if (dot <= 0) return false
+    val suffix = name.substring(dot + 1).lowercase()
+    return suffix !in chatDirectoryBundleSuffixes && chatFileSuffix.matches(suffix) && suffix.any { it.isLetter() }
+}
+
+private val CODE_SPAN_PATH = Regex("(?<![\\[`])`([A-Za-z]:[\\\\/][^`\\n]+)`(?![`\\]])")
 
 /**
  * Agents usually write computer paths as inline code (`I:\a\b.mp4`), which
@@ -1862,13 +2106,18 @@ fun linkifyComputerPaths(markdown: String): String {
     if (!markdown.contains('`')) return markdown
     var fence: String? = null
     return markdown.split('\n').joinToString("\n") { line ->
-        val marker = Regex("^\\s{0,3}(`{3,}|~{3,})").find(line)?.groupValues?.get(1)
+        val marker = ANY_FENCE_MARKER.find(line)?.groupValues?.get(1)
         when {
-            fence != null -> { if (marker != null && marker[0] == fence!![0] && marker.length >= fence!!.length) fence = null; line }
+            fence != null -> {
+                val close = ANY_FENCE_CLOSE.find(line)?.groupValues?.get(1)
+                if (close != null && close[0] == fence!![0] && close.length >= fence!!.length) fence = null
+                line
+            }
             marker != null -> { fence = marker; line }
             else -> CODE_SPAN_PATH.replace(line) { match ->
                 val path = match.groupValues[1]
-                val url = computerFileUrl(path.replace(Regex("(?::\\d+){1,2}$"), ""))
+                if (!isChatFileTarget(path)) return@replace match.value
+                val url = computerFileUrl(path.replace(chatFileLineMarker, ""))
                 // Every ASCII punctuation escaped, so the text shows the path as
                 // written: inside link text the renderer read `~1\CREDEN~` as
                 // strikethrough and `\.` as an escape (seen: "CLAUDE1", "KH.codex").
@@ -1880,6 +2129,283 @@ fun linkifyComputerPaths(markdown: String): String {
 
 private fun escapeLinkText(text: String) = text.replace(Regex("[!-/:-@\\[-`{-~]")) { "\\" + it.value }
 
+private fun formatMarkdownLinkDestination(url: String): String =
+    url.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+
+private val PURE_WEB_URL = Regex("""^https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$""", RegexOption.IGNORE_CASE)
+private val REF_LINK_DEF = Regex("""^\s{0,3}\[[^\]]+\]:\s*""")
+private val ANY_FENCE_MARKER = Regex("""^\s*(?:>\s*)*(`{3,}|~{3,})""")
+private val ANY_FENCE_CLOSE = Regex("""^\s*(?:>\s*)*(`{3,}|~{3,})\s*$""")
+private val INDENTED_LIST_LINE = Regex("""^\s{4,}(?:[-*+]|\d+[.)])\s""")
+
+private fun isAsciiUrlChar(c: Char): Boolean =
+    c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "-._~:/?#@!$&'()*+,;=%"
+
+private fun isValidWebUrl(url: String): Boolean {
+    val schemeEnd = url.indexOf("://")
+    if (schemeEnd < 0) return false
+    val rest = url.substring(schemeEnd + 3)
+    val hostPort = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (hostPort.isEmpty()) return false
+    if (hostPort.startsWith('[')) {
+        val close = hostPort.indexOf(']')
+        return close > 1 && hostPort.substring(1, close).contains(':')
+    }
+    val host = hostPort.substringBefore(':')
+    return host.equals("localhost", ignoreCase = true) || (host.contains('.') && host.length >= 3)
+}
+
+private fun trimBareWebUrl(raw: String, leadingChar: Char? = null): String {
+    var end = raw.length
+    while (end > 0) {
+        val last = raw[end - 1]
+        when {
+            last in ".,;:!?'\"`*~" -> end--
+            last == '_' && leadingChar == '_' -> end--
+            last == ')' -> {
+                val slice = raw.substring(0, end)
+                if (slice.count { it == ')' } > slice.count { it == '(' }) end-- else break
+            }
+            last == ']' -> {
+                val slice = raw.substring(0, end)
+                if (slice.count { it == ']' } > slice.count { it == '[' }) end-- else break
+            }
+            else -> break
+        }
+    }
+    return raw.substring(0, end)
+}
+
+/**
+ * `org.intellij.markdown`'s GFM autolink lexer runs before inline code parsing
+ * and only stops at whitespace, so `` `https://example.com/`（说明） `` or
+ * `https://example.com/（说明）` swallows the closing backtick and trailing CJK
+ * text into one broken link. Normalize single-URL code spans and bare HTTP(S)
+ * URLs into explicit Markdown links bounded strictly to ASCII RFC-3986 URL
+ * characters while leaving fenced code blocks and existing links untouched.
+ */
+fun linkifyWebUrls(markdown: String): String {
+    if (!markdown.contains("http://", ignoreCase = true) &&
+        !markdown.contains("https://", ignoreCase = true) &&
+        !markdown.contains("www.", ignoreCase = true)
+    ) {
+        return markdown
+    }
+    var fence: String? = null
+    var prevBlankOrIndentedCode = true
+    return markdown.split('\n').joinToString("\n") { line ->
+        val marker = ANY_FENCE_MARKER.find(line)?.groupValues?.get(1)
+        when {
+            fence != null -> {
+                val close = ANY_FENCE_CLOSE.find(line)?.groupValues?.get(1)
+                if (close != null && close[0] == fence!![0] && close.length >= fence!!.length) fence = null
+                prevBlankOrIndentedCode = false
+                line
+            }
+            marker != null -> {
+                fence = marker
+                prevBlankOrIndentedCode = false
+                line
+            }
+            line.isBlank() -> {
+                prevBlankOrIndentedCode = true
+                line
+            }
+            prevBlankOrIndentedCode && (line.startsWith("    ") || line.startsWith("\t")) && !INDENTED_LIST_LINE.containsMatchIn(line) -> {
+                // CommonMark 4-space indented code block: never rewrite URLs inside it.
+                line
+            }
+            REF_LINK_DEF.containsMatchIn(line) -> {
+                prevBlankOrIndentedCode = false
+                line
+            }
+            !line.contains("http://", ignoreCase = true) &&
+                !line.contains("https://", ignoreCase = true) &&
+                !line.contains("www.", ignoreCase = true) -> {
+                prevBlankOrIndentedCode = false
+                line
+            }
+            else -> {
+                prevBlankOrIndentedCode = false
+                linkifyWebUrlsLine(line)
+            }
+        }
+    }
+}
+
+private fun isValidWwwUrl(url: String): Boolean {
+    if (!url.startsWith("www.", ignoreCase = true)) return false
+    val hostPort = url.substringBefore('/').substringBefore('?').substringBefore('#')
+    val host = hostPort.substringBefore(':')
+    return host.count { it == '.' } >= 2 && !host.endsWith('.') && host.length >= 7
+}
+
+private fun linkifyWebUrlsLine(line: String): String {
+    val out = StringBuilder(line.length + 32)
+    var i = 0
+    while (i < line.length) {
+        val c = line[i]
+        // 1. Preserve existing Markdown links/images `[...](...)` and `![...](...)`.
+        if (c == '[' || (c == '!' && i + 1 < line.length && line[i + 1] == '[')) {
+            val linkEnd = findInlineLinkEnd(line, if (c == '!') i + 1 else i)
+            if (linkEnd > i) {
+                out.append(line, i, linkEnd)
+                i = linkEnd
+                continue
+            }
+        }
+        // 2. Preserve angle-bracket autolinks `<https://...>` and HTML tags `<...>`.
+        if (c == '<') {
+            val gt = line.indexOf('>', i + 1)
+            if (gt > i + 1) {
+                val inner = line.substring(i + 1, gt)
+                if (inner.startsWith("http://", true) || inner.startsWith("https://", true) ||
+                    inner.matches(Regex("""^/?[A-Za-z][A-Za-z0-9\-]*(?:\s.*)?$"""))
+                ) {
+                    out.append(line, i, gt + 1)
+                    i = gt + 1
+                    continue
+                }
+            }
+        }
+        // 3. Inline code spans: convert pure single-URL code spans (`https://...`) into clean clickable links.
+        // For multi-token code spans containing a URL right before the closing backtick (e.g.
+        // `` `curl https://...`（测试） ``), pad both sides with one space so CommonMark strips the pair
+        // identically while preventing GFM_AUTOLINK from swallowing the closing backtick.
+        if (c == '`') {
+            var ticks = 0
+            while (i + ticks < line.length && line[i + ticks] == '`') ticks++
+            val close = findClosingBackticks(line, i + ticks, ticks)
+            if (close >= 0) {
+                val inner = line.substring(i + ticks, close)
+                val trimmed = inner.trim()
+                if (ticks == 1 && PURE_WEB_URL.matches(trimmed) && isValidWebUrl(trimmed)) {
+                    val clean = trimBareWebUrl(trimmed)
+                    if (clean == trimmed) {
+                        out.append('[').append(escapeLinkText(clean)).append("](")
+                            .append(formatMarkdownLinkDestination(clean)).append(')')
+                        i = close + ticks
+                        continue
+                    }
+                }
+                val hasAutolinkPrefix = inner.contains("http://", true) || inner.contains("https://", true) || inner.contains("www.", true)
+                if (hasAutolinkPrefix && inner.isNotEmpty() && !inner.last().isWhitespace()) {
+                    val delim = "`".repeat(ticks)
+                    out.append(delim).append(' ').append(inner).append(' ').append(delim)
+                } else {
+                    out.append(line, i, close + ticks)
+                }
+                i = close + ticks
+                continue
+            }
+        }
+        // 4. Bare http://, https://, or www. URLs outside code spans/links.
+        val isHttps = line.startsWith("https://", i, ignoreCase = true)
+        val isHttp = !isHttps && line.startsWith("http://", i, ignoreCase = true)
+        val isWww = !isHttps && !isHttp && line.startsWith("www.", i, ignoreCase = true)
+        val validBoundary = when {
+            isHttps || isHttp -> i == 0 || !line[i - 1].let { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' }
+            isWww -> i == 0 || !line[i - 1].let { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in ".-_/" }
+            else -> false
+        }
+        if ((isHttps || isHttp || isWww) && validBoundary) {
+            var end = i + when {
+                isHttps -> 8
+                isHttp -> 7
+                else -> 4
+            }
+            // Allow bracketed IPv6 host literals right after `://[...]` without
+            // letting `[` or `]` break reference links `[url][1]` or citations `url[1]`.
+            if ((isHttps || isHttp) && end < line.length && line[end] == '[') {
+                val close = line.indexOf(']', end + 1)
+                if (close > end + 1 && line.substring(end + 1, close).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                    end = close + 1
+                }
+            }
+            while (end < line.length && isAsciiUrlChar(line[end])) end++
+            val leading = if (i > 0) line[i - 1] else null
+            val clean = trimBareWebUrl(line.substring(i, end), leading)
+            if ((isHttps || isHttp) && isValidWebUrl(clean)) {
+                out.append('[').append(escapeLinkText(clean)).append("](")
+                    .append(formatMarkdownLinkDestination(clean)).append(')')
+                i += clean.length
+                continue
+            } else if (isWww && isValidWwwUrl(clean)) {
+                out.append('[').append(escapeLinkText(clean)).append("](https://")
+                    .append(formatMarkdownLinkDestination(clean)).append(')')
+                i += clean.length
+                continue
+            }
+        }
+        out.append(c)
+        i++
+    }
+    return out.toString()
+}
+
+private fun findClosingBackticks(line: String, start: Int, count: Int): Int {
+    var i = start
+    while (i < line.length) {
+        if (line[i] == '`') {
+            var run = 0
+            while (i + run < line.length && line[i + run] == '`') run++
+            if (run == count) return i
+            i += run
+        } else {
+            i++
+        }
+    }
+    return -1
+}
+
+private fun findInlineLinkEnd(line: String, openBracket: Int): Int {
+    var i = openBracket + 1
+    var bracketDepth = 1
+    while (i < line.length && bracketDepth > 0) {
+        when (line[i]) {
+            '\\' -> i += 2
+            '`' -> {
+                var ticks = 0
+                while (i + ticks < line.length && line[i + ticks] == '`') ticks++
+                val close = findClosingBackticks(line, i + ticks, ticks)
+                i = if (close >= 0) close + ticks else i + ticks
+            }
+            '[' -> { bracketDepth++; i++ }
+            ']' -> { bracketDepth--; i++ }
+            else -> i++
+        }
+    }
+    if (bracketDepth != 0 || i >= line.length) return -1
+    // Reference-style link: `[text][ref]` or `[text][]`.
+    if (line[i] == '[') {
+        i++
+        while (i < line.length) {
+            when (line[i]) {
+                '\\' -> i += 2
+                ']' -> return i + 1
+                '[' -> return -1
+                else -> i++
+            }
+        }
+        return -1
+    }
+    if (line[i] != '(') return -1
+    i++ // skip '('
+    var parenDepth = 1
+    var inAngles = false
+    while (i < line.length && parenDepth > 0) {
+        when (line[i]) {
+            '\\' -> i += 2
+            '<' -> { inAngles = true; i++ }
+            '>' -> { inAngles = false; i++ }
+            '(' -> { if (!inAngles) parenDepth++; i++ }
+            ')' -> { if (!inAngles) parenDepth--; i++ }
+            else -> i++
+        }
+    }
+    return if (parenDepth == 0) i else -1
+}
+
 /** A file:/// URL for a Windows path that the markdown parser keeps whole (no spaces, no backslashes). */
 fun computerFileUrl(path: String): String = "file:///" + path.replace('\\', '/').split('/').joinToString("/") { part ->
     if (Regex("^[A-Za-z]:$").matches(part)) part
@@ -1887,7 +2413,9 @@ fun computerFileUrl(path: String): String = "file:///" + path.replace('\\', '/')
 }
 
 // [text](<I:\a\b.apk>), [text](I:\a\b.apk) or [text](file:///I:/a/b.apk); not an image.
-private val LOCAL_LINK = Regex("(?<!!)\\[([^\\]\\n]+)\\]\\(\\s*(<[^>\\n]+>|[^)\\s]+)\\s*\\)")
+// Skip literal examples in code spans when handling Markdown links on the same line.
+private val LOCAL_LINK_OR_CODE = Regex("(?<!`)(`+)(?!`)[^\\n]*?(?<!`)\\1(?!`)|(?<!!)\\[([^\\]\\n]+)\\]\\(\\s*(<[^>\\n]+>|[^)\\s]+)\\s*\\)")
+private val linkScheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 private val ABSOLUTE_LOCAL = Regex("^(?:file:/*)?/?[A-Za-z]:[\\\\/]", RegexOption.IGNORE_CASE)
 private val FENCE_MARKER = Regex("^\\s{0,3}(`{3,}|~{3,})")
 
@@ -1901,7 +2429,7 @@ private val FENCE_MARKER = Regex("^\\s{0,3}(`{3,}|~{3,})")
  * code block itself cannot be tapped.
  */
 fun linkifyLocalFileLinks(markdown: String): String {
-    if (!markdown.contains(":\\") && !markdown.contains(":/")) return markdown
+    if (!markdown.contains("](") && !markdown.contains(":\\") && !markdown.contains(":/")) return markdown
     val out = StringBuilder(); var fence: String? = null; val block = mutableListOf<String>()
     for (line in markdown.split('\n')) {
         val marker = FENCE_MARKER.find(line)?.groupValues?.get(1)
@@ -1910,17 +2438,22 @@ fun linkifyLocalFileLinks(markdown: String): String {
             if (marker != null && marker[0] == fence[0] && marker.length >= fence.length) {
                 fence = null
                 val only = block.filter { it.isNotBlank() }.singleOrNull()?.trim()
-                val path = only?.takeIf { ABSOLUTE_LOCAL.containsMatchIn(it) }?.let { computerPathFromLink(it, "") }
+                val path = only?.takeIf { ABSOLUTE_LOCAL.containsMatchIn(it) && isChatFileTarget(it) }?.let { computerPathFromLink(it, "") }
                 // A paragraph of its own: text right after the block must not join it.
-                if (path != null && computerFileName(path).contains('.')) out.append("[在手机上取回 ${escapeLinkText(computerFileName(path))}](${computerFileUrl(path)})\n\n")
+                if (path != null) out.append("[在手机上取回 ${escapeLinkText(computerFileName(path))}](${computerFileUrl(path)})\n\n")
             } else block.add(line)
             continue
         }
         if (marker != null) { fence = marker; block.clear(); out.append(line).append('\n'); continue }
-        out.append(LOCAL_LINK.replace(line) { match ->
-            val target = match.groupValues[2].removePrefix("<").removeSuffix(">").trim()
-            val path = if (ABSOLUTE_LOCAL.containsMatchIn(target)) computerPathFromLink(target, "") else null
-            if (path == null) match.value else "[${match.groupValues[1]}](${computerFileUrl(path)})"
+        out.append(LOCAL_LINK_OR_CODE.replace(line) { match ->
+            if (match.groups[1] != null) return@replace match.value
+            val label = match.groupValues[2]
+            val target = match.groupValues[3].removePrefix("<").removeSuffix(">").trim()
+            val absolute = ABSOLUTE_LOCAL.containsMatchIn(target)
+            if (!absolute && (linkScheme.containsMatchIn(target) || target.startsWith('#') || target.startsWith("//") || sessionLinkId(target) != null)) return@replace match.value
+            if (!isChatFileTarget(target)) return@replace label
+            val path = if (absolute) computerPathFromLink(target, "") else null
+            if (path == null) match.value else "[$label](${computerFileUrl(path)})"
         }).append('\n')
     }
     return out.dropLast(1).toString()
@@ -1939,16 +2472,50 @@ private val markdownImagePattern = Regex("""!\[([^\]]*)]\(([^)\s]+)(?:\s+"[^"]*"
  */
 fun compactLocalMarkdownImages(markdown: String): String {
     if (!markdown.contains("![")) return markdown
-    return markdownImagePattern.replace(markdown) { match ->
-        val url = match.groupValues[2]
-        val remote = url.startsWith("http://", true) || url.startsWith("https://", true) ||
-            url.startsWith("data:", true) || url.startsWith("content:", true)
-        if (remote) match.value
-        else {
-            val alt = match.groupValues[1].ifBlank { "图片" }.replace("[", "\\[").replace("]", "\\]")
-            "[🖼 $alt]($url)"
+    var fence: String? = null
+    return markdown.split('\n').joinToString("\n") { line ->
+        val marker = ANY_FENCE_MARKER.find(line)?.groupValues?.get(1)
+        when {
+            fence != null -> {
+                val close = ANY_FENCE_CLOSE.find(line)?.groupValues?.get(1)
+                if (close != null && close[0] == fence!![0] && close.length >= fence!!.length) fence = null
+                line
+            }
+            marker != null -> { fence = marker; line }
+            !line.contains("![") -> line
+            else -> compactLocalMarkdownImagesLine(line)
         }
     }
+}
+
+private fun compactLocalMarkdownImagesLine(line: String): String {
+    val out = StringBuilder(line.length)
+    var i = 0
+    while (i < line.length) {
+        if (line[i] == '`') {
+            var ticks = 0
+            while (i + ticks < line.length && line[i + ticks] == '`') ticks++
+            val close = findClosingBackticks(line, i + ticks, ticks)
+            val end = if (close >= 0) close + ticks else i + ticks
+            out.append(line, i, end)
+            i = end
+            continue
+        }
+        val nextTick = line.indexOf('`', i).let { if (it < 0) line.length else it }
+        val chunk = line.substring(i, nextTick)
+        out.append(markdownImagePattern.replace(chunk) { match ->
+            val url = match.groupValues[2]
+            val remote = url.startsWith("http://", true) || url.startsWith("https://", true) ||
+                url.startsWith("data:", true) || url.startsWith("content:", true)
+            if (remote) match.value
+            else {
+                val alt = match.groupValues[1].ifBlank { "图片" }.replace("[", "\\[").replace("]", "\\]")
+                "[🖼 $alt]($url)"
+            }
+        })
+        i = nextTick
+    }
+    return out.toString()
 }
 
 private val markdownVideoLinkPattern = Regex(
@@ -2063,7 +2630,62 @@ const val RED_DOT_MS = 3 * 60 * 60 * 1000L
  * themselves) stay quiet, so the dots point at what is new; a session
  * waiting for you has its own badge.
  */
-fun wantsRedDot(thread: ThreadSummary, status: String, now: Long = System.currentTimeMillis()): Boolean =
-    !isWaitingThreadStatus(status) && !isRunningThreadStatus(status) &&
+fun wantsRedDot(
+    thread: ThreadSummary,
+    status: String,
+    now: Long = System.currentTimeMillis(),
+    muted: Boolean = false,
+): Boolean =
+    !muted && !isWaitingThreadStatus(status) && !isRunningThreadStatus(status) && !isBackgroundTaskStatus(status) &&
         (thread.unread || isFinishedUnseen(thread, status, now)) &&
         now - threadActivityTime(thread) in 0 until RED_DOT_MS
+
+const val ANTIGRAVITY_STANDALONE_PROJECT_ID = "outside-of-project"
+
+/** One project already configured in desktop Antigravity. */
+data class AntigravityProject(val id: String, val name: String, val cwd: String)
+
+/** One model entry with optional thinking effort choices for Antigravity new task. */
+data class AntigravityNewTaskModel(
+    val id: String,
+    val label: String,
+    val efforts: List<Pair<String, String>> = emptyList(),
+    val defaultEffort: String = "",
+)
+
+fun parseAntigravityProjects(result: org.json.JSONObject): List<AntigravityProject> {
+    val rows = result.optJSONArray("projects") ?: return emptyList()
+    return (0 until rows.length()).mapNotNull { index ->
+        val row = rows.optJSONObject(index) ?: return@mapNotNull null
+        val id = row.optString("id").trim().takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
+        val cwd = row.optString("cwd").trim().takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
+        val name = row.optString("name").trim().takeIf { it.isNotBlank() && it != "null" } ?: folderName(cwd)
+        AntigravityProject(id, name, cwd)
+    }.distinctBy { it.id.lowercase() }
+}
+
+fun parseAntigravityNewTaskModels(result: org.json.JSONObject): List<AntigravityNewTaskModel> {
+    val rows = result.optJSONArray("models") ?: return emptyList()
+    return (0 until rows.length()).mapNotNull { index ->
+        val row = rows.optJSONObject(index) ?: return@mapNotNull null
+        val id = row.optString("id").trim().takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
+        val label = row.optString("label").trim().takeIf { it.isNotBlank() && it != "null" } ?: id.removePrefix("antigravity/")
+        val efforts = row.optJSONArray("efforts")?.let { arr ->
+            (0 until arr.length()).mapNotNull { ei ->
+                val e = arr.optJSONObject(ei) ?: return@mapNotNull null
+                val eid = e.optString("id").trim().takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
+                val ename = e.optString("name").trim().takeIf { it.isNotBlank() && it != "null" } ?: eid
+                eid to ename
+            }
+        }.orEmpty()
+        val defaultEffort = row.optString("defaultEffort").trim().takeIf { it != "null" }.orEmpty()
+        AntigravityNewTaskModel(id, label, efforts, defaultEffort)
+    }.distinctBy { it.id }
+}
+
+fun antigravityProjectsFromThreads(threads: List<ThreadSummary>): List<AntigravityProject> = threads
+    .filter { backendTab(it.backend) == "antigravity" && it.cwd.isNotBlank() }
+    .sortedByDescending { it.updatedAt }
+    .map { it.cwd.trim() }
+    .distinctBy { it.lowercase().trimEnd('\\', '/') }
+    .map { cwd -> AntigravityProject(id = "", name = folderName(cwd), cwd = cwd) }

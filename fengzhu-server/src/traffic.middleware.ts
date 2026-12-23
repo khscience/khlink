@@ -6,7 +6,7 @@ import type { AccountAccessClaims } from './types'
 // phone reading a conversation, the connector mirroring it. Both directions
 // count. The account comes from the bearer token, which the route's guard has
 // verified by the time the response finishes.
-const COUNTED = /^\/api\/v2\/(history|events)(\/|\?|$)/
+const COUNTED = /^\/api\/v2\/(history|events)(\/|\?|$)/i
 
 /** History rows this large are counted apart: nearly always images. */
 export const LARGE_HISTORY_ROW_BYTES = 100 * 1024
@@ -17,12 +17,12 @@ export function trafficCategory(method: string | undefined, url: string): string
   const path = url.split('?')[0]
   const query = url.includes('?') ? url.slice(url.indexOf('?')) : ''
   const verb = method.toUpperCase() === 'GET' ? 'read' : method.toUpperCase() === 'PUT' ? 'upload' : method.toLowerCase()
-  if (/^\/api\/v2\/events(\/|$)/.test(path)) return `events.${verb}`
-  if (/^\/api\/v2\/history\/threads\/?$/.test(path)) return `history.threads.${verb}${verb === 'read' && /[?&]since=/.test(query) ? '.changes' : ''}`
-  if (/^\/api\/v2\/history\/threads\/[^/]+\/items\/?$/.test(path)) {
-    return `history.items.${verb}${verb === 'read' && /[?&]changedSince=/.test(query) ? '.changes' : ''}`
+  if (/^\/api\/v2\/events(\/|$)/i.test(path)) return `events.${verb}`
+  if (/^\/api\/v2\/history\/threads\/?$/i.test(path)) return `history.threads.${verb}${verb === 'read' && /[?&]since=/i.test(query) ? '.changes' : ''}`
+  if (/^\/api\/v2\/history\/threads\/[^/]+\/items\/?$/i.test(path)) {
+    return `history.items.${verb}${verb === 'read' && /[?&]changedSince=/i.test(query) ? '.changes' : ''}`
   }
-  const rest = path.replace(/^\/api\/v2\/history\/?/, '').split('/').filter(part => !/^[0-9a-f-]{16,}$|^local_|^hermes-/i.test(part)).slice(0, 2).join('.')
+  const rest = path.replace(/^\/api\/v2\/history\/?/i, '').split('/').filter(part => !/^[0-9a-f-]{16,}$|^local_|^hermes-/i.test(part)).slice(0, 2).join('.').toLowerCase()
   return `history.${rest || 'other'}.${verb}`
 }
 
@@ -51,7 +51,10 @@ export function createTrafficMiddleware(traffic: TrafficService) {
     res.on('finish', () => {
       const claims = (req as Request & { accountClaims?: AccountAccessClaims }).accountClaims
       if (!claims?.sub || res.statusCode >= 400) return
-      const received = Number(req.headers['content-length']) || 0
+      const headerBytes = Number(req.headers['content-length'])
+      const received = Number.isFinite(headerBytes) && headerBytes > 0
+        ? headerBytes
+        : req.body && typeof req.body === 'object' ? Buffer.byteLength(JSON.stringify(req.body)) : 0
       traffic.add(claims.sub, received + sent)
       traffic.addDevice(claims.sub, claims.deviceId, received, sent)
       // Split large rows (images) from the rest: uploads from the parsed body,

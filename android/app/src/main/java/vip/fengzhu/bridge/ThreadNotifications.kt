@@ -55,3 +55,17 @@ internal fun clearReadTerminalNotice(context: Context, threadId: String, threadT
         if (legacy != null) manager.cancel(id)
     }
 }
+
+/** Muting a conversation dismisses every active reminder for it (terminal, prompt, question). */
+internal fun clearAllThreadNotices(context: Context, threadId: String) {
+    if (threadId.isBlank()) return
+    runCatching {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val id = threadNoticeId(threadId)
+        synchronized(threadNoticeLock) {
+            manager.cancel(threadNoticeTag(threadId), id)
+        }
+        manager.cancel("codex-question:$threadId", id)
+        manager.cancel(id)
+    }
+}

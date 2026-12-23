@@ -64,6 +64,11 @@ test('verifies every uploaded asset digest and rejects missing or altered packag
   assets[0].digest = 'sha256:' + '0'.repeat(64);
   assert.throws(() => verifyReleaseAssets({ assets }, 'stage', fs, crypto), /digest differs/);
   assert.throws(() => verifyReleaseAssets({ assets: [] }, 'stage', { ...fs, readdirSync: () => [] }, crypto), /No release package/);
+  // A Mac-only release: its .dmg and .zip are the packages.
+  const mac = ['khLink-mac-0.3.4.dmg', 'khLink-mac-0.3.4-app.zip', 'update-manifest.json', 'update-manifest.sig', 'SHA256SUMS.txt'];
+  const macFs = { ...fs, readdirSync: () => mac, readFileSync: (file) => Buffer.from(require('node:path').basename(file)) };
+  const macAssets = mac.map((name) => ({ name, digest: 'sha256:' + crypto.createHash('sha256').update(Buffer.from(name)).digest('hex') }));
+  assert.equal(verifyReleaseAssets({ assets: macAssets }, 'stage', macFs, crypto), 5);
 });
 test('links into a release that never went out (a draft) are uploaded again', () => {
   const before = input();
@@ -74,4 +79,34 @@ test('links into a release that never went out (a draft) are uploaded again', ()
   const redone = planManifest(before, { repo, tag, fileSize: () => 1024, publishedTags: new Set(['older']) });
   assert.ok(redone.assets.some(a => a.asset === 'khLink-windows-0.1.27-x64-setup.exe'));
   assert.ok(redone.manifest.windowsDesktop.urls.includes(`https://github.com/${repo}/releases/download/${tag}/khLink-windows-0.1.27-x64-setup.exe`));
+});
+
+test('macOS: the small app update goes through the CDN, the large disk image through GitHub and the relay', () => {
+  const m = { macApp: { version: '0.3.0', url: `${relay}/khLink-mac-0.3.0-app.zip` }, macInstaller: { version: '0.3.0', url: `${relay}/khLink-mac-0.3.0.dmg` } };
+  const { manifest, assets } = planManifest(m, { repo, tag, fileSize: name => name.endsWith('.dmg') ? 64 * 1024 * 1024 : 800 * 1024 });
+  assert.deepEqual(assets.map(a => a.asset), ['khLink-mac-0.3.0-app.zip', 'khLink-mac-0.3.0.dmg']);
+  assert.match(manifest.macApp.urls[0], /^https:\/\/gcore\.jsdelivr\.net\/gh\/owner\/public-releases@v2026\.11\.01\.1-dist\/khLink-mac-0\.3\.0-app\.zip$/);
+  assert.deepEqual(manifest.macInstaller.urls, [`https://github.com/${repo}/releases/download/${tag}/khLink-mac-0.3.0.dmg`, manifest.macInstaller.url]);
+});
+
+test('unchanged entries drop stale draft GitHub and CDN URLs when publishedTags is provided', () => {
+  const before = input();
+  const publishedGit = `https://github.com/${repo}/releases/download/v2026.11.01/khLink-android-0.1.298.apk`;
+  const publishedCdn = `https://gcore.jsdelivr.net/gh/${repo}@v2026.11.01-dist/khLink-android-0.1.298.apk`;
+  const draftGit = `https://github.com/${repo}/releases/download/v2026.11.06.9/khLink-android-0.1.298.apk`;
+  const draftCdn = `https://gcore.jsdelivr.net/gh/${repo}@v2026.11.06.9-dist/khLink-android-0.1.298.apk`;
+  before.android.urls = [draftCdn, draftGit, publishedCdn, publishedGit, before.android.url];
+  before.windowsDesktop.urls = [
+    `https://github.com/${repo}/releases/download/v2026.11.06.9/khLink-windows-0.1.27-x64-setup.exe`,
+    before.windowsDesktop.url,
+  ];
+  const { manifest, assets } = planManifest(before, {
+    repo,
+    tag,
+    fileSize: () => null,
+    publishedTags: new Set(['v2026.11.01']),
+  });
+  assert.equal(assets.length, 0);
+  assert.deepEqual(manifest.android.urls, [publishedCdn, publishedGit, before.android.url]);
+  assert.deepEqual(manifest.windowsDesktop.urls, [before.windowsDesktop.url]);
 });

@@ -18,12 +18,62 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
+const { openClaudeTrayMenu, refreshFromTray } = require('./claude-tray-usage');
 const { parseDesktopResult, ADAPTER_ERRORS } = require('./claude-desktop-result');
+const { macClaudeExecFile } = require('./claude-desktop-mac');
+// Runs the desktop UI scripts: PowerShell on Windows; on a Mac the same calls
+// go to khLink.app (see claude-desktop-mac.js).
+// True unless khLink.app answers that it has no Claude action at all. A helper
+// that is down or busy is not a "no": the window operations report that.
+async function macHelperKnowsClaude(adapter) {
+  if (!adapter?.call) return false;
+  try { await adapter.call({ action: 'claude', mode: 'probe' }, 12_000); return true; }
+  catch (error) { return error?.code !== 'unsupported_action' && error?.response?.code !== 'unsupported_action'; }
+}
+
+function claudeExecFor(owner, platform = process.platform) {
+  if (owner.execFileFn) return owner.execFileFn;
+  if (platform !== 'darwin') return execFile;
+  owner._claudeMacExec ||= macClaudeExecFile(() => owner.desktopAdapter);
+  return owner._claudeMacExec;
+}
 const { encryptJson } = require('../crypto');
-const { ClaudeDesktopStore, findDesktopClaudeBin, realDesktopPath, probeModels, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, transcriptPath, prettyModelId, START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY } = require('./claude-desktop');
+const { ClaudeDesktopStore, findDesktopClaudeBin, realDesktopPath, probeModels, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, transcriptPath, prettyModelId, START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY } = require('./claude-desktop');
 const { readDesktopQueue } = require('./claude-desktop');
 const { reduceQueue } = require('./claude-desktop-queue');
+const { encodeClaudeRequestMarker } = require('../request-marker');
 const { detectImageMime, isImageAttachment } = require('../attachment-store');
+const { clip } = require('../history');
+
+const CLAUDE_ITEM_TEXT_MAX_BYTES = 64 * 1024;
+const CLAUDE_ITEM_INPUT_MAX_BYTES = 32 * 1024;
+const CLAUDE_ITEM_INLINE_IMAGES_MAX_CHARS = 6_000_000;
+
+function clipClaudeInput(input) {
+  if (input === undefined) return undefined;
+  if (typeof input === 'string') return clip(input, CLAUDE_ITEM_INPUT_MAX_BYTES).text;
+  try {
+    const serialized = JSON.stringify(input);
+    if (!serialized || Buffer.byteLength(serialized, 'utf8') <= CLAUDE_ITEM_INPUT_MAX_BYTES) return input;
+    return { _truncated: true, preview: clip(serialized, CLAUDE_ITEM_INPUT_MAX_BYTES).text };
+  } catch {
+    return undefined;
+  }
+}
+
+function capClaudeInlineImages(images, maxChars = CLAUDE_ITEM_INLINE_IMAGES_MAX_CHARS) {
+  if (!Array.isArray(images) || !images.length) return images;
+  let remaining = maxChars;
+  const kept = [];
+  for (const img of images) {
+    const size = String(img?.data || img?.url || '').length;
+    if (!size) continue;
+    if (size > remaining) continue;
+    remaining -= size;
+    kept.push(img);
+  }
+  return kept;
+}
 const { desktopPermissionDetail, desktopQuestionDetail } = require('./claude-desktop-prompts');
 const { claudeUsageState: usageFromObservations, officialDesktopUsageState } = require('./claude-usage');
 const { workflowEvents, journalProgress, workflowItem, FINAL_STATUSES: WORKFLOW_FINAL } = require('./claude-workflows');
@@ -109,7 +159,9 @@ const NEW_SEND_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'claude-desk
 // All three assets must exist before starting PowerShell. A missing script or
 // loader cannot have clicked Send, even though PowerShell exits with a generic
 // nonzero code that is otherwise indistinguishable from a late failure.
-async function claudeDesktopAssetsPresent(script) {
+async function claudeDesktopAssetsPresent(script, platform = process.platform) {
+  // A Mac has no scripts to run: khLink.app does the work and answers for itself.
+  if (platform === 'darwin') return true;
   const scripts = path.dirname(script);
   const assets = [script, path.join(scripts, 'claude-desktop-native.ps1'),
     path.join(scripts, '..', 'bin', 'khlink-claude-desktop-native-v1.dll')];
@@ -123,7 +175,8 @@ async function claudeDesktopAssetsPresent(script) {
     return available.every(Boolean);
   } catch { return false; }
 }
-const { runSidebarScript, sidebarError, waitUntil } = require('../desktop-sidebar');
+const { runSidebarScript, sidebarError, waitUntil, isPinAlreadyInPosition, pinReorderApplied, pinOrderMap } = require('../desktop-sidebar');
+const { readPinLabels, sidebarPinOrder } = require('./claude-desktop-pins');
 // Quota refresh is passive for both managed and ordinary installations.
 const ANSWER_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'claude-desktop-answer.ps1');
 const TRUST_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'claude-desktop-trust.ps1');
@@ -180,7 +233,16 @@ const DESKTOP_SEND_ERRORS = {
   mode_menu_not_found: '没能在电脑端这个会话里找到权限模式菜单（窗口可能未打开或被最小化），权限模式没有改。',
   mode_option_not_found: '电脑端的权限模式菜单里没有这个选项，权限模式没有改。',
   mode_not_applied: '电脑端没有接受这个权限模式（例如本机不允许 Bypass permissions），仍是原来的模式。',
+  // macOS (khLink.app)
+  ax_permission_required: '请先在 Mac「系统设置 → 隐私与安全性 → 辅助功能」里允许 khLink，消息没有发出。',
+  desktop_not_running: '电脑端 Claude 没有在运行，消息没有发出。',
+  send_not_ready: '电脑端 Claude 的发送按钮一直不可用，消息没有发出，请到电脑上看看。',
+  not_confirmed: '已经点了发送，但电脑端还没确认收到，请先看看对话，勿重复发送。',
+  unsupported_on_mac: '这个操作 Mac 上的 Claude 还不支持，请在电脑上操作。',
 };
+// The Mac helper's answer codes that differ from the Windows script's.
+DESKTOP_ANSWER_ERRORS.ax_permission_required = DESKTOP_SEND_ERRORS.ax_permission_required;
+DESKTOP_ANSWER_ERRORS.unsupported_on_mac = DESKTOP_SEND_ERRORS.unsupported_on_mac;
 
 // The script's reason is a code, optionally followed by what it saw ("mode_option_not_found: Auto | Manual").
 function desktopReasonCode(reason) {
@@ -208,8 +270,28 @@ const methods = {
   startClaudeDesktopSync() {
     this.claudeProfileLock = profileLock;
     if (this._claudeDesktopTimer || !this.claude) return;
-    if (!this.claudeDesktop) this.claudeDesktop = new ClaudeDesktopStore();
+    if (!this.claudeDesktop) {
+      const { backgroundUsageReader } = require('./claude-cache-scan');
+      this._claudeSessionScanner = require('./claude-session-scan').createSessionScanner();
+      this.claudeDesktop = new ClaudeDesktopStore({ readUsageCache: backgroundUsageReader(() => {
+        this.claudeDesktop.officialUsageCache = null;
+        if (this.claudeDesktop.desktopResponseCache) this.claudeDesktop.desktopResponseCache.readAt = 0;
+        try { this.publishClaudeUsage(); } catch (error) { this.log(error); }
+      }) });
+    }
     this.claudeDesktop.relocate?.();
+    // A Mac drives the window through khLink.app; one too old to know Claude
+    // (before Mac 0.3.4) leaves Claude desktop off until it is updated.
+    if (process.platform === 'darwin' && !this._claudeMacHelperChecked) {
+      this._claudeMacHelperChecked = true;
+      macHelperKnowsClaude(this.desktopAdapter).then((known) => {
+        this._claudeMacHelperKnown = known;
+        if (known) { try { this.startClaudeDesktopSync(); } catch (error) { this.log(error); } }
+        else setTimeout(() => { this._claudeMacHelperChecked = false; try { this.startClaudeDesktopSync(); } catch (error) { this.log(error); } }, DESKTOP_PROBE_MS).unref?.();
+      });
+      return;
+    }
+    if (process.platform === 'darwin' && !this._claudeMacHelperKnown) return;
     if (!this.claudeDesktop.available()) {
       // Not installed yet (or uninstalled): keep looking, so installing the
       // desktop app later does not need a connector restart.
@@ -220,6 +302,7 @@ const methods = {
       }
       return;
     }
+    if (process.platform === 'win32') this.openClaudeUsageTray = openClaudeTrayMenu;
     if (this._claudeDesktopProbeTimer) {
       clearInterval(this._claudeDesktopProbeTimer); this._claudeDesktopProbeTimer = null;
       // Found after start-up: pick up the newly installed Claude Code too.
@@ -289,7 +372,7 @@ const methods = {
     try { return await work; } finally { if (this._claudeModelRefreshPromise === work) this._claudeModelRefreshPromise = null; }
   },
 
-  refreshObservedClaudeModels() {
+  refreshObservedClaudeModels(background = false) {
     const desktop = this.claudeDesktop;
     if (!desktop?.readSessions) return;
     if (this.claudeProfileLock?.switching()) {
@@ -306,14 +389,19 @@ const methods = {
     // An explicit phone refresh must re-read session metadata rather than
     // reuse an indefinitely stale mtime-keyed entry.
     desktop.metaCache?.clear?.();
+    const apply = snapshot => {
+      if (this.claudeProfileLock?.switching() || desktop.root !== root || desktop.profileSignature?.() !== profile || !snapshot) {
+        if (this._claudeObservedProfile === profile && this._claudeObservedRoot === root) {
+          this._claudeObservedModels = []; this._claudeObservedProfile = null; this._claudeObservedRoot = null; this.publishClaudeModelCatalog?.();
+        }
+        return;
+      }
+      this._claudeObservedModels = mergeObservedDesktopModels(this._claudeObservedModels, observedDesktopModels(snapshot.sessions), snapshot.complete);
+      this.publishClaudeModelCatalog?.();
+    };
+    if (background && this._claudeSessionScanner) return this._claudeSessionScanner(desktop, { force: true }).then(apply);
     const sessions = desktop.readSessions();
-    // A partial scan can add positive evidence but cannot remove other models;
-    // snapshots from an account switch cannot be used at all.
-    if (this.claudeProfileLock?.switching() || desktop.root !== root || desktop.profileSignature?.() !== profile) {
-      this._claudeObservedModels = []; this._claudeObservedProfile = null; this._claudeObservedRoot = null; this.publishClaudeModelCatalog?.(); return;
-    }
-    this._claudeObservedModels = mergeObservedDesktopModels(this._claudeObservedModels, observedDesktopModels(sessions), desktop.sessionScanComplete !== false);
-    this.publishClaudeModelCatalog?.();
+    return apply({ sessions, complete: desktop.sessionScanComplete !== false });
   },
 
   publishClaudeModelCatalog() {
@@ -487,7 +575,7 @@ const methods = {
   },
 
   runClaudeTrustScript(args) {
-    const exec = this.execFileFn || execFile;
+    const exec = claudeExecFor(this);
     return new Promise((resolve) => {
       exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', TRUST_SCRIPT, ...args],
         { windowsHide: true, encoding: 'utf8', timeout: 20_000 }, (error, stdout) => resolve(parseDesktopResult(error, stdout)));
@@ -518,7 +606,7 @@ const methods = {
         const args = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ANSWER_SCRIPT, '-SessionId', meta.desktopId, ...answer];
         const restoreId = this.claudeDesktop.focusedSessionId?.();
         if (restoreId && restoreId !== meta.desktopId) args.push('-RestoreId', restoreId);
-        const exec = this.execFileFn || execFile;
+        const exec = claudeExecFor(this);
         result = await new Promise((resolve) => {
           exec('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 60_000 }, (error, stdout) => resolve(parseDesktopResult(error, stdout)));
         });
@@ -555,11 +643,13 @@ const methods = {
         this._claudeObservedProfile = profile; this._claudeObservedRoot = sourceRoot;
         this._claudeScannedProfile = profile;
       }
-      const sessions = this.claudeDesktop.listSessions();
-      if (sameProfile()) {
-        this._claudeObservedModels = mergeObservedDesktopModels(this._claudeObservedModels, observedDesktopModels(sessions), this.claudeDesktop.sessionScanComplete !== false);
-        this.publishClaudeModelCatalog?.();
-      }
+      const desktop = this.claudeDesktop;
+      const snapshot = this._claudeSessionScanner ? await this._claudeSessionScanner(desktop, { pins: true }) :
+        { sessions: desktop.listSessions(), source: desktop.sessionSource, complete: desktop.sessionScanComplete !== false };
+      if (!snapshot || !sameProfile()) return;
+      const { sessions, source: sessionSource, complete: sessionScanComplete } = snapshot;
+      this._claudeObservedModels = mergeObservedDesktopModels(this._claudeObservedModels, observedDesktopModels(sessions), sessionScanComplete);
+      this.publishClaudeModelCatalog?.();
       const prompts = this.claudeDesktop.pendingPrompts?.(Date.now()) || new Map();
       // Claude Desktop 3.x waits on two things the permission log never lists:
       // a suggested side session's card, and the workspace trust dialog.
@@ -569,7 +659,7 @@ const methods = {
       // Reading the visible dialog requires no navigation, focus changes or
       // clicks. Other sessions retain their transcript card until opened or
       // until answering refreshes a mismatch against the real dialog.
-      const focusedDesktopId = this.claudeDesktop.focusedSessionId?.();
+      const focusedDesktopId = this.claudeDesktop.focusedSessionId?.(sessions);
       const focusedPrompt = prompts.get(focusedDesktopId);
       let visiblePermission = null;
       // A question is read from the transcript; the window only when it is
@@ -583,8 +673,11 @@ const methods = {
       if (!this._claudeLive || Date.now() - this._claudeLive.at > LIVE_SCAN_MS) {
         try { const fresh = await this.claudeDesktop.liveDesktopSessions(); this._claudeLive = { at: Date.now(), verified: !fresh.failed, unattributed: !!fresh.unattributed, ids: keepLiveOnFailure(fresh, this._claudeLive?.ids) }; } catch (error) { this.log(error); }
       }
-      // Both permission inspection and live-process scans await other work.
-      // A completed switch invalidates their old-profile results in full.
+      if (this.claudeDesktop.sidebarPins && sameProfile()) {
+        const source = JSON.stringify([sessionSource || sourceRoot, profile]);
+        await this.claudeDesktop.sidebarPins.apply(sessions, this.claudeThreads, source, sessionScanComplete);
+      }
+      // A switch during any desktop inspection invalidates the old-profile results.
       if (!sameProfile()) { this._claudeLive = null; this._claudeMissingSessions = new Map(); return; }
       const liveIds = this._claudeLive?.ids || new Set();
       const byCli = new Map();
@@ -599,6 +692,16 @@ const methods = {
         const threadId = byCli.get(session.cliSessionId) || session.desktopId;
         seen.add(threadId);
         const prior = this.claudeThreads.get(threadId);
+        // The permission log never closes a scheduled run's request that was
+        // denied when the run ended (2026-11-29: the phone kept offering "允许一次"
+        // for it). The transcript's result for the same tool call closes it.
+        const logged = prompts.get(session.desktopId);
+        if (logged && prior?.waitingRequestId === logged.requestId && prior.waitingDetail?.toolUseId
+          && toolUseAnswered(transcriptPath(session.cwd, session.cliSessionId, this.claudeDesktop?.projectsRoot), prior.waitingDetail.toolUseId)) {
+          console.log(`[fengzhu-connect] desktop prompt ${logged.requestId} closed by its tool result`);
+          this.claudeDesktop.dismissPrompt?.(logged.requestId);
+          prompts.delete(session.desktopId);
+        }
         // The desktop's dot: activity after the user last looked at it, and
         // since the app started (the desktop keeps that state in memory). A
         // session never opened there and the one in view carry no dot.
@@ -611,7 +714,7 @@ const methods = {
           model: session.model || prior?.model || '', effort: claudeEffortFromDesktop(prior, session),
           effortOverride: prior?.effortOverride && (session.effort || '') === prior.effortOverride.desktopEffort ? prior.effortOverride : null,
           approveMode: session.approveMode || prior?.approveMode || 'manual', archived: session.archived,
-          pinned: session.pinned, pinOrder: session.pinOrder,
+          pinned: session.pinned, pinOrder: session.pinOrder, pinOrderSource: session.pinOrderSource || null,
           updatedAt: Math.max(session.updatedAt || 0, prior?.updatedAt || 0),
           desktopLive: liveIds.has(session.cliSessionId),
           ...claudeWaiting(session, prompts.get(session.desktopId), desktopUnread || (session.focusedAt || 0) < (session.updatedAt || 0), prior),
@@ -636,8 +739,8 @@ const methods = {
       // A missing/unreadable/empty tree during restart is not a delete event.
       // Only retire missing rows after a stable, complete, nonempty scan while
       // Desktop is open. Explicit isArchived values above still apply at once.
-      const source = this.claudeDesktop.sessionSource || sourceRoot;
-      const complete = this.claudeDesktop.sessionScanComplete !== false && sessions.length > 0;
+      const source = sessionSource || sourceRoot;
+      const complete = sessionScanComplete && sessions.length > 0;
       const canRetireMissing = complete && liveIds.appRunning === true && !liveIds.failed && this._claudeLive?.verified !== false;
       if (!canRetireMissing || this._claudeMissingSource !== source) this._claudeMissingSessions = new Map();
       this._claudeMissingSource = source;
@@ -695,6 +798,9 @@ const methods = {
       await this.announceClaudeBusyExpiry?.();
       // Keep watched conversations (opened on the phone) current.
       for (const [id, meta] of this.claudeThreads) if (meta.transcriptWatched && !meta.archived) await this.syncClaudeTranscript(id).catch((e) => this.log(e));
+      // Also hot-sync recent unwatched Claude sessions whose transcript grew on disk
+      // (bounded per poll cycle so opening any active conversation is immediately up to date).
+      await this.hotSyncRecentClaudeSessions?.();
       // Messages the phone queued go out as soon as their session is idle,
       // whether or not its transcript was re-read this round.
       for (const [id, queue] of this._claudeQueues || []) if (queue.length) await this.drainClaudeQueue?.(id).catch?.((e) => this.log(e));
@@ -770,6 +876,29 @@ const methods = {
         this.emit('thread.status', threadId, { threadId, status: this.claudeThreadStatus(threadId), backend: 'claude', updatedAt: Date.now(), ...this.claudeQuietField(threadId) });
         await this.syncClaudeThreadMetadata(threadId).catch((e) => this.log(e));
       } else if (first) this.saveClaudeThreads();
+    }
+  },
+
+  // Hot-sync recent unwatched Claude sessions whose transcript changed on disk,
+  // bounded to 3 sessions per poll cycle so the event loop stays responsive and
+  // clicking into any active conversation on desktop/phone shows fresh messages immediately.
+  async hotSyncRecentClaudeSessions(maxPerPoll = 3) {
+    if (!this.config?.accountKey || !this.claudeThreads || !this.workbenchApi?.isClientActive?.()) return;
+    const now = Date.now();
+    const candidates = [];
+    for (const [id, meta] of this.claudeThreads) {
+      if (meta.transcriptWatched || meta.archived || !meta.sessionId || this.isLegacyLiveClaudeThread(meta)) continue;
+      if (!meta.desktopLive && now - Math.max(meta.activityAt || 0, meta.updatedAt || 0) > 7 * 24 * 3600_000) continue;
+      const file = meta.transcriptFile && fs.existsSync(meta.transcriptFile) ? meta.transcriptFile : transcriptPath(meta.workdir, meta.sessionId, this.claudeDesktop?.projectsRoot);
+      if (!file) continue;
+      let stat; try { stat = fs.statSync(file); } catch { continue; }
+      if (!stat.size || stat.size === (meta.transcriptOffset || 0)) continue;
+      candidates.push({ id, mtimeMs: stat.mtimeMs });
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const { id } of candidates.slice(0, maxPerPoll)) {
+      await this.syncClaudeTranscript(id).catch((e) => this.log(e));
+      await new Promise((resolve) => setImmediate(resolve));
     }
   },
 
@@ -893,7 +1022,7 @@ const methods = {
       if (watch || terminalChanged) await this.syncClaudeThreadMetadata(threadId).catch((error) => this.log(error));
       if (!nowBusy && current.desktopTurnSince) this.setClaudeThreadFields(threadId, { desktopTurnSince: null });
       this.saveClaudeThreads();
-      if (!nowBusy) setImmediate(() => this.drainClaudeQueue?.(threadId));
+      if (!nowBusy) setImmediate(() => Promise.resolve(this.drainClaudeQueue?.(threadId)).catch((error) => this.log(error)));
       return { items: items.length };
     })();
     this._claudeTranscriptLocks.set(threadId, work);
@@ -985,12 +1114,15 @@ const methods = {
   //    utilisation plus both reset times;
   //  * the desktop app's own 15-minute usage samples — fresh utilisation even
   //    when only the desktop is being used (no reset times there).
-  // Refresh is passive for every installation; no quota probe creates a turn.
+  // Rate limit events are observations of existing turns.
   onClaudeRateLimit(info, now = Date.now()) {
     const windows = info?.unifiedWindows || {};
     const pick = (key) => {
-      const w = windows[key];
-      if (w && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1) return { utilization: w.utilization, resetsAt: Number.isFinite(w.resetsAt) ? w.resetsAt * 1000 : null, observedAt: now };
+      const w = windows[key] || (info?.rateLimitType === key ? info : null);
+      if (w && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1) {
+        const observedAt = Number.isFinite(w.observedAt) && w.observedAt > 0 && w.observedAt <= now ? w.observedAt : now;
+        return { utilization: w.utilization, resetsAt: Number.isFinite(w.resetsAt) ? w.resetsAt * 1000 : null, observedAt };
+      }
       if (info?.rateLimitType === key && Number.isFinite(info.resetsAt)) return { utilization: null, resetsAt: info.resetsAt * 1000, observedAt: now };
       return null;
     };
@@ -1029,6 +1161,8 @@ const methods = {
       // envelope clock orders responses/pushes even across account changes.
       this._claudeUsageSnapshotAt = Math.max(now, (this._claudeUsageSnapshotAt || 0) + 1);
       return { ...state, accountState: state.accountState || (state.accountFingerprint ? 'ready' : 'unavailable'), snapshotAt: this._claudeUsageSnapshotAt,
+        refreshUnavailableReason: state.refreshUnavailableReason === 'desktop_refresh_required' &&
+          state.fiveHour.remainingPercent != null && state.sevenDay.remainingPercent != null ? null : state.refreshUnavailableReason,
         statusline: this.claudeStatusline?.status?.() || null };
     };
     const official = this.claudeDesktop?.latestOfficialUsage?.(now);
@@ -1037,11 +1171,12 @@ const methods = {
       refreshResultAt: this._claudeUsageRefreshResultAt || 0,
       refreshUnavailableReason: this._claudeUsageRefreshUnavailableReason || null,
     }, now));
-    const sample = this.claudeDesktop?.latestUsageSample?.() || null;
+    const sample = this.claudeDesktop?.latestUsageSample?.(now) || null;
     const org = sample?.org || this.claudeDesktop?.usageOrg || this._claudeCliOrg || null;
     const stored = this.readClaudeUsageEvent();
     return snapshot(usageFromObservations({
       sample,
+      cached: this.claudeDesktop?.latestCachedResponse?.(now, this._claudeCliOrg),
       event: !this.claudeProfileLock?.managed() && org && stored?.org === org ? stored : null,
       latestActivity: this.claudeLastActivityAt?.() || 0,
       refreshResultAt: this._claudeUsageRefreshResultAt || 0,
@@ -1096,12 +1231,30 @@ const methods = {
   async maybeRefreshFiveHourReset() { return false; },
 
   async refreshClaudeUsage() {
-    this.claudeDesktop?.latestOfficialUsage?.(Date.now(), { force: true });
-    if (this.claudeDesktop) this.claudeDesktop.usageSampleCache = null;
-    this._claudeUsageRefreshResultAt = Date.now();
-    this._claudeUsageRefreshUnavailableReason = 'desktop_refresh_required';
-    this._claudeUsageKey = null;
-    return this.publishClaudeUsage();
+    // Only the explicit phone refresh command reaches this path. Two phones
+    // refreshing together share the same menu interaction and observation.
+    if (this._claudeTrayRefresh) return this._claudeTrayRefresh;
+    const forceRead = () => {
+      this.claudeDesktop?.latestOfficialUsage?.(Date.now(), { force: true });
+      if (this.claudeDesktop?.desktopResponseCache) this.claudeDesktop.desktopResponseCache.readAt = 0;
+    };
+    const refresh = async () => {
+      forceRead();
+      let reason = 'desktop_refresh_required';
+      if (this.openClaudeUsageTray) {
+        const before = this.claudeUsageState();
+        reason = await refreshFromTray({
+          open: this.openClaudeUsageTray, before, startedAt: Date.now(),
+          read: force => { if (force) forceRead(); return this.claudeUsageState(); },
+        });
+      }
+      this._claudeUsageRefreshUnavailableReason = reason;
+      this._claudeUsageRefreshResultAt = Math.max(Date.now(), (this._claudeUsageRefreshResultAt || 0) + 1);
+      return this.publishClaudeUsage(true);
+    };
+    this._claudeTrayRefresh = refresh();
+    try { return await this._claudeTrayRefresh; }
+    finally { this._claudeTrayRefresh = null; }
   },
 
   // A turn is running in this session's transcript (typically on the desktop).
@@ -1153,14 +1306,26 @@ const methods = {
   },
 
   async uploadClaudeHistoryItems(threadId, items) {
-    const rows = await Promise.all(items.map(async (item) => ({
-      id: item.id, order: item.order, createdAt: item.at,
-      ...await this.historyItemFrame(threadId, item.id, { type: item.type, text: item.text, tool: item.tool, createdAt: item.at,
-        ...(item.status ? { status: item.status } : {}),
-        ...(item.images ? { images: item.images } : {}), ...(item.imageRefs ? { imageRefs: item.imageRefs } : {}),
-        ...(item.nextStep ? { nextStep: item.nextStep } : {}), ...(item.files ? { files: item.files } : {}),
-        ...(item.taskList ? { taskList: item.taskList } : {}) }),
-    })));
+    const offloadRefs = Boolean(this.historyImages && this.imageRefPhones?.enabled?.());
+    const rows = await Promise.all(items.map(async (item) => {
+      const clipped = typeof item.text === 'string' ? clip(item.text, CLAUDE_ITEM_TEXT_MAX_BYTES) : { text: item.text, truncated: false };
+      const clippedInput = clipClaudeInput(item.input);
+      const images = item.images
+        ? (offloadRefs ? item.images : capClaudeInlineImages(item.images))
+        : undefined;
+      return {
+        id: item.id, order: item.order, createdAt: item.at,
+        ...await this.historyItemFrame(threadId, item.id, {
+          type: item.type, text: clipped.text, tool: item.tool, createdAt: item.at,
+          ...(clipped.truncated ? { truncated: true } : {}),
+          ...(clippedInput !== undefined ? { input: clippedInput } : {}),
+          ...(item.status ? { status: item.status } : {}), ...(item.requestId ? { requestId: item.requestId } : {}),
+          ...(images?.length ? { images } : {}), ...(item.imageRefs ? { imageRefs: item.imageRefs } : {}),
+          ...(item.nextStep ? { nextStep: item.nextStep } : {}), ...(item.files ? { files: item.files } : {}),
+          ...(item.taskList ? { taskList: item.taskList } : {}),
+        }),
+      };
+    }));
     // Batches of up to 100 rows, but a batch carrying images stays small.
     let batch = []; let size = 0;
     const flush = async () => {
@@ -1234,7 +1399,7 @@ const methods = {
     return this.runDesktopSendOnce(desktopId, text, restoreId, options);
   },
 
-  async runDesktopSendOnce(desktopId, text, restoreId, { mode = 'send', imagePaths = [] } = {}) {
+  async runDesktopSendOnce(desktopId, text, restoreId, { mode = 'send', imagePaths = [], replaceDraft = false, minimizeAfter = false } = {}) {
     const script = this.claudeDesktopSendScript || SEND_SCRIPT;
     if (!(await claudeDesktopAssetsPresent(script))) return { ok: false, reason: 'adapter_missing', delivery: 'not_sent' };
     const file = path.join(os.tmpdir(), `kh-link-claude-${crypto.randomUUID()}.txt`);
@@ -1245,7 +1410,10 @@ const methods = {
     const title = mode === 'send' ? this.claudeDesktopTitle(desktopId) : '';
     if (title) args.push('-TitleB64', Buffer.from(title, 'utf8').toString('base64'));
     if (imagePaths.length) args.push('-ImageFiles', imagePaths.join('|'));
-    const exec = this.execFileFn || execFile;
+    // Only when the phone user chose to clear a draft left on the desktop.
+    if (replaceDraft && mode === 'send') args.push('-ReplaceDraft');
+    if (minimizeAfter && mode !== 'open') args.push('-MinimizeAfter');
+    const exec = claudeExecFor(this);
     return new Promise((resolve) => {
       exec('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 45_000 }, (error, stdout) => {
         fs.rm(file, { force: true }, () => {});
@@ -1281,9 +1449,17 @@ const methods = {
         if (!again.ok) this.log(new Error(`effort not re-applied: ${again.reason}`));
       }
       const restoreId = this.claudeDesktop.focusedSessionId();
-      const result = await this.runDesktopSend(meta.desktopId, text, restoreId && restoreId !== meta.desktopId ? restoreId : '', { imagePaths });
+      // Preserve the transport identity in Claude's own queue/transcript so
+      // an accepted desktop submission can be distinguished from a second,
+      // identical message. Only UUIDs use the invisible encoding; never add a
+      // visible marker; image-only sends carry the same identity alongside
+      // the attached image, with no visible text added to the message.
+      const marker = encodeClaudeRequestMarker(args?.requestId);
+      const result = await this.runDesktopSend(meta.desktopId, marker ? text + marker : text, restoreId && restoreId !== meta.desktopId ? restoreId : '', { imagePaths, replaceDraft: args?.replaceDesktopDraft === true, minimizeAfter: args?._workbenchMinimize === true });
+      if (result.ok && args?.replaceDesktopDraft === true) this.log(`Claude desktop draft cleared on request: session=${String(meta.desktopId).slice(6, 14)}`);
       if (!result.ok) this.log(`Claude desktop send failed: session=${String(meta.desktopId).slice(6, 14)} reason=${desktopReasonCode(result.reason)} delivery=${result.delivery || 'unknown'}`);
       if (!result.ok) throw Object.assign(new Error(DESKTOP_SEND_ERRORS[result.reason] || `发送到电脑端失败：${result.reason}`), {
+        code: result.reason === 'desktop_draft_present' ? 'desktop_draft_present' : undefined,
         delivery: result.delivery === 'not_sent' || ['desktop_draft_present', 'composer_not_found', 'session_not_shown', 'paste_failed', 'window_not_foreground', 'image_needs_foreground', 'image_missing'].includes(result.reason) ? 'not_sent' : 'uncertain',
       });
       // Only one process should hold the session: drop our idle one, if any.
@@ -1387,9 +1563,13 @@ const methods = {
   },
 
   // Stop a turn the desktop is running, the same way as pressing Esc there.
-  async interruptClaudeOnDesktop(threadId) {
+  async interruptClaudeOnDesktop(threadId, platform = process.platform) {
     const meta = this.claudeThreads.get(threadId);
-    if (!meta?.desktopId || !(await this.desktopHoldsClaudeSession(meta.sessionId))) return null;
+    // On a Mac a session the desktop started has no id on its process's
+    // command line: with the app open, its Stop button is the way (pressing
+    // it when nothing runs does nothing). Windows still needs the process.
+    const holds = platform === 'darwin' ? this.desktopShouldTakeClaudeSession(meta?.sessionId) : this.desktopHoldsClaudeSession(meta?.sessionId);
+    if (!meta?.desktopId || !(await holds)) return null;
     const restoreId = this.claudeDesktop.focusedSessionId();
     const result = await this.runDesktopSend(meta.desktopId, '', restoreId && restoreId !== meta.desktopId ? restoreId : '', { mode: 'interrupt' });
     if (!result.ok) throw new Error(DESKTOP_SEND_ERRORS[result.reason] || `没能在电脑端停止：${result.reason}`);
@@ -1413,7 +1593,7 @@ const methods = {
 
   inspectClaudeDesktopPermission(desktopId) {
     const args = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ANSWER_SCRIPT, '-SessionId', desktopId, '-Kind', 'inspect', '-NoNavigate'];
-    const exec = this.execFileFn || execFile;
+    const exec = claudeExecFor(this);
     return new Promise((resolve) => {
       exec('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 15_000 }, (error, stdout) => {
         resolve(parseDesktopResult(error, stdout));
@@ -1437,7 +1617,11 @@ const methods = {
     const text = String(args.text || '').trim();
     const imagePaths = Array.isArray(args.imagePaths) ? args.imagePaths.filter((file) => file && fs.existsSync(file)) : [];
     if (!text && !imagePaths.length) throw new Error('消息为空');
-    const before = new Set((this.claudeDesktop.listSessions?.() || []).map((session) => session.desktopId));
+    // Creating a desktop session navigates Claude Desktop and snapshots
+    // before/after sessions; serialize it with sends and approvals.
+    this._claudeDesktopSendChain ||= Promise.resolve();
+    const run = this._claudeDesktopSendChain.then(async () => {
+      const before = new Set((this.claudeDesktop.listSessions?.() || []).map((session) => session.desktopId));
     const startedAt = Date.now();
     const restoreId = args.confirmTrust ? String(args.restoreId || '') : (this.claudeDesktop.focusedSessionId?.() || '');
     const file = path.join(os.tmpdir(), `kh-link-claude-new-${crypto.randomUUID()}.txt`);
@@ -1450,8 +1634,9 @@ const methods = {
     // for a folder trusted a minute earlier. The owner chose (2026-10-09) that
     // every task KH Link creates is approved automatically.
     psArgs.push('-ConfirmTrust');
+    if (args?._workbenchMinimize === true) psArgs.push('-MinimizeAfter');
     if (imagePaths.length) psArgs.push('-ImageFiles', imagePaths.join('|'));
-    const exec = this.execFileFn || execFile;
+    const exec = claudeExecFor(this);
     let result;
     try {
       result = await new Promise((resolve) => {
@@ -1520,8 +1705,11 @@ const methods = {
     this.saveClaudeThreads();
     this.emit('thread.status', threadId, { threadId, status: 'desktop_running', backend: 'claude', updatedAt: Date.now() });
     this.scheduleClaudeTranscriptSync(threadId, 1_200);
-    this.pendingClaudeWorkspaceTrust?.delete(threadId);
-    return { turnId: `desktop-${Date.now()}`, deliveredTo: 'desktop', backend: 'claude', desktopId: found.desktopId, sessionId: found.cliSessionId };
+      this.pendingClaudeWorkspaceTrust?.delete(threadId);
+      return { turnId: `desktop-${Date.now()}`, deliveredTo: 'desktop', backend: 'claude', desktopId: found.desktopId, sessionId: found.cliSessionId };
+    });
+    this._claudeDesktopSendChain = run.catch(() => {});
+    return run;
   },
 
   // Older phone builds still answer a workspace-trust request explicitly.
@@ -1585,7 +1773,7 @@ const methods = {
     const restoreId = this.claudeDesktop.focusedSessionId?.();
     const args = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ANSWER_SCRIPT, '-SessionId', meta.desktopId, '-Kind', kind, '-Choice', picked, ...extra];
     if (restoreId && restoreId !== meta.desktopId) args.push('-RestoreId', restoreId);
-    const exec = this.execFileFn || execFile;
+    const exec = claudeExecFor(this);
     const runOnce = () => new Promise((resolve) => {
       exec('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 60_000 }, (error, stdout) => {
         resolve(parseDesktopResult(error, stdout));
@@ -1672,11 +1860,69 @@ const methods = {
     const { meta, title, viaToolbar } = this.claudeSidebarTarget(threadId);
     if (Boolean(this.desktopSession(meta.desktopId)?.pinned) === pinned) return { pinned, changed: false };
     if (viaToolbar) throw sidebarError('ambiguous_pin');
-    const result = await runSidebarScript({ app: 'claude', action: pinned ? 'pin' : 'unpin', title, execFileFn: this.execFileFn });
+    const result = await runSidebarScript({ app: 'claude', action: pinned ? 'pin' : 'unpin', title, execFileFn: claudeExecFor(this) });
     if (!result.ok) throw sidebarError(result.reason);
     if (!(await waitUntil(() => Boolean(this.desktopSession(meta.desktopId)?.pinned) === pinned))) throw sidebarError('not_applied');
     await this.syncClaudeDesktopSessions?.().catch?.((e) => this.log(e));
     return { pinned, changed: true };
+  },
+
+  async reorderClaudePinOnDesktop(args = {}) {
+    const threadId = String(args.threadId || '').trim();
+    const targetId = String(args.targetId || '').trim();
+    const position = args.position === 'after' ? 'after' : 'before';
+    if (!threadId || !targetId || threadId === targetId) throw sidebarError('bad_choice');
+    const src = this.claudeSidebarTarget(threadId);
+    const dst = this.claudeSidebarTarget(targetId);
+    const sessions = this.claudeDesktop?.listSessions?.() || [];
+    const srcSession = sessions.find((s) => s.desktopId === src.meta.desktopId);
+    const dstSession = sessions.find((s) => s.desktopId === dst.meta.desktopId);
+    if (!srcSession?.pinned || !dstSession?.pinned) throw sidebarError('not_pinned');
+    if (src.title === dst.title) throw sidebarError('ambiguous_title');
+    const pinnedSessions = sessions.filter((s) => s.pinned && !s.archived);
+    if (pinnedSessions.some((s) => s.desktopId !== src.meta.desktopId && String(s.title || '').trim() === src.title) ||
+        pinnedSessions.some((s) => s.desktopId !== dst.meta.desktopId && String(s.title || '').trim() === dst.title)) {
+      throw sidebarError('ambiguous_title');
+    }
+    const desktopIdToThreadId = new Map();
+    for (const [tid, meta] of this.claudeThreads || []) {
+      if (meta?.desktopId) desktopIdToThreadId.set(meta.desktopId, tid);
+    }
+    const readOrder = async (allowLiveFallback = false) => {
+      const disk = this.claudeDesktop?.readPinnedOrder?.() || [];
+      if (disk.includes(src.meta.desktopId) && disk.includes(dst.meta.desktopId)) return disk;
+      if (allowLiveFallback) {
+        const labels = await readPinLabels(this.execFileFn || execFile);
+        const live = sidebarPinOrder(labels, this.claudeDesktop?.listSessions?.() || sessions, true);
+        if (Array.isArray(live) && live.includes(src.meta.desktopId) && live.includes(dst.meta.desktopId)) return live;
+      }
+      return disk;
+    };
+    const toThreadOrder = (desktopIds) => desktopIds.map((did) => desktopIdToThreadId.get(did)).filter(Boolean);
+    const beforeDesktopOrder = await readOrder(true);
+    if (isPinAlreadyInPosition(beforeDesktopOrder, src.meta.desktopId, dst.meta.desktopId, position)) {
+      const orderedIds = toThreadOrder(beforeDesktopOrder);
+      return { synced: true, changed: false, backend: 'claude', orderedIds, pinOrderById: pinOrderMap(orderedIds) };
+    }
+    const result = await runSidebarScript({
+      app: 'claude',
+      action: 'reorder_pin',
+      title: src.title,
+      targetTitle: dst.title,
+      position,
+      execFileFn: claudeExecFor(this),
+    });
+    if (!result.ok) throw sidebarError(result.reason);
+    let afterDesktopOrder = beforeDesktopOrder;
+    const confirmed = await waitUntil(async () => {
+      afterDesktopOrder = await readOrder(true);
+      return pinReorderApplied(beforeDesktopOrder, afterDesktopOrder, src.meta.desktopId, dst.meta.desktopId, position);
+    }, { timeoutMs: 6_000, stepMs: 350 });
+    if (!confirmed) throw sidebarError('not_applied');
+    if (this.claudeDesktop?.sidebarPins) this.claudeDesktop.sidebarPins.probe = null;
+    await this.syncClaudeDesktopSessions?.().catch?.((e) => this.log(e));
+    const orderedIds = toThreadOrder(afterDesktopOrder);
+    return { synced: true, changed: true, backend: 'claude', orderedIds, pinOrderById: pinOrderMap(orderedIds) };
   },
 
   async renameClaudeOnDesktop(threadId, name) {
@@ -1684,7 +1930,7 @@ const methods = {
     if (!wanted) throw new Error('名字不能为空');
     const { meta, title, viaToolbar, sessionId } = this.claudeSidebarTarget(threadId);
     if (wanted === title) return { renamed: true, changed: false };
-    const result = await runSidebarScript({ app: 'claude', action: 'rename', title, name: wanted, viaToolbar, sessionId, execFileFn: this.execFileFn });
+    const result = await runSidebarScript({ app: 'claude', action: 'rename', title, name: wanted, viaToolbar, sessionId, execFileFn: claudeExecFor(this) });
     if (!result.ok) throw sidebarError(result.reason);
     if (!(await waitUntil(() => this.desktopSession(meta.desktopId)?.title === wanted))) throw sidebarError('not_applied');
     await this.syncClaudeDesktopSessions?.().catch?.((e) => this.log(e));
@@ -1704,7 +1950,7 @@ const methods = {
     const { meta, title, viaToolbar, sessionId } = this.claudeSidebarTarget(threadId, { archived: !archived });
     // Archived sessions are not opened from the toolbar route: unarchive keeps the title rule.
     if (viaToolbar && !archived) throw sidebarError('ambiguous_title');
-    const result = await runSidebarScript({ app: 'claude', action: archived ? 'archive' : 'unarchive', title, viaToolbar, sessionId, execFileFn: this.execFileFn });
+    const result = await runSidebarScript({ app: 'claude', action: archived ? 'archive' : 'unarchive', title, viaToolbar, sessionId, execFileFn: claudeExecFor(this) });
     if (!result.ok) throw sidebarError(result.reason);
     if (!(await waitUntil(() => Boolean(this.desktopSession(meta.desktopId)?.archived) === archived))) throw sidebarError('not_applied');
     await this.syncClaudeDesktopSessions?.().catch?.((e) => this.log(e));
@@ -1732,7 +1978,7 @@ const methods = {
     const restoreId = this.claudeDesktop.focusedSessionId?.();
     const args = ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ANSWER_SCRIPT, '-SessionId', meta.desktopId, '-Kind', 'inspect'];
     if (restoreId && restoreId !== meta.desktopId) args.push('-RestoreId', restoreId);
-    const exec = this.execFileFn || execFile;
+    const exec = claudeExecFor(this);
     const result = await new Promise((resolve) => {
       exec('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 60_000 }, (error, stdout) => resolve(parseDesktopResult(error, stdout)));
     });
@@ -1782,7 +2028,7 @@ for (const name of [
   'runDesktopSendOnce', 'deliverClaudeToDesktop', 'setClaudeDesktopSettings',
   'setClaudeDesktopPermissionMode', 'flushClaudeDesktopSettings', 'interruptClaudeOnDesktop',
   'answerClaudeOnDesktop', 'answerClaudeOnDesktopNow', 'startClaudeDesktopNewSession',
-  'confirmClaudeWorkspaceTrust', 'pinClaudeOnDesktop', 'renameClaudeOnDesktop',
+  'confirmClaudeWorkspaceTrust', 'pinClaudeOnDesktop', 'reorderClaudePinOnDesktop', 'renameClaudeOnDesktop',
   'archiveClaudeOnDesktop', 'openClaudeOnDesktop', 'readClaudeDesktopPrompt',
 ]) {
   const original = methods[name];

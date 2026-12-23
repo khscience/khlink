@@ -13,3 +13,41 @@ test('official cache uses exact organization and preserves original response tim
 test('dirty, truncated, oversized and unsupported cache records fail closed',()=>{const dir=fixture({five_hour:{utilization:2}}),rank=path.join(dir,'data_1'),data=fs.readFileSync(rank);data.writeUInt32LE(1,8192+28);fs.writeFileSync(rank,data);assert.equal(readUsage(dir,'expected-org',null,now),null);const b=info(now);b.writeUInt32LE(0x80001003,4);assert.throws(()=>metadata((_,n)=>b.subarray(0,n),1));assert.equal(fields({five_hour:{utilization:101}},now),null);assert.equal(fields({five_hour:{utilization:null}},now),null);});
 test('old cached data remains old and does not turn into a fresh zero',()=>{const dir=fixture({five_hour:{utilization:0,resets_at:null}},now-3600000);const r=readUsage(dir,'expected-org',null,now);assert.equal(r.observedAt,now-3600000);assert.equal(r.rate_limits.five_hour.used_percentage,0);assert.equal(r.rate_limits.five_hour.resets_at,null);});
 test('sample merge only enriches the exact near-simultaneous response',()=>{const {selectUsage}=require('./usage.cjs');const response={observedAt:now,fiveHour:{remaining:32,resetsAt:now+10000},sevenDay:{remaining:96,resetsAt:now+20000}},history={observedAt:now+70,fiveHour:{remaining:32},sevenDay:{remaining:96}};assert.equal(selectUsage(history,null,response),response);assert.equal(selectUsage({...history,observedAt:now+6000},null,response).observedAt,now+6000);assert.equal(selectUsage({...history,fiveHour:{remaining:31}},null,response).fiveHour.remaining,31);});
+
+test('ordinary Desktop reads the matching cache, handles replacement, and drops it for an unconfirmed organization', t => {
+  const { ClaudeDesktopStore } = require('../../fengzhu-connect/src/backends/claude-desktop');
+  const root = fs.mkdtempSync(path.join(FIXTURES, 'ordinary-quota-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'Cache', 'Cache_Data');
+  fs.mkdirSync(path.dirname(dir));
+  fs.renameSync(fixture({ five_hour: { utilization: 5 }, seven_day: { utilization: 81 } }), dir);
+  const org = 'expected-org', session = path.join(root, 'claude-code-sessions', 'account', org);
+  fs.mkdirSync(session, { recursive: true });
+  fs.writeFileSync(path.join(session, 'session.json'), '{}');
+  const history = path.join(root, 'plan-usage-history.json');
+  const record = id => ({ org: id, t: now - 3600_000, u: { fh: 12, sd: 61 } });
+  fs.writeFileSync(history, JSON.stringify({ samples: [record(org)] }));
+  const store = new ClaudeDesktopStore({ root, profileRegistryRoot: root });
+  store.latestUsageSample(now);
+  let response = store.latestCachedResponse(now);
+  assert.equal(response.fiveHour.used, 0.05);
+  assert.equal(response.sevenDay.at, now);
+  const updated = now + 7000;
+  // Replace only the short window in the same cache entry.
+  const raw = Buffer.from(JSON.stringify({ five_hour: { utilization: 8 } }));
+  fs.writeFileSync(path.join(dir, 'f_000001'), raw);
+  const entry = fs.readFileSync(path.join(dir, 'data_0'));
+  entry.writeUInt32LE(raw.length, 8192 + 44);
+  fs.writeFileSync(path.join(dir, 'data_0'), entry);
+  fs.writeFileSync(path.join(dir, 'f_000002'), info(updated));
+  response = store.latestCachedResponse(updated);
+  assert.equal(response.fiveHour.used, 0.08);
+  assert.equal(response.sevenDay.at, now);
+  fs.writeFileSync(history, JSON.stringify({ samples: [record(org), { ...record('other-org'), t: updated }] }));
+  store.latestUsageSample(updated);
+  assert.equal(store.latestCachedResponse(updated, org), null);
+  fs.rmSync(history);
+  store.latestUsageSample(updated);
+  assert.equal(store.latestCachedResponse(updated, 'unrelated-cli'), null);
+  assert.equal(store.latestCachedResponse(updated, org).fiveHour.at, updated);
+});

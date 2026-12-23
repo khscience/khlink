@@ -12,3 +12,4 @@ feedback-service/* text eol=lf
 
 # The macOS connector script runs under bash on a Mac.
 fengzhu-connect/scripts/khlink-macos.sh text eol=lf
+fengzhu-connect/macos-adapter/build.sh text eol=lf

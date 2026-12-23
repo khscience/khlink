@@ -3,7 +3,7 @@ const {loginLabel}=require('../src/codex-profiles');
 const tick=()=>new Promise(r=>setImmediate(r));
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{resolve,reject,promise};}
 const snapshot=(profiles=[{id:'default',name:'默认账号',primary:true,running:true,record:null}])=>({profiles,selected:'default',available:true,isolatedSupported:true,root:'G:\\Fixture',desktopVersion:'fixture'});
-function page(handlers={},initial='remote',features) {
+function page(handlers={},initial='workbench',features) {
   class Element {
     constructor(id){this.id=id;this.children=[];this.attrs={};this.dataset={};this.style={};this.events={};this.classes=new Set();this.value='';this.textContent='';
       this.classList={add:n=>this.classes.add(n),remove:n=>this.classes.delete(n),contains:n=>this.classes.has(n),toggle:(n,on)=>{on=on??!this.classes.has(n);on?this.classes.add(n):this.classes.delete(n);return on;}};}
@@ -22,6 +22,9 @@ function page(handlers={},initial='remote',features) {
   if(features)context.KH_FEATURES=features;
   for(const file of ['profile-management.js','profiles.js','codex-profiles.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../src',file),'utf8'),context,{filename:file});
   for(const f of events.DOMContentLoaded||[])f();
+  // Account workflows enter from the workbench through the visible navigation.
+  const nav = elements.get('nav-' + initial);
+  if (nav && !nav.classList.contains('hidden') && (!['claude','codex'].includes(initial) || features?.accountSwitch !== false)) nav.events.click();
   return{elements,calls,context,intervals,click:async id=>elements.get(id).events.click(),key:key=>{for(const f of events.keydown||[])f({key,preventDefault(){}});},submit:()=>elements.get('codex-name-form').events.submit({preventDefault(){}}),all:id=>all(elements.get(id)),text:id=>all(elements.get(id)).map(x=>x.textContent).join(' ')};
 }
 
@@ -126,18 +129,18 @@ test('production gate hides Claude account switching and keeps the caches untouc
   assert.equal(a.elements.get('claude-view').classList.contains('hidden'),true);
   assert.equal(a.elements.get('nav-claude').classList.contains('hidden'),true);
   assert.equal(a.elements.get('sheet-claude').classList.contains('hidden'),true);
-  assert.equal(a.elements.get('page-title').textContent,'手机远程控制');
+  assert.equal(a.elements.get('page-title').textContent,'聚合对话');
   assert.equal(a.elements.get('page-group').textContent,'工作区');
   assert.ok(!a.calls.some(c=>c.name==='claude_profiles'));
   assert.ok(!a.calls.some(c=>/claude_profile|claude_switch/.test(c.name)));
 });
 test('production hides the unfinished account switch navigation completely',async()=>{
-  const a=page({},'remote',{claudeAccountSwitch:false,accountSwitch:false});await tick();
+  const a=page({},'workbench',{claudeAccountSwitch:false,accountSwitch:false});await tick();
   assert.equal(a.elements.get('nav-accounts').classList.contains('hidden'),true);
   assert.equal(a.elements.get('account-navigation').classList.contains('hidden'),true);
   assert.equal(a.elements.get('nav-accounts').attrs['aria-hidden'],'true');
   assert.equal(a.elements.get('nav-accounts').classes.has('nav-soon'),false);
-  assert.equal(a.elements.get('page-title').textContent,'手机远程控制');
+  assert.equal(a.elements.get('page-title').textContent,'聚合对话');
 });
 test('desktop account cards show official identity separately from editable remarks',async()=>{
   const a=page({claude_profiles:()=>({configured:true,active:'primary',profiles:[{id:'primary',name:'工作账号',sessions:16,active:true,identity:{status:'matched',accountId:'11111111-2222-4333-8444-555555555555',shortId:'11111111…5555'}}]})},'claude');await tick();
@@ -152,7 +155,7 @@ test('a changed Claude account is called out instead of showing a previous ident
   assert.match(a.text('claude-accounts'),/账号已变化，请核对本地登记/);
   assert.ok(!a.text('claude-accounts').includes('undefined'));
 });
-test('remembered Codex page reads once without switching any real account',async()=>{
+test('opening the Codex page reads once without switching any real account',async()=>{
   const a=page({},'codex');await tick();assert.equal(a.calls.filter(x=>x.name==='codex_profiles').length,1);assert.ok(!a.calls.some(x=>/open|switch|create/.test(x.name)));
   assert.match(a.text('codex-accounts'),/暂无记录/);assert.ok(!a.text('codex-accounts').includes('100%'));
 });
@@ -211,10 +214,10 @@ test('closed account switching only says it is not open yet and never shows its 
   const features=fs.readFileSync(path.join(__dirname,'../src/features.js'),'utf8');
   assert.match(features,/accountSwitch:\s*false/);
   const toasts=[];const a=page({},'codex',{claudeAccountSwitch:false,accountSwitch:false});a.context.toast=m=>toasts.push(m);await tick();
-  assert.equal(a.elements.get('page-title').textContent,'手机远程控制');
+  assert.equal(a.elements.get('page-title').textContent,'聚合对话');
   for(const id of ['account-navigation','codex-view','claude-view','sheet-codex','sheet-claude'])assert.equal(a.elements.get(id).classList.contains('hidden'),true,id);
   await a.click('nav-accounts');
   assert.deepEqual(toasts,['账号切换功能开发完善中，暂未开放']);
   assert.equal(a.elements.get('account-navigation').classList.contains('hidden'),true);
-  assert.equal(a.elements.get('remote-view').classList.contains('hidden'),false);
+  assert.equal(a.elements.get('workbench-view').classList.contains('hidden'),false);
 });

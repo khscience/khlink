@@ -65,8 +65,17 @@ export class KhQuantIdentityService {
     if (!/^[A-Za-z0-9_-]{43,128}$/.test(input.codeChallenge)) throw new UnauthorizedException('Invalid PKCE code challenge')
     const redirectUri = validateRedirectUri(input.redirectUri)
     const config = this.config()
+    const now = Date.now()
+    for (const [key, item] of this.pending) {
+      if (item.expiresAt <= now) this.pending.delete(key)
+    }
+    while (this.pending.size >= 10_000) {
+      const oldest = this.pending.keys().next().value
+      if (oldest === undefined) break
+      this.pending.delete(oldest)
+    }
     const state = randomUUID()
-    const expiresAt = Date.now() + 5 * 60_000
+    const expiresAt = now + 5 * 60_000
     this.pending.set(state, { codeChallenge: input.codeChallenge, redirectUri, expiresAt })
     const url = new URL(config.authorizeUrl)
     url.searchParams.set('response_type', 'code')
@@ -101,18 +110,48 @@ export class KhQuantIdentityService {
   }
 
   private async exchangeCode(config: OAuthConfig, code: string, codeVerifier: string, redirectUri: string): Promise<string> {
-    const response = await fetch(config.tokenUrl, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: config.clientId, code_verifier: codeVerifier, redirect_uri: redirectUri }) })
+    let response: Response
+    try {
+      response = await fetch(config.tokenUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: config.clientId, code_verifier: codeVerifier, redirect_uri: redirectUri }),
+        signal: AbortSignal.timeout(10_000),
+      })
+    } catch {
+      throw new ServiceUnavailableException('Account authorization provider is unavailable')
+    }
     if (!response.ok) throw new UnauthorizedException('Account authorization exchange failed')
-    const body = await response.json() as { access_token?: string }
-    if (!body.access_token) throw new UnauthorizedException('Account authorization response is invalid')
+    let body: { access_token?: string }
+    try {
+      body = await response.json() as { access_token?: string }
+    } catch {
+      throw new UnauthorizedException('Account authorization response is invalid')
+    }
+    if (!body || typeof body !== 'object' || typeof body.access_token !== 'string' || !body.access_token) {
+      throw new UnauthorizedException('Account authorization response is invalid')
+    }
     return body.access_token
   }
 
   private async profile(config: OAuthConfig, token: string): Promise<KhQuantProfile> {
-    const response = await fetch(config.profileUrl, { headers: { authorization: `Bearer ${token}` } })
+    let response: Response
+    try {
+      response = await fetch(config.profileUrl, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
+      })
+    } catch {
+      throw new ServiceUnavailableException('Account profile provider is unavailable')
+    }
     if (!response.ok) throw new UnauthorizedException('Account profile lookup failed')
-    const body = await response.json() as Record<string, unknown>
+    let body: Record<string, unknown>
+    try {
+      body = await response.json() as Record<string, unknown>
+    } catch {
+      throw new UnauthorizedException('Account profile response is invalid')
+    }
+    if (!body || typeof body !== 'object') throw new UnauthorizedException('Account profile response is invalid')
     const subject = String(body.sub ?? body.id ?? '')
     if (!subject) throw new UnauthorizedException('Account profile has no subject')
     return { subject, displayName: String(body.name ?? body.nickname ?? subject), avatarUrl: typeof body.picture === 'string' ? body.picture : undefined,
@@ -120,8 +159,15 @@ export class KhQuantIdentityService {
   }
 
   private async membership(config: OAuthConfig, token: string): Promise<KhQuantMembership> {
-    const response = await fetch(config.entitlementUrl, { headers: { authorization: `Bearer ${token}` } })
-    if (!response.ok) return { state: 'unavailable' }
-    return normalizeMembership(await response.json())
+    try {
+      const response = await fetch(config.entitlementUrl, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) return { state: 'unavailable' }
+      return normalizeMembership(await response.json())
+    } catch {
+      return { state: 'unavailable' }
+    }
   }
 }

@@ -117,6 +117,7 @@ test('describes files, searches and generic tools', () => {
 test('maps turn reasons and answerable questions', () => {
   assert.equal(turnStatus({ kind: 'error' }), 'failed');
   assert.equal(turnStatus({ kind: 'cancelled' }), 'interrupted');
+  assert.equal(turnStatus({ kind: 'aborted', reason: { kind: 'user' } }), 'interrupted');
   assert.equal(turnStatus({ kind: 'completed' }), 'completed');
   const waiting = waitingFor({ projections: { values: { userQuestions: { active: [{
     callId: 'call-1', state: 'open', questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }] }],
@@ -271,12 +272,26 @@ test('a question DSH no longer holds is answered on the desktop card, one label 
   const typed = await ctx.dshCommand({ action: 'claude.desktop.answer', args: { threadId: 'dsh-s1', answers: [{ labels: [], other: '先做网页' }, { labels: ['局域网'] }] } });
   assert.equal(typed.ok, false, 'typed answers cannot be clicked in; the phone says so');
   assert.equal(runs.length, 1);
+
+  apiAnswers = null;
+  const args = { threadId: 'dsh-s1', requestId: 'uq:old', answers: [{ labels: ['Web'] }, { labels: ['局域网'] }] };
+  assert.equal((await ctx.dshCommand({ action: 'claude.desktop.answer', args })).ok, false);
+  assert.equal(apiAnswers, null);
+
+  args.requestId = 'uq:call_1';
+  const fresh = { sessionId: 's1', projections: { values: { title: '生成的新标题' } } };
+  ctx.dsh.sessionList = async () => [fresh];
+  assert.equal((await ctx.dshCommand({ action: 'claude.desktop.answer', args })).ok, true);
+  assert.equal(runs.at(-1).title, '生成的新标题');
+  ctx.dsh.sessionList = async () => [fresh, { ...fresh, sessionId: 's2' }];
+  assert.equal((await ctx.dshCommand({ action: 'claude.desktop.answer', args })).ok, false);
+  assert.equal(runs.length, 2);
 });
 
 test('a session whose events end below the summary asOfSeq is synced once, and an unchanged list row is not uploaded again', async () => {
   await require('../src/crypto').ready();
   const id = 'dsh-recording-x'; const puts = []; let pages = 0;
-  const meta = { sessionId: 'recording-x', syncedSeq: -1, itemsSchema: 5, pendingCalls: {} };
+  const meta = { sessionId: 'recording-x', syncedSeq: -1, itemsSchema: 6, pendingCalls: {} };
   const ctx = { ...methods, dshThreads: new Map([[id, meta]]), dshWorkspace: { loaded: false },
     config: { accountKey: Buffer.alloc(32, 3).toString('base64') },
     api: { path: (p) => p, request: async (p, opts) => { puts.push(p); return {}; } },
@@ -293,11 +308,25 @@ test('a session whose events end below the summary asOfSeq is synced once, and a
   meta.title = '新标题';
   await ctx.uploadDshIndex(id, meta);
   assert.equal(puts.length, 2);
+  ctx.dsh.sessionPage = async () => ({ records: [{ event: event('turn/end', 207, { reason: { kind: 'cancelled' } }) }] });
+  summary.projections.asOfSeq = 28200;
+  await ctx.syncDshSession(summary);
+  assert.equal(meta.lastEventSeq, 207);
+  assert.equal(meta.terminalStatus, 'interrupted');
+
+  // A host already indexed by v5 can contain a user abort marked complete.
+  meta.itemsSchema = 5;
+  meta.terminalStatus = meta.announcedStatus = 'completed';
+  ctx.dsh.sessionPage = async () => ({ records: [{ event: event('turn/end', 207, { reason: { kind: 'aborted', reason: { kind: 'user' } } }) }] });
+  await ctx.syncDshSession(summary);
+  assert.equal(meta.terminalStatus, 'interrupted');
+  assert.equal(meta.announcedStatus, 'interrupted');
+  assert.equal(await ctx.syncDshSession(summary), false);
 });
 
 test('a waiting row from an older connector is published again in the new shape', async () => {
   const id = 'dsh-session-approval-shape';
-  const meta = { sessionId: 'session-approval-shape', syncedSeq: 12, pendingCalls: {}, itemsSchema: 5, title: '等待审批', running: true, model: '', effort: '', permissionMode: '',
+  const meta = { sessionId: 'session-approval-shape', syncedSeq: 12, pendingCalls: {}, itemsSchema: 6, title: '等待审批', running: true, model: '', effort: '', permissionMode: '',
     pendingApprovals: { a1: { id: 'a1', toolName: 'pwsh', callId: 'c1', reason: '删除文件', askedAt: 100 } },
     waiting: { kind: 'approval', tool: 'approval', requestId: 'ap:a1', summary: '删除文件', description: '', questions: [] }, pinned: false, pinOrder: -1, archived: false, unread: false };
   const uploads = [];
@@ -325,6 +354,35 @@ test('a new DSH session gets the Windows form of its folder, so the desktop list
   assert.equal(normalizeDshCwd('I:\x5ctmp\x5ckhlink-test\x5c'), 'I:\x5ctmp\x5ckhlink-test');
   assert.equal(normalizeDshCwd('I:/'), 'I:\x5c');
   assert.equal(normalizeDshCwd(''), '');
+});
+
+test('DSH finds the pinned row using its icon and keeps literal title suffixes distinct', { skip: process.platform !== 'win32' }, () => {
+  const { execFileSync } = require('node:child_process');
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $tree = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/dsh-answer.ps1'),[ref]$null,[ref]$null)
+    $fn = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Find-SessionRows'},$true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    function New-Row($name,$badge) {
+      $r = [pscustomobject]@{Current=@{Name=$name};Badge=$badge}
+      $r | Add-Member ScriptMethod FindAll { if ($this.Badge) { [pscustomobject]@{Current=@{Name=$this.Badge}} } }
+      $r
+    }
+    $root = [pscustomobject]@{}
+    $root | Add-Member ScriptMethod FindFirst { $null }
+    function Get-Elements { $script:fixture }
+    $script:fixture = @(New-Row '等待回答 测试卡 已置顶' '已置顶')
+    if (@(Find-SessionRows $root '测试卡').Count -ne 1) { throw 'pinned title missed' }
+    $script:fixture = @(New-Row '等待回答 测试卡 已置顶' '')
+    if (@(Find-SessionRows $root '测试卡').Count -ne 0) { throw 'literal title shortened' }
+    if (@(Find-SessionRows $root '测试卡 已置顶').Count -ne 1) { throw 'literal title missed' }
+    $script:fixture += New-Row '等待回答 测试卡 已置顶 已置顶' '已置顶'
+    if (@(Find-SessionRows $root '测试卡 已置顶').Count -ne 2) { throw 'ambiguous title hidden' }
+  `;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    { cwd: path.join(__dirname, '..'), windowsHide: true, timeout: 15000 });
 });
 
 test('DSH window automation runs on Windows PowerShell, which every Windows has', async () => {

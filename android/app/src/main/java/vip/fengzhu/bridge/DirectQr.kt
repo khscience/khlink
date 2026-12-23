@@ -67,6 +67,7 @@ internal object DirectQr {
             .put("key", key).put("stun", flags and 1 != 0)
             .put("signaling", JSONObject().put("v", 1).put("transport", "udp").put("endpoints", endpoints))
             .put("sdp", compactSdp(ufrag, pwd, fingerprint, candidates))
+        if (flags and 8 != 0) value.put("skyPreview", true)
         if (tunnel != null) value.put("tunnel", tunnel)
         return value
     }

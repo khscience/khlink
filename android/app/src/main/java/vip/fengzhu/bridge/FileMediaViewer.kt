@@ -228,7 +228,8 @@ private fun PdfPage(pdf: PdfRenderer, index: Int) {
         }
     }
     val image = rendered?.getOrNull()
-    DisposableEffect(image) { onDispose { image?.recycle() } }
+    // On API 26+ Bitmap pixel buffers are freed automatically on GC without
+    // manual recycle(); calling recycle() in onDispose races Compose RenderThread.
     when {
         image != null -> Image(image.asImageBitmap(), "第 ${index + 1} 页", Modifier.fillMaxWidth())
         rendered?.isFailure == true -> Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) { Text("第 ${index + 1} 页无法预览") }

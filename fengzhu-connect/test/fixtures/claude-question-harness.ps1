@@ -23,7 +23,13 @@ function Root {
   $root = New-Control 'window' $CT::Window
   if (-not $script:pending) { return $root }
   $page = $f.pages[$script:pageIndex]
-  $group = New-Control $page.question $CT::Group
+  $caption = $page.question
+  # Claude Desktop 19.39161 suffixes the group name and has no Skip/Submit/Other buttons.
+  if ($f.claude19) {
+    $caption += $(if ($page.multi) { ' Choose one or more of ' } else { ' Choose one of ' }) + $page.options.Count + ' options.'
+    if ($f.pages.Count -gt 1) { $caption += ' Question ' + ($script:pageIndex + 1) + ' of ' + $f.pages.Count }
+  }
+  $group = New-Control $caption $CT::Group
   $n = 0
   foreach ($o in $page.options) {
     $n++
@@ -31,12 +37,17 @@ function Root {
     $type = if ($page.multi) { $CT::CheckBox } else { $CT::Button }
     $group.Children += New-Control $name $type ('option:' + $o.name) (-not $f.legacy -or $page.multi)
   }
-  $group.Children += New-Control $(if ($f.legacy -and -not $page.multi) { 'Other 9' } else { 'Other' }) $CT::Button 'other' (-not $f.legacy -or $page.multi)
-  $group.Children += New-Control 'Skip' $CT::Button 'skip'
-  $group.Children += New-Control $(if ($script:pageIndex -eq $f.pages.Count - 1) { 'Submit' } else { 'Next' }) $CT::Button 'next'
+  $isLast = $script:pageIndex -eq $f.pages.Count - 1
+  if ($f.claude19) {
+    $group.Children += New-Control $(if (-not $isLast) { 'Next question' } elseif ($f.pages.Count -gt 1) { 'Send all' } else { 'Send' }) $CT::Button 'next'
+  } else {
+    $group.Children += New-Control $(if ($f.legacy -and -not $page.multi) { 'Other 9' } else { 'Other' }) $CT::Button 'other' (-not $f.legacy -or $page.multi)
+    $group.Children += New-Control 'Skip' $CT::Button 'skip'
+    $group.Children += New-Control $(if ($isLast) { 'Submit' } else { 'Next' }) $CT::Button 'next'
+  }
   if ($f.ambiguous) { $group.Children += $group.Children[0] }
   $root.Children += $group
-  $previous = New-Control 'Show previous question' $CT::Button 'previous'
+  $previous = New-Control $(if ($f.claude19) { 'Previous question' } else { 'Show previous question' }) $CT::Button 'previous'
   $previous.Current.IsEnabled = $script:pageIndex -gt 0
   $root.Children += $previous
   # A completed historical card with the same caption must never be chosen.
@@ -68,6 +79,8 @@ function Set-Toggle($button, $on) {
   if ($on) {
     if (-not $f.pages[$script:pageIndex].multi) { $a.labels = @(); $a.other = '' }
     $a.labels = @($a.labels | Where-Object { $_ -ne $name }) + @($name)
+    # Claude Desktop 19.39161 moves to the next page as soon as a single choice is set.
+    if ($f.claude19 -and -not $f.pages[$script:pageIndex].multi -and $script:pageIndex -lt $f.pages.Count - 1) { $script:pageIndex++ }
   } else { $a.labels = @($a.labels | Where-Object { $_ -ne $name }) }
   return $true
 }

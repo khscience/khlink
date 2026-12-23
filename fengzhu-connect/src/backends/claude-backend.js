@@ -9,7 +9,7 @@
 // from the child env so a host session's injected desktop-app auth is never
 // borrowed — the CLI uses its own `claude /login` session only.
 const { EventEmitter } = require('node:events');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -79,11 +79,9 @@ function permissionArgs(approveMode) {
     : ['--permission-mode', mode, '--permission-prompt-tool', 'stdio'];
 }
 
-// The command line runs a phone's turn when the desktop app is not open (after
-// a restart, say). Its own login is separate, and its English "Not logged in ·
-// Please run /login" told the phone nothing it could act on.
+// The CLI can be selected explicitly even while Claude Desktop is running.
 function cliErrorText(text) {
-  if (/not logged in|please run \/login/i.test(text)) return '电脑上的 Claude 桌面版没有打开，命令行 Claude 也没有登录，这条消息没有发出。请先在电脑上打开 Claude 桌面版再发。';
+  if (/not logged in|please run \/login/i.test(text)) return 'Claude Code 命令行尚未登录。可在电脑的 Claude Code 中运行 /login，或打开 Claude 桌面版并使用前台模式重试。';
   return text;
 }
 
@@ -108,15 +106,34 @@ class ClaudeSession {
   write(obj) { if (this.alive()) this.child.stdin.write(`${JSON.stringify(obj)}\n`); }
 }
 
+// The npm install on Windows; elsewhere the first `claude` on PATH or in the
+// usual install folders (a Mac launchd service has a short PATH; 2026-11-29 a
+// Mac tried .../npm/node_modules/.../claude.exe and every task failed).
+function defaultClaudeBin({ platform = process.platform, env = process.env, home = os.homedir(), exists = fs.existsSync } = {}) {
+  if (platform === 'win32') {
+    return path.join(env.APPDATA ? path.join(home, 'AppData', 'Roaming') : home, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+  }
+  const dirs = [...String(env.PATH || '').split(':').filter(Boolean),
+    path.posix.join(home, '.local', 'bin'), path.posix.join(home, '.claude', 'local'), path.posix.join(home, '.local', 'npm', 'bin'),
+    path.posix.join(home, '.npm-global', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  for (const dir of dirs) {
+    const candidate = path.posix.join(dir, 'claude');
+    try { if (exists(candidate)) return candidate; } catch { /* next */ }
+  }
+  return 'claude';
+}
+
 class ClaudeBackend extends EventEmitter {
   constructor(config = {}, options = {}) {
     super();
     this.config = config;
     this.spawnFn = options.spawnFn || spawn;
+    this.execFileFn = options.execFileFn || execFile;
     this.claudeBin = options.claudeBin
       || process.env.KH_LINK_CLAUDE_BIN
-      || path.join(process.env.APPDATA ? path.join(os.homedir(), 'AppData', 'Roaming') : os.homedir(), 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+      || defaultClaudeBin();
     this.now = options.now || Date.now;
+    this.resolveCwd = options.resolveCwd || null;
     this.idleExitMs = options.idleExitMs || IDLE_EXIT_MS;
     this.maxConcurrent = options.maxConcurrent || MAX_CONCURRENT;
     this.sessions = new Map(); // threadId -> ClaudeSession
@@ -213,6 +230,33 @@ class ClaudeBackend extends EventEmitter {
     session.pendingApprovals.clear();
   }
 
+  currentBinary() {
+    // The desktop app can replace its bundled executable during an update.
+    if (this.resolveBin) { try { const found = this.resolveBin(); if (found?.bin) this.claudeBin = found.bin; } catch { /* use the configured binary */ } }
+    return this.claudeBin;
+  }
+
+  async checkWorkbenchLogin(threadId, workdir) {
+    const session = this.sessions.get(threadId);
+    if (session?.alive() && session.status === 'running') return;
+    const cwd = session?.workdir || workdir;
+    const opts = { cwd: this.resolveCwd ? this.resolveCwd(cwd) : cwd, env: cleanEnv(), windowsHide: true, timeout: 3000, maxBuffer: 32768 };
+    // Older CLIs and third-party providers can have no usable status response.
+    // Only an explicit signed-out response from the first-party CLI stops a send.
+    const signedOut = await new Promise(resolve => {
+      this.execFileFn(this.currentBinary(), ['auth', 'status', '--json'], opts, (error, stdout) => {
+        if (error && error.code !== 1) return resolve(false);
+        try {
+          const status = JSON.parse(stdout);
+          resolve(status.loggedIn === false && status.authMethod === 'none' && status.apiProvider === 'firstParty');
+        } catch { resolve(false); }
+      });
+    });
+    if (signedOut) {
+      throw Object.assign(new Error('Claude Code 后台尚未登录。可将驱动改为“前台”重试，或在电脑的 Claude Code 中运行 /login 后重试。'), { code: 'CLAUDE_CLI_SIGNED_OUT', delivery: 'not_sent' });
+    }
+  }
+
   ensureProcess(session) {
     if (session.alive()) {
       if (session.spawnedSig === this.launchSig(session) || session.status === 'running') return session;
@@ -230,31 +274,41 @@ class ClaudeBackend extends EventEmitter {
     if (session.model) args.push('--model', session.model);
     if (session.effort) args.push('--effort', session.effort);
     if (session.sessionId) args.push('--resume', session.sessionId);
-    // The desktop app updates its bundled Claude Code in place: the version
-    // folder found at start-up can lose its claude.exe (seen: ENOENT on
-    // 2.1.281 mid-update). Look again before every start.
-    if (this.resolveBin) { try { const found = this.resolveBin(); if (found?.bin) this.claudeBin = found.bin; } catch { /* keep */ } }
     // A missing working folder makes spawn fail with an ENOENT naming the program.
     const cwd = this.resolveCwd ? this.resolveCwd(session.workdir) : session.workdir;
     if (this.resolveCwd && cwd && !fs.existsSync(cwd)) {
-      this.emit('error', { threadId: session.threadId, message: `这个会话的工作目录在电脑上已经不存在：${cwd}`, terminal: true });
-      return;
+      session.status = 'idle';
+      session.activeTurnId = null;
+      session.pendingApprovals.clear();
+      const message = `这个会话的工作目录在电脑上已经不存在：${cwd}`;
+      this.emit('status', { threadId: session.threadId, status: 'failed' });
+      if (this.listenerCount('error') > 0) this.emit('error', { threadId: session.threadId, message, terminal: true });
+      throw Object.assign(new Error(message), { delivery: 'not_sent', code: 'CWD_MISSING' });
     }
-    const child = this.spawnFn(this.claudeBin, args, {
+    const child = this.spawnFn(this.currentBinary(), args, {
       cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     session.child = child;
     session.spawnedSig = this.launchSig(session);
     session.buffer = '';
+    child.stdin?.on?.('error', () => {});
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.onStdout(session, chunk));
     child.stderr?.setEncoding?.('utf8');
+    child.stderr?.resume?.();
     // Ignore a late exit from a process that was already replaced.
     child.on('exit', (code) => { if (session.child === child) this.onExit(session, code); });
     child.on('error', (error) => {
       // spawn ENOENT names the program but is also what Windows says for a missing working folder.
       const detail = error?.code === 'ENOENT' ? ` (bin ${fs.existsSync(this.claudeBin) ? 'ok' : 'missing'}, cwd ${session.workdir} ${session.workdir && fs.existsSync(session.workdir) ? 'ok' : 'missing'})` : '';
       console.error(`[fengzhu-connect] claude spawn failed: ${error?.message || error}${detail}`);
+      if (session.child === child) {
+        session.child = null;
+        session.status = 'idle';
+        session.activeTurnId = null;
+        session.pendingApprovals.clear();
+        this.emit('status', { threadId: session.threadId, status: 'failed' });
+      }
       this.emit('error', { threadId: session.threadId, message: String(error?.message || error), terminal: true });
     });
     return session;
@@ -264,6 +318,7 @@ class ClaudeBackend extends EventEmitter {
     if (session.child && session.child.exitCode === null && !session.child.killed) return;
     const wasRunning = session.status === 'running';
     session.child = null; session.status = 'idle';
+    session.pendingApprovals.clear();
     if (wasRunning) {
       // A crash mid-turn: surface a failure and clear the active turn.
       session.activeTurnId = null;
@@ -308,6 +363,7 @@ class ClaudeBackend extends EventEmitter {
         const turnId = session.activeTurnId;
         session.activeTurnId = null;
         session.assistantText = '';
+        session.pendingApprovals.clear();
         const failed = event.is_error === true || (event.subtype && event.subtype !== 'success');
         this.emit('status', { threadId, status: failed ? 'failed' : 'completed' });
         if (failed) this.emit('error', { threadId, message: cliErrorText(String(event.result || event.subtype || 'claude 执行失败')), terminal: true });
@@ -354,7 +410,9 @@ class ClaudeBackend extends EventEmitter {
     if (approveMode) session.approveMode = approveMode;
     if (model) session.model = normalizeModel(model);
     if (effort) session.effort = normalizeEffort(effort);
-    this.ensureProcess(session);
+    if (!this.ensureProcess(session)) {
+      throw Object.assign(new Error('这个会话的工作目录在电脑上已经不存在'), { delivery: 'not_sent', code: 'CWD_MISSING' });
+    }
     session.status = 'running';
     session.activeTurnId = turnId || crypto.randomUUID();
     session.assistantText = '';
@@ -424,4 +482,4 @@ function summarizeToolInput(toolName, input) {
   return '';
 }
 
-module.exports = { cliErrorText, normalizePermissionMode, PERMISSION_MODES: PERMISSION_MODES_LIST, ClaudeBackend, CLAUDE_CAPABILITIES, toolItemType, cleanEnv, buildContent, normalizeEffort, normalizeModel };
+module.exports = { cliErrorText, normalizePermissionMode, PERMISSION_MODES: PERMISSION_MODES_LIST, ClaudeBackend, defaultClaudeBin, CLAUDE_CAPABILITIES, toolItemType, cleanEnv, buildContent, normalizeEffort, normalizeModel };

@@ -53,7 +53,7 @@ for (const explicitlyQueued of [false, true]) {
     self.codex.request = async (method, params) => {
       calls.push(method);
       if (method === 'thread/queue/add') return { queuedSubmission: { id: 'q1', clientUserMessageId: params.clientUserMessageId } };
-      assert.equal(method, 'thread/queue/delete'); return {};
+      assert.equal(method, 'thread/queue/delete'); return { deleted: true };
     };
     self.codexDesktopSteer = { steer: async value => { windowRequests.push(value); return { code: 'queued', delivery: 'confirmed' }; } };
     const result = await self.command({ ...request(), ...(explicitlyQueued ? { action: 'followup.enqueue' } : {}) }, 'phone');
@@ -69,7 +69,9 @@ test('an ordinary Desktop text starts immediately when the actual window is idle
   self.desktopAdapter = { probe: async () => ({ code: 'task_active' }) };
   self.codex.request = async (method, params) => {
     calls.push(method);
-    return method === 'thread/queue/add' ? { queuedSubmission: { id: 'q1', clientUserMessageId: params.clientUserMessageId } } : {};
+    if (method === 'thread/queue/add') return { queuedSubmission: { id: 'q1', clientUserMessageId: params.clientUserMessageId } };
+    assert.equal(method, 'thread/queue/delete');
+    return { deleted: true };
   };
   self.codexDesktopSteer = { steer: async value => { assert.equal(value.mode, 'queue'); return { code: 'sent', delivery: 'confirmed' }; } };
   const result = await self.command(request(), 'phone');
@@ -348,4 +350,65 @@ test('a failed immediate lookup stays visible and manual retry steers the same a
   assert.equal(self.followups.get('answer').state, 'started');
   assert.equal(self.followups.get('answer').blocking, false);
   assert.equal(self.calls.length, 0, 'does not write the input to the protocol queue a second time');
+});
+
+test('stopping a task that no longer runs clears its stale running state instead of failing', async () => {
+  const self = fixture(); self.executeCommand = Connector.prototype.executeCommand;
+  self.threadOwnership = { get: () => ({ owner: 'khlink', hostPid: 123 }) };
+  self.desktopStatuses.set('thread-05', 'mobile_running');
+  const published = [];
+  self.publishThreadStatus = (id, status, force, meta) => published.push([id, status, meta?.quiet === true]);
+  self.log = () => {};
+  self.desktopAdapter = { interrupt: async () => { throw new Error('Stop button was not found in Codex Desktop'); } };
+  self.codex = { mode: 'host', ready: true, host: { state: { pid: 123 } }, request: async (method) => {
+    if (method === 'thread/turns/list') return { data: [{ id: 'old', status: 'completed' }] };
+    assert.fail(`unexpected ${method}`);
+  } };
+  const result = await self.executeCommand({ action: 'turn.stop', args: { threadId: 'thread-05' } });
+  assert.equal(result.notRunning, true);
+  assert.deepEqual(published, [['thread-05', 'completed', true]]);
+  // A real desktop failure on a task that does run is still reported.
+  self.codex.request = async (method) => {
+    if (method === 'thread/turns/list') return { data: [{ id: 'live', status: 'inProgress' }] };
+    throw new Error('interrupt refused');
+  };
+  self.threadState.set('thread-05', {});
+  await assert.rejects(self.executeCommand({ action: 'turn.stop', args: { threadId: 'thread-05' } }), /Stop button was not found/);
+});
+
+test('on a Mac a task the Codex app also shows is sent and stopped by the connector, not through the window', async () => {
+  const self = fixture(); self.codexDesktopUiDriven = () => false;
+  let background = 0;
+  self.desktopAdapter = { probe: async () => assert.fail('the Mac does not drive the Codex window'), dispatch: async () => assert.fail('no window send'),
+    interrupt: async () => assert.fail('no window stop') };
+  self.executeQueuedBackgroundTurn = async () => { background++; };
+  self.threadOwnership = { get: () => ({ owner: 'desktop', source: 'probe' }) };
+  const result = await self.command({ ...request(), action: 'followup.enqueue' }, 'phone');
+  assert.equal(background, 1); assert.equal(result.item.state, 'started');
+  self.executeCommand = Connector.prototype.executeCommand;
+  self.desktopStatuses.set('thread-04', 'desktop_running');
+  self.codex = { request: async (method, params) => {
+    if (method === 'thread/turns/list') return { data: [{ id: 'live', status: 'inProgress' }] };
+    assert.equal(method, 'turn/interrupt'); assert.equal(params.turnId, 'live'); return { stopped: true };
+  } };
+  self.desktopAdapter.interrupt = undefined;
+  assert.equal((await self.executeCommand({ action: 'turn.stop', args: { threadId: 'thread-04' } })).stopped, true);
+});
+
+test('on a Mac, "No active turn" for a task the Codex app is running does not mark it finished', async () => {
+  const self = fixture(); self.executeCommand = Connector.prototype.executeCommand; self.codexDesktopUiDriven = () => false;
+  self.threadOwnership = { get: () => ({ owner: 'desktop', source: 'probe' }) };
+  self.desktopStatuses.set('thread-06', 'desktop_running');
+  const published = [];
+  self.publishThreadStatus = (id, status) => published.push([id, status]);
+  self.log = () => {};
+  self.codex = { request: async (method) => {
+    if (method === 'thread/turns/list') return { data: [] };
+    throw new Error('No active turn to interrupt');
+  } };
+  await assert.rejects(self.executeCommand({ action: 'turn.stop', args: { threadId: 'thread-06' } }), /电脑上的 Codex 应用里运行/);
+  assert.deepEqual(published, []);
+  // A stale phone-started "running" is still cleared.
+  self.desktopStatuses.set('thread-06', 'mobile_running');
+  assert.equal((await self.executeCommand({ action: 'turn.stop', args: { threadId: 'thread-06' } })).notRunning, true);
 });

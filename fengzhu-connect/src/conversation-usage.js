@@ -2,6 +2,7 @@
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
 const { setImmediate: yieldLoop } = require('node:timers/promises');
+const { Worker } = require('node:worker_threads');
 const FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'total'];
 const zero = () => Object.fromEntries(FIELDS.map(key => [key, 0]));
 const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -256,6 +257,38 @@ class UsageAccumulator {
   }
 }
 
+let antigravityWorker = null;
+let antigravityRequestId = 0;
+function readAntigravityUsage(file, options) {
+  if (!antigravityWorker) {
+    const worker = new Worker(require.resolve('./backends/antigravity-usage-worker'));
+    const pending = new Map();
+    antigravityWorker = { worker, pending };
+    worker.on('message', ({ id, result, error }) => {
+      const request = pending.get(id);
+      if (!request) return;
+      pending.delete(id);
+      if (error) request.reject(new Error(error));
+      else request.resolve(result);
+      if (!pending.size) worker.unref();
+    });
+    const failed = error => {
+      if (worker === antigravityWorker?.worker) antigravityWorker = null;
+      for (const request of pending.values()) request.reject(error);
+      pending.clear();
+    };
+    worker.on('error', failed);
+    worker.on('exit', code => failed(new Error('反重力用量读取进程已退出（' + code + '）')));
+  }
+  const { worker, pending } = antigravityWorker;
+  const id = ++antigravityRequestId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.ref();
+    worker.postMessage({ id, file, options });
+  });
+}
+
 class ConversationUsageReader {
   constructor({ chunkBytes = 256 * 1024, tailBytes = 8 * 1024 * 1024, rowBytes = 512 * 1024, maxFiles = 24, maxHistoryBytes = Infinity } = {}) {
     this.chunkBytes = chunkBytes; this.tailBytes = tailBytes; this.rowBytes = rowBytes; this.maxFiles = maxFiles; this.maxHistoryBytes = maxHistoryBytes;
@@ -263,9 +296,17 @@ class ConversationUsageReader {
     this.historyRequests = new Map();
   }
 
-  async read(backend, file, { historyFrom = 0, periods = null } = {}) {
-    if (!['codex', 'claude', 'pi'].includes(backend) || !file) return { schemaVersion: 1, backend, status: 'unavailable', reason: backend === 'antigravity' ? '反重力尚无可靠的 token 用量数据源' : '暂时找不到此对话的用量记录' };
+  async read(backend, file, { historyFrom = 0, periods = null, turnActive = null } = {}) {
+    if (!['codex', 'claude', 'pi', 'antigravity'].includes(backend) || !file) return { schemaVersion: 1, backend, status: 'unavailable', reason: '暂时找不到此对话的用量记录' };
     const windows = validPeriodStarts(periods) ? periods : null;
+    if (backend === 'antigravity') {
+      const key = JSON.stringify([backend, file, windows?.todayFrom, windows?.monthFrom, historyFrom, turnActive]);
+      const running = this.inFlight.get(key);
+      if (running) return running;
+      const work = readAntigravityUsage(file, { historyFrom, periods: windows, turnActive });
+      this.inFlight.set(key, work);
+      try { return await work; } finally { this.inFlight.delete(key); }
+    }
     const key = `${backend}:${file}${windows ? `:${windows.todayFrom}:${windows.monthFrom}` : ''}`;
     if (Number.isSafeInteger(historyFrom) && historyFrom > 1_000_000_000_000)
       this.historyRequests.set(key, Math.min(this.historyRequests.get(key) || historyFrom, historyFrom));
@@ -279,7 +320,16 @@ class ConversationUsageReader {
   }
 
   async readFile(backend, file, key, periods = null) {
-    const stat = await fs.stat(file);
+    let stat;
+    try {
+      stat = await fs.stat(file);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        this.states.delete(key);
+        return { schemaVersion: 1, backend, status: 'unavailable', reason: '此对话的本地记录已不存在' };
+      }
+      throw error;
+    }
     if (!stat.isFile()) throw new Error('用量来源不是对话文件');
     const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
     let state = this.states.get(key);

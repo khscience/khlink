@@ -5,6 +5,23 @@ const os = require('node:os');
 const path = require('node:path');
 const { FollowupStore } = require('../src/followup-store');
 
+test('the public queue shows the user caption and never substitutes delivery notes for an empty caption', () => {
+  const { publicItem } = require('../src/followup-store');
+  const { attachmentContextNote } = require('../src/attachment-privacy');
+  const file = { name: '图片.png', mimeType: 'image/png', size: 320, path: 'C:\\test\\图片.png' };
+  const remote = { name: 'other.png', mimeType: 'image/png', attachmentId: 'test-image-id', size: 5 };
+  const note = attachmentContextNote(file);
+  const remoteNote = attachmentContextNote(remote);
+  const attachments = [file, remote];
+  assert.equal(publicItem({ displayText: '', text: note, attachments: [file] }).text, '');
+  assert.equal(publicItem({ text: note, attachments: [file] }).text, '');
+  const user = '参考路径 C:\\test\\图片.png\r\n' + note + '\n是我的例子。';
+  assert.equal(publicItem({ text: [user, note, remoteNote].join('\n\n'), attachments }).text, user);
+  assert.equal(publicItem({ text: (note + '\n\n' + remoteNote).replaceAll('\n', '\r\n'), attachments }).text, '');
+  assert.equal(publicItem({ displayText: note, text: note + '\n\n' + note, attachments }).text, note);
+  assert.equal(publicItem({ text: note.replace('320 bytes', '123 bytes'), attachments }).text, note.replace('320 bytes', '123 bytes'));
+});
+
 test('old persisted protocol queue receipts remain waiting regardless of the recent-list busy flag', () => {
   const { publicItem } = require('../src/followup-store');
   const queued = { id: 'queued', state: 'desktop_queued', queueTransport: 'codex', blocking: false };

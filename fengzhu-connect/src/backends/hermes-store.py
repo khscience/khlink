@@ -55,6 +55,17 @@ def is_continuation(parent, child, reason, reset_edges):
 
 def connect():
     conn = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=5)
+    try:
+        conn.execute("select 1 from sqlite_master limit 1").fetchall()
+    except sqlite3.OperationalError as error:
+        # A WAL database whose -wal/-shm files are gone (Hermes not running)
+        # cannot be opened read-only: that would need creating -shm. With no
+        # -wal nobody is writing it, so read the file as it is. Anything else
+        # (a writer's lock) is a real error.
+        conn.close()
+        if "unable to open" not in str(error) or os.path.exists(DB + "-wal"):
+            raise
+        conn = sqlite3.connect("file:%s?mode=ro&immutable=1" % DB, uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
 

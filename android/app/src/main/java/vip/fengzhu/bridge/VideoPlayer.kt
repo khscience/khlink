@@ -40,7 +40,11 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -70,6 +74,20 @@ fun formatVideoTime(ms: Long): String {
     val h = total / 3600; val m = (total % 3600) / 60; val s = total % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
+
+internal fun shouldAutoStartPreparedVideo(
+    autoPlay: Boolean,
+    suspended: Boolean,
+    lifecycleState: Lifecycle.State,
+): Boolean = autoPlay && !suspended && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+
+/**
+ * Keep the screen awake only while this video is actively playing in view;
+ * pausing, ending, suspending for full-screen, erroring, or leaving the player
+ * releases the flag so the phone can auto-lock normally again.
+ */
+internal fun shouldKeepVideoScreenOn(playing: Boolean, suspended: Boolean): Boolean =
+    playing && !suspended
 
 /**
  * A video with the controls a phone player has: tap shows or hides them, the
@@ -122,6 +140,19 @@ internal fun KhVideoPlayer(
             delay(200)
         }
     }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val latestLifecycle by rememberUpdatedState(lifecycle)
+    val latestSuspended by rememberUpdatedState(suspended)
+    val latestAutoPlay by rememberUpdatedState(autoPlay)
+    val keepScreenOn = shouldKeepVideoScreenOn(playing, suspended)
+    // Pause video audio whenever the app goes to background or screen locks.
+    DisposableEffect(lifecycle, file) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) { pause(); controls = true }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     // Another player of this video took over: stop here, then continue from where it stopped.
     LaunchedEffect(suspended, prepared) {
         if (!prepared) return@LaunchedEffect
@@ -142,45 +173,102 @@ internal fun KhVideoPlayer(
         val videoModifier = if (aspect >= containerAspect) Modifier.fillMaxWidth().aspectRatio(aspect) else Modifier.fillMaxHeight().aspectRatio(aspect)
         // TextureView composites into the Compose dialog (unlike VideoView's
         // SurfaceView, which can stay behind the dialog and render black).
-        AndroidView(
-            factory = { context ->
-                TextureView(context).apply {
-                    val media = MediaPlayer()
-                    tag = media
-                    player = media
-                    media.setOnPreparedListener { ready ->
-                        if (ready.videoWidth > 0 && ready.videoHeight > 0) { aspect = ready.videoWidth.toFloat() / ready.videoHeight; onAspect(aspect) }
-                        duration = ready.duration.toLong().coerceAtLeast(0L)
-                        val start = VideoPositions.of(file).takeIf { it in 1 until duration - 500 } ?: 0L
-                        if (start > 0) ready.seekTo(start.toInt())
-                        position = start
-                        prepared = true
-                        if (autoPlay && !suspended) { ready.start(); playing = true; touchedAt = System.currentTimeMillis() }
-                        else ready.seekTo(start.toInt()) // shows the first frame
-                    }
-                    media.setOnCompletionListener { playing = false; ended = true; controls = true; position = duration; VideoPositions.set(file, 0L) }
-                    media.setOnErrorListener { _, _, _ -> onFailed(); true }
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-                            runCatching {
-                                media.setSurface(Surface(surfaceTexture))
-                                media.setDataSource(file.absolutePath)
-                                media.prepareAsync()
-                            }.onFailure { onFailed() }
+        // Setting keepScreenOn on this TextureView tells whichever Window hosts
+        // it (Activity for inline chat video, or Dialog for full-screen video)
+        // to hold FLAG_KEEP_SCREEN_ON strictly while playing and release it on
+        // pause, completion, error, detach, or suspension.
+        androidx.compose.runtime.key(file) {
+            AndroidView(
+                factory = { context ->
+                    TextureView(context).apply {
+                        this.keepScreenOn = keepScreenOn
+                        var activeMedia: MediaPlayer? = null
+                        var activeSurface: Surface? = null
+                        fun releasePlayback(savePosition: Boolean) {
+                            this@apply.keepScreenOn = false
+                            val currentMedia = activeMedia
+                            activeMedia = null
+                            if (savePosition && currentMedia != null) {
+                                runCatching { VideoPositions.set(file, currentMedia.currentPosition.toLong()) }
+                            }
+                            runCatching { currentMedia?.release() }
+                            runCatching { activeSurface?.release() }
+                            activeSurface = null
+                            tag = null
+                            player = null
+                            prepared = false
+                            playing = false
                         }
-                        override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) = Unit
-                        override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                            runCatching { VideoPositions.set(file, media.currentPosition.toLong()); media.release() }
-                            tag = null; player = null; prepared = false; playing = false
-                            return true
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                                releasePlayback(savePosition = false)
+                                val media = MediaPlayer()
+                                val surface = Surface(surfaceTexture)
+                                activeMedia = media
+                                activeSurface = surface
+                                tag = Pair(media, surface)
+                                player = media
+                                media.setOnPreparedListener { ready ->
+                                    if (activeMedia !== ready) return@setOnPreparedListener
+                                    if (ready.videoWidth > 0 && ready.videoHeight > 0) { aspect = ready.videoWidth.toFloat() / ready.videoHeight; onAspect(aspect) }
+                                    duration = ready.duration.toLong().coerceAtLeast(0L)
+                                    val start = VideoPositions.of(file).takeIf { it in 1 until duration - 500 } ?: 0L
+                                    if (start > 0) ready.seekTo(start.toInt())
+                                    position = start
+                                    prepared = true
+                                    if (shouldAutoStartPreparedVideo(latestAutoPlay, latestSuspended, latestLifecycle.currentState)) {
+                                        ready.start()
+                                        playing = true
+                                        this@apply.keepScreenOn = shouldKeepVideoScreenOn(playing = true, suspended = latestSuspended)
+                                        touchedAt = System.currentTimeMillis()
+                                    } else {
+                                        this@apply.keepScreenOn = false
+                                        ready.seekTo(start.toInt()) // shows the first frame
+                                    }
+                                }
+                                media.setOnCompletionListener {
+                                    if (activeMedia !== media) return@setOnCompletionListener
+                                    this@apply.keepScreenOn = false
+                                    playing = false; ended = true; controls = true; position = duration; VideoPositions.set(file, 0L)
+                                }
+                                media.setOnErrorListener { _, _, _ ->
+                                    if (activeMedia === media) {
+                                        releasePlayback(savePosition = false)
+                                        onFailed()
+                                    }
+                                    true
+                                }
+                                runCatching {
+                                    media.setSurface(surface)
+                                    media.setDataSource(file.absolutePath)
+                                    media.prepareAsync()
+                                }.onFailure {
+                                    releasePlayback(savePosition = false)
+                                    onFailed()
+                                }
+                            }
+                            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) = Unit
+                            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                                releasePlayback(savePosition = true)
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
                         }
-                        override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
                     }
-                }
-            },
-            modifier = videoModifier,
-            onRelease = { view -> (view.tag as? MediaPlayer)?.let { runCatching { it.release() } } },
-        )
+                },
+                update = { view ->
+                    if (view.keepScreenOn != keepScreenOn) view.keepScreenOn = keepScreenOn
+                },
+                modifier = videoModifier,
+                onRelease = { view ->
+                    view.keepScreenOn = false
+                    val holder = view.tag as? Pair<*, *>
+                    (holder?.first as? MediaPlayer)?.let { runCatching { it.release() } }
+                    (holder?.second as? Surface)?.let { runCatching { it.release() } }
+                    view.tag = null
+                },
+            )
+        }
         val shown = controls || !playing
         AnimatedVisibility(shown && prepared, enter = fadeIn(tween(150)), exit = fadeOut(tween(220))) {
             Box(

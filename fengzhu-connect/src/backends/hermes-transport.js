@@ -167,6 +167,7 @@ class HermesTransport {
       child.stderr.on('data', (chunk) => { if (err.length < 8192) err += chunk.toString('utf8'); });
       child.on('error', (error) => finish(error));
       child.on('close', (code) => finish(null, { code, stdout: Buffer.concat(out), stderr: err }));
+      child.stdin?.on?.('error', () => {});
       if (input != null) child.stdin.end(input); else child.stdin.end();
     });
   }

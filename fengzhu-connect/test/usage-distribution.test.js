@@ -59,6 +59,12 @@ test('DSH reads only the already known session', async () => {
   assert.equal(data.periods.all.total, 11); assert.deepEqual(calls, [['known', 6, 800]]);
 });
 
+test('DSH missing session returns unavailable instead of throwing repeated errors', async () => {
+  const client = { sessionPage: async () => { throw new Error('session "session-deleted" not found'); } };
+  const data = await readDshDistribution(client, { sessionId: 'session-deleted', syncedSeq: 0 }, periods);
+  assert.equal(data.status, 'unavailable');
+});
+
 test('statistics limit large historical scans and inspect the fork header', async t => {
   const fs = require('node:fs/promises'); const os = require('node:os'); const path = require('node:path');
   const { ConversationUsageReader } = require('../src/conversation-usage');

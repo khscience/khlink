@@ -61,8 +61,27 @@ function Invoke-Element($element) {
 # The sidebar list renders only rows near its view: a session far from it
 # (a new one at the bottom) is not in the UI tree until scrolled to.
 function Find-SessionRows($root, $title) {
-    $rows = { @(Get-Elements $root ([System.Windows.Automation.ControlType]::TreeItem) | Where-Object { $_.Current.Name -like "*$title*" }) }
-    $found = & $rows
+    $imageType = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Image)
+    $rows = {
+        @(Get-Elements $root ([System.Windows.Automation.ControlType]::TreeItem) | Where-Object {
+            $row = $_
+            $name = $row.Current.Name.Trim()
+            # Chromium includes the trailing pin icon in a TreeItem's accessible name.
+            # Check the icon itself so a literal title ending in "已置顶" stays intact.
+            foreach ($badge in @('已置顶', 'Pinned')) {
+                if ($name.EndsWith(" $badge", [StringComparison]::OrdinalIgnoreCase)) {
+                    $icons = $row.FindAll([System.Windows.Automation.TreeScope]::Children, $imageType)
+                    if ($icons | Where-Object { $_.Current.Name -eq $badge }) {
+                        $name = $name.Substring(0, $name.Length - $badge.Length).TrimEnd()
+                        break
+                    }
+                }
+            }
+            ($name -eq $title) -or $name.EndsWith(" $title", [StringComparison]::OrdinalIgnoreCase)
+        })
+    }
+    $found = @(& $rows)
     if ($found.Count) { return $found }
     $tree = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Tree)))
@@ -73,7 +92,7 @@ function Find-SessionRows($root, $title) {
     for ($at = 0; $at -le 100; $at += $step) {
         try { $scroll.SetScrollPercent(-1, [Math]::Min(100, $at)) } catch { break }
         Start-Sleep -Milliseconds 250
-        $found = & $rows
+        $found = @(& $rows)
         if ($found.Count) { return $found }
     }
     try { $scroll.SetScrollPercent(-1, [Math]::Min(100, [Math]::Max(0, $start))) } catch { }
@@ -84,18 +103,35 @@ function Select-Session($root, $title) {
     $items = @(Get-Elements $root ([System.Windows.Automation.ControlType]::TreeItem) | Where-Object { $_.Current.Name })
     if ($title -ne '') {
         $matches = @(Find-SessionRows $root $title)
+        # The Host can publish a generated title just before the window renders it.
+        if ($matches.Count -eq 0) {
+            Start-Sleep -Milliseconds 600
+            $matches = @(Find-SessionRows $root $title)
+        }
         if ($matches.Count -eq 0) { throw "DSH session not found: $title" }
-        # Prefer the row that is actually showing a question or approval. A
-        # session can keep its old title while a card is open, and there can
-        # be several rows whose visible title starts with the same text.
-        $target = $matches | Where-Object { $_.Current.Name -match '等待(回答|审批)' } | Select-Object -First 1
-        if (-not $target) { $target = $matches | Select-Object -First 1 }
+        if ($matches.Count -ne 1) { throw 'DSH 中有多个同名会话，请在原窗口处理' }
+        $target = $matches[0]
     } else {
-        $target = $items | Where-Object { $_.Current.Name -match '等待(回答|审批)' } | Select-Object -First 1
-        if (-not $target) { throw 'DSH 桌面端没有等待回答的问题或审批' }
+        $waiting = @($items | Where-Object { $_.Current.Name -match '等待(回答|审批)' })
+        if ($waiting.Count -ne 1) { throw '无法唯一确定 DSH 待回答会话，请在原窗口处理' }
+        $target = $waiting[0]
     }
     if (-not (Invoke-Element $target)) { throw 'DSH session could not be selected' }
     Start-Sleep -Milliseconds 450
+}
+
+# Recent DSH windows expose each active question as a named group surrounding its radios.
+function Get-QuestionHeading($radio) {
+    if (-not $radio) { return '' }
+    $node = $radio
+    for ($level = 0; $level -lt 4; $level++) {
+        $node = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+        if (-not $node) { break }
+        if ($node.Current.ControlType -eq [System.Windows.Automation.ControlType]::Group -and $node.Current.Name) {
+            return $node.Current.Name.Trim()
+        }
+    }
+    return ''
 }
 
 function Get-Card($root) {
@@ -124,13 +160,14 @@ function Get-Card($root) {
             $_.Current.Name -notmatch 'DeepSeek Harness|等待回答|等待审批|电脑在线|^(复制|用量|等待你的操作)$'
         } | Select-Object -First 1
     }
+    $heading = if ($radios.Count) { Get-QuestionHeading $radios[0] }
     [pscustomobject]@{
         RadioElements = @($radios)
         RadioNames = @($radios | ForEach-Object { $_.Current.Name })
         Submit = $submit
         Allow = $allow
         Deny = $deny
-        Prompt = if ($prompt) { $prompt.Current.Name } else { '' }
+        Prompt = if ($heading) { $heading } elseif ($prompt) { $prompt.Current.Name } else { '' }
     }
 }
 
@@ -153,8 +190,10 @@ function Find-Radio($card, $label) {
     if (-not $radio -and $normalized) { $radio = $card.RadioElements | Where-Object { $_.Current.Name -and ($normalized.StartsWith($_.Current.Name) -or $_.Current.Name.StartsWith($normalized)) } | Select-Object -First 1 }
     return $radio
 }
-# The question shown on the current page (its header group ends with a question mark).
-function Page-Question($root) { (Get-Elements $root ([System.Windows.Automation.ControlType]::Group) | Where-Object { $_.Current.Name -match '[?？]s*$' } | Select-Object -First 1).Current.Name }
+function Page-Question($root) {
+    $radio = Get-Elements $root ([System.Windows.Automation.ControlType]::RadioButton) | Select-Object -First 1
+    Get-QuestionHeading $radio
+}
 function Page-Button($root, $names) { Get-Elements $root ([System.Windows.Automation.ControlType]::Button) | Where-Object { $_.Current.Name -in $names } | Select-Object -First 1 }
 function Answer-Pages($root, $labels) {
     for ($i = 0; $i -lt 8; $i++) {
@@ -245,7 +284,7 @@ try {
         } elseif ($Option -match '^(拒绝|Deny|Reject)$' -and $card.Deny) {
             if (-not (Invoke-Element $card.Deny)) { throw 'deny could not be clicked' }
             $clicked = $card.Deny.Current.Name
-        } elseif ($card.Allow) {
+        } elseif ($card.Allow -and ($Option -eq $card.Allow.Current.Name -or $Option -match '^(允许一次|允许本次|允许|Allow once|Allow|Approve)$')) {
             if (-not (Invoke-Element $card.Allow)) { throw 'allow could not be clicked' }
             $clicked = $card.Allow.Current.Name
         } else {

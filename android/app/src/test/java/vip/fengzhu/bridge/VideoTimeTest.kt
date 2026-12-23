@@ -1,6 +1,8 @@
 package vip.fengzhu.bridge
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoTimeTest {
@@ -17,5 +19,12 @@ class VideoTimeTest {
         assertEquals(0L, VideoPositions.of(java.io.File("J:/other.mp4")))
         VideoPositions.set(file, 12_345)
         assertEquals(12_345L, VideoPositions.of(file))
+    }
+
+    @Test fun screenStaysAwakeOnlyWhileActivelyPlayingInView() {
+        assertTrue(shouldKeepVideoScreenOn(playing = true, suspended = false))
+        assertFalse(shouldKeepVideoScreenOn(playing = false, suspended = false))
+        assertFalse(shouldKeepVideoScreenOn(playing = true, suspended = true))
+        assertFalse(shouldKeepVideoScreenOn(playing = false, suspended = true))
     }
 }

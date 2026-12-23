@@ -27,6 +27,21 @@ test('current desktop unnumbered single choices, checkbox multi-select, and Othe
   assert.equal(result.pending, false);
 });
 
+test('Claude Desktop 19 cards: suffixed names, auto-advancing choices, Something else text and Send all', windows, t => {
+  const result = run(t, { claude19: true, pages: [page('今晚吃什么？', [], false, '麻辣烫'), page('怎么解决？', ['蓝色 选择蓝色']), page('功能？', ['绿色 选择绿色'], true), page('辣度？', ['绿色 选择绿色'])] });
+  assert.equal(result.result.ok, true);
+  assert.deepEqual(result.answers.map(a => a.labels), [[], ['蓝色 选择蓝色'], ['绿色 选择绿色'], ['绿色 选择绿色']]);
+  assert.equal(result.answers[0].other, '麻辣烫');
+  assert.equal(result.pending, false);
+});
+
+test('Claude Desktop 19 single-question card answers through Send', windows, t => {
+  const result = run(t, { claude19: true, pages: [page('案例一看板是谁写的？', ['绿色 选择绿色'])] });
+  assert.equal(result.result.ok, true);
+  assert.deepEqual(result.answers.map(a => a.labels), [['绿色 选择绿色']]);
+  assert.equal(result.pending, false);
+});
+
 test('older numbered single-choice buttons still advance without skipping the next question', windows, t => {
   const result = run(t, { legacy: true, pages: [page('颜色一？', ['绿色 选择绿色']), page('颜色二？', ['蓝色 选择蓝色'])] });
   assert.equal(result.result.ok, true);

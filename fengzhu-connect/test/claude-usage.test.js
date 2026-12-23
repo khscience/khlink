@@ -111,3 +111,29 @@ test('a wide sample bracket gives no reset estimate', () => {
   assert.equal(estimatedReset('fiveHour', [lo, lo + 45 * 60_000], null, lo + 50 * 60_000), null);
   assert.equal(estimatedReset('fiveHour', [lo, lo + 20 * 60_000], null, lo + 30 * 60_000), lo + 20 * 60_000 + 5 * 3600_000);
 });
+
+test('ordinary Desktop picks each window by observation time across cache, history and CLI', () => {
+  const cached = { org: sample.org, fiveHour: { used: 0.05, at, resetsAt: at + 3_600_000 }, sevenDay: { used: 0.81, at } };
+  const history = { ...sample, at: at - STALE_MS * 2 };
+  const event = { org: sample.org, at: at + 90_000, sevenDay: { utilization: 0.82 } };
+  const state = claudeUsageState({ sample: history, cached, event }, at + 100_000);
+  assert.equal(state.fiveHour.remainingPercent, 95);
+  assert.equal(state.fiveHour.observedAt, at);
+  assert.equal(state.fiveHour.resetsAt, cached.fiveHour.resetsAt);
+  assert.equal(state.sevenDay.remainingPercent, 18);
+  assert.equal(state.sevenDay.source, 'rate_limit_event');
+  const stale = claudeUsageState({ sample: history, cached }, at + STALE_MS + 1);
+  assert.equal(stale.fiveHour.lastKnownRemainingPercent, 95);
+  assert.equal(stale.sevenDay.lastKnownRemainingPercent, 19);
+  const other = claudeUsageState({ sample, cached: { ...cached, org: 'other' } }, at);
+  assert.equal(other.fiveHour.remainingPercent, 96);
+  assert.equal(other.fiveHour.resetsAt, null);
+});
+
+test('an official unused window drops an older reset and history cannot borrow a reset after a usage decrease', () => {
+  const cached = { org: sample.org, fiveHour: { used: 0, at, resetsAt: null } };
+  const event = { org: sample.org, at: at - 1000, fiveHour: { utilization: 0.8, resetsAt: at + 3600_000 } };
+  assert.equal(claudeUsageState({ cached, event }, at).fiveHour.resetsAt, null);
+  cached.fiveHour = { used: 0.8, at: at - 1000, resetsAt: at + 3600_000 };
+  assert.equal(claudeUsageState({ sample, cached }, at).fiveHour.resetsAt, null);
+});

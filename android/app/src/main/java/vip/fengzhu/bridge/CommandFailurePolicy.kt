@@ -32,13 +32,31 @@ internal fun instructionAckTimeoutState(action: String?): String =
     if (action in setOf("turn.start", "turn.steer", "followup.enqueue")) "uncertain" else "failed"
 
 internal fun canSteerQueuedInstruction(backend: String, state: String, origin: String?, turnBusy: Boolean): Boolean =
-    backend != "antigravity" && origin != "desktop" &&
-        (state == "desktop_queued" || (backend == "codex" && state == "pending" && turnBusy))
+    when (backend) {
+        "antigravity" -> state in setOf("desktop_queued", "pending")
+        else -> origin != "desktop" &&
+            (state == "desktop_queued" || (backend == "codex" && state == "pending" && turnBusy))
+    }
+
+/** Only proven-failed mobile sends (`state == "failed"`) offer one-tap resend; `uncertain` stays guarded against duplicates. */
+internal fun canRetryQueuedInstruction(item: QueuedInstruction): Boolean =
+    item.origin != "desktop" &&
+        item.state == "failed" &&
+        (item.text.isNotBlank() || item.attachments.isNotEmpty())
+
+/** A workbench retry must still belong to its selected computer and be confirmed failed. */
+internal fun canRetryWorkbenchInstruction(
+    connector: String?, target: String?, remote: QueuedInstruction, local: QueuedInstruction?,
+): Boolean = !connector.isNullOrBlank() && (target.isNullOrBlank() || target == connector) &&
+    canRetryQueuedInstruction(remote) && (local == null || (local.id == remote.id && canRetryQueuedInstruction(local)))
 
 /** Show actionable queue explanations even when the message is safely queued. */
 internal fun visibleQueuedInstructionReason(state: String, reason: String?): String? {
     val text = reason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    return text.takeIf { state in setOf("uncertain", "failed") || it.startsWith("电脑端队列因中断而暂停") }
+    return text.takeIf {
+        state in setOf("uncertain", "failed") ||
+            it.startsWith("电脑端队列因中断而暂停")
+    }
 }
 
 /** What to say once the computer has archived (or unarchived) a task; `note` is the computer's remark, if any. */
@@ -48,3 +66,46 @@ internal fun archiveDoneMessage(archived: Boolean, title: String, note: String?)
     val remark = note?.trim().orEmpty().takeUnless { it == "null" }.orEmpty()
     return if (remark.isEmpty()) text else "$text（$remark）"
 }
+
+/**
+ * A turn-end reminder fires only after the status settles without the agent
+ * resuming work. Mid-run errors that the agent continues handling stay silent.
+ */
+internal fun shouldAnnounceSettledTurnEnd(pendingStatus: String, currentLiveStatus: String?): Boolean {
+    if (currentLiveStatus != null && (isTurnBusyStatus(currentLiveStatus) || isBackgroundTaskStatus(currentLiveStatus))) return false
+    val current = currentLiveStatus?.lowercase()
+    return when (pendingStatus.lowercase()) {
+        "failed" -> current == null || current == "failed"
+        "cancelled", "canceled" -> current == null || current in setOf("cancelled", "canceled", "interrupted")
+        else -> current == null || current in setOf("completed", "idle")
+    }
+}
+
+/**
+ * Show the "排队 / 立即发送" composer mode toggle whenever a turn is running,
+ * a background task is active (e.g. Antigravity `desktop_background` where new
+ * messages naturally queue), or Antigravity already holds queued messages.
+ */
+internal fun shouldOfferQueueSendToggle(
+    backend: String,
+    executionStatus: String,
+    hasAntigravityQueue: Boolean,
+): Boolean = isTurnBusyStatus(executionStatus) ||
+    isBackgroundTaskStatus(executionStatus) ||
+    (backend == "antigravity" && hasAntigravityQueue)
+
+/**
+ * Thread-scoped runtime errors (codex.error / agent.error) must not pop up a
+ * global modal dialog or unthrottled notification while a workflow can still
+ * recover; only connector-level terminal errors without a thread do.
+ */
+internal fun shouldShowGlobalErrorDialogForEvent(
+    threadId: String?,
+    terminal: Boolean,
+    willRetry: Boolean,
+    currentLiveStatus: String?,
+): Boolean = threadId.isNullOrBlank() && terminal && !willRetry && (currentLiveStatus == null || !isTurnBusyStatus(currentLiveStatus))
+
+/** A send the Claude desktop refused because its composer held a draft; the phone can offer to clear it and send. */
+internal fun isDesktopDraftBlocked(item: QueuedInstruction): Boolean =
+    canRetryQueuedInstruction(item) && item.reason?.contains("输入框里有未发送的草稿") == true

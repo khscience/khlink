@@ -74,7 +74,7 @@ function Permission-Groups {
 # transcript, so the phone can only learn it from the window.
 $QuestionSteps = '^(?:Submit|Skip|Next)$'
 function Question-Options($group) {
-  $skip = '^(?:Submit|Skip|Next|Back|Other(?: \d+)?|Show previous question|Show more|Copy)$'
+  $skip = '^(?:Submit|Send|Send all|Sending.*|Dismiss|Skip|Next|Back|Other(?: \d+)?|Show previous question|Next question|Show more|Copy)$'
   $controls = @(Buttons $group) + @(Find-All $group $CT::RadioButton) + @(Find-All $group $CT::CheckBox)
   foreach ($c in $controls) {
     $name = & $norm $c.Current.Name
@@ -139,9 +139,18 @@ function Set-Toggle($button, $on) {
   # state late; a toggle checked after 150 ms looked unset ("option_not_set",
   # seen 2026-10-20). Wait for it before toggling again, never twice blind.
   for ($i = 0; $i -lt 3; $i++) {
-    if ((Toggle-State $button) -eq $want) { return $true }
-    $button.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-    for ($w = 0; $w -lt 8; $w++) { Start-Sleep -Milliseconds 150; if ((Toggle-State $button) -eq $want) { return $true } }
+    $state = Toggle-State $button
+    if ($state -eq $want) { return $true }
+    # Claude Desktop 19.39161 moves to the next page as soon as a single choice
+    # is set, so the toggle is gone (no state) right after it worked. Toggling
+    # it again threw "unsupported pattern"; the caller checks which page shows.
+    if ($null -eq $state) { return ($i -gt 0) }
+    try { $button.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle() } catch { return $false }
+    for ($w = 0; $w -lt 8; $w++) {
+      Start-Sleep -Milliseconds 150
+      $state = Toggle-State $button
+      if ($state -eq $want -or $null -eq $state) { return $true }
+    }
   }
   return (Toggle-State $button) -eq $want
 }
@@ -496,14 +505,19 @@ $parsed = ConvertFrom-Json ([IO.File]::ReadAllText($Choice, [Text.Encoding]::UTF
 $pages = @(); foreach ($entry in $parsed) { $pages += , $entry }
 if (-not $pages.Count) { Finish $false 'bad_choice' }
 function Question-Open { [bool](Button-Named (Root) '^Skip$') -or [bool](@(Question-Cards).Count) }
+# Claude Desktop 19.39161 names the page "<question> Choose one of N options."
+# (or "Choose one or more of N options.", then "Question 2 of 4" with several) and shows Send only once an answer
+# is set, so that suffix is what marks the card there.
+$QuestionSuffix = '\s*Choose one (?:or more )?of \d+ options\.(?:\s*Question \d+ of \d+)?$'
 function Question-Root($page) {
   $wanted = & $norm ([string]$page.question)
   if (-not $wanted) { return $null }
   $groups = @(Find-All (Root) $CT::Group | Where-Object {
-    $actual = & $norm $_.Current.Name
+    $full = & $norm $_.Current.Name
+    $actual = $full -replace $QuestionSuffix, ''
     $matches = if ($wanted.EndsWith($Ellipsis)) { $actual.StartsWith($wanted.Substring(0, $wanted.Length - 1)) } else { $actual -ceq $wanted }
     # Skip on AskUserQuestion pages; only Submit on the safeguard card.
-    $matches -and (Button-Named $_ '^(?:Skip|Submit)$')
+    $matches -and (($actual -ne $full) -or (Button-Named $_ '^(?:Skip|Submit)$'))
   })
   if ($groups.Count -eq 1) { return $groups[0] }
   return $null
@@ -530,7 +544,7 @@ Check-QuestionRequest
 # submitting. Then set all choices to the phone's exact desired state.
 for ($back = 0; $back -lt $pages.Count -and -not (Question-Root $pages[0]); $back++) {
   Check-QuestionRequest
-  $previous = Button-Named (Root) '^Show previous question$'
+  $previous = Button-Named (Root) '^(?:Show previous question|Previous question)$'
   if (-not $previous -or -not $previous.Current.IsEnabled) { break }
   Invoke-Button $previous
   Start-Sleep -Milliseconds 350
@@ -555,13 +569,19 @@ for ($index = 0; $index -lt $pages.Count; $index++) {
       if (-not (Set-Toggle $button ([bool]$option.chosen))) { Finish $false 'option_not_set' }
     }
     $otherButton = Question-Control $root '^Other$'
-    if ($other -and -not $otherButton) { Finish $false 'option_not_found' }
-    if ($otherButton -and -not (Set-Toggle $otherButton ([bool]$other))) { Finish $false 'option_not_set' }
-    if ($other -and -not (Set-EditText 'Other option' $other)) { Finish $false 'text_not_set' }
+    if ($otherButton) {
+      if (-not (Set-Toggle $otherButton ([bool]$other))) { Finish $false 'option_not_set' }
+      if ($other -and -not (Set-EditText 'Other option' $other)) { Finish $false 'text_not_set' }
+    } elseif ($other) {
+      # Claude Desktop 19.39161: no Other toggle, a "Something else" text box.
+      if (-not (Set-EditText 'Something else' $other)) { Finish $false 'text_not_set' }
+    }
   } elseif ($other) {
-    $b = Question-Control $root '^Other(?: \d+)?$'; if (-not $b) { Finish $false 'option_not_found' }
-    if (-not (Select-QuestionOption $b)) { Finish $false 'option_not_set' }
-    if (-not (Set-EditText 'Other option' $other)) { Finish $false 'text_not_set' }
+    $b = Question-Control $root '^Other(?: \d+)?$'
+    if ($b) {
+      if (-not (Select-QuestionOption $b)) { Finish $false 'option_not_set' }
+      if (-not (Set-EditText 'Other option' $other)) { Finish $false 'text_not_set' }
+    } elseif (-not (Set-EditText 'Something else' $other)) { Finish $false 'text_not_set' }
   } else {
     if ($chosen.Count -ne 1) { Finish $false 'bad_choice' }
     $b = Question-Control $root (Name-Pattern ([string]$chosen[0].name) $true)
@@ -585,7 +605,8 @@ for ($index = 0; $index -lt $pages.Count; $index++) {
   }
   if (-not $advanced) {
     Check-QuestionRequest
-    $step = if ($last) { '^Submit$' } else { '^Next$' }
+    # Claude Desktop 19.39161 calls the last step Send (Send all with several questions).
+    $step = if ($last) { '^(?:Submit|Send|Send all)$' } else { '^(?:Next|Next question)$' }
     $b = Wait-For { Button-Named (Question-Root $page) $step } 8
     if (-not $b) { Finish $false 'button_not_found' }
     Invoke-Button $b

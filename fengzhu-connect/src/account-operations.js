@@ -29,8 +29,13 @@ function leases(root = ROOT, { now = Date.now(), isAlive = alive } = {}) {
   if (!fs.existsSync(root)) return [];
   const active = [];
   for (const name of fs.readdirSync(root).filter(n => /^desktop-operation-\d+-[a-f0-9-]+\.lock$/.test(n))) {
-    const file = path.join(root, name), row = read(file), pid = row?.pid || Number(name.split('-')[2]);
-    const at = row?.startedAt || Number(fs.readFileSync(file, 'utf8'));
+    const file = path.join(root, name);
+    let row = read(file), at = row?.startedAt;
+    if (!at) {
+      try { at = Number(fs.readFileSync(file, 'utf8')); }
+      catch (e) { if (e?.code === 'ENOENT') continue; throw e; }
+    }
+    const pid = row?.pid || Number(name.split('-')[2]);
     if (!isAlive(pid) && at > 0 && now - at > 30000) { try { fs.unlinkSync(file); } catch { active.push(name); } }
     else active.push(name);
   }
@@ -102,11 +107,18 @@ class Operations {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const record = { requestId, from, to, origin, pid, action, startedAt: this.now(), at: this.now(), phase: 'checking', message: MESSAGES.checking, busy: true };
     let fd; try { fd = fs.openSync(this.lock, 'wx', 0o600); } catch { throw fault('busy'); }
-    try { fs.writeFileSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
-    this.save(record);
-    const rejected = [...blockers(snapshot, { now: this.now(), active, isAlive: this.alive }), ...(leases(this.root, { now: this.now(), isAlive: this.alive }).length ? ['operation_active'] : [])];
-    if (rejected.length) { this.finish(requestId, pid, rejected[0], rejected); throw fault(rejected[0], rejected); }
-    return record;
+    try {
+      try { fs.writeFileSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
+      this.save(record);
+      const rejected = [...blockers(snapshot, { now: this.now(), active, isAlive: this.alive }), ...(leases(this.root, { now: this.now(), isAlive: this.alive }).length ? ['operation_active'] : [])];
+      if (rejected.length) { this.finish(requestId, pid, rejected[0], rejected); throw fault(rejected[0], rejected); }
+      return record;
+    } catch (error) {
+      if (fs.existsSync(this.lock) && read(this.lock)?.requestId === requestId) {
+        try { this.finish(requestId, pid, error?.code || 'component_failed'); } catch { try { fs.unlinkSync(this.lock); } catch {} }
+      }
+      throw error;
+    }
   }
   update(id, pid, phase, helperPid = null) {
     const record = read(this.requestFile(id)), lock = read(this.lock);

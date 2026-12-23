@@ -1,20 +1,26 @@
 mod claude_profiles;
 mod codex_profiles;
 mod connector_update;
+#[cfg(windows)]
+mod desktop_startup;
+mod embedded_engine;
+mod notifications;
+mod phone_shell;
+mod usage_index;
+mod transcript;
+mod workbench;
+mod workbench_html;
+mod workbench_terminal;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -28,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use url::Url;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
@@ -134,7 +140,7 @@ struct PendingLogin {
     cancelled: Arc<AtomicBool>,
 }
 
-struct Runtime {
+pub(crate) struct Runtime {
     server: String,
     secrets: SecretFile,
     pending_login: Option<PendingLogin>,
@@ -169,10 +175,12 @@ where
 struct DesktopState {
     authenticated: bool,
     connection_mode: String,
+    engine_mode: String,
     server: String,
     device_id: String,
     profile: Option<Value>,
     autostart: bool,
+    desktop_notifications: bool,
     connector: Value,
     awaiting_shared_key: bool,
     key_holders: Vec<String>,
@@ -188,7 +196,7 @@ struct PairingView {
     qr_svg: String,
 }
 
-fn app_dir() -> Result<PathBuf, String> {
+pub(crate) fn app_dir() -> Result<PathBuf, String> {
     let base = dirs::config_dir().ok_or_else(|| "无法定位用户配置目录".to_string())?;
     Ok(base.join("KHLink"))
 }
@@ -205,7 +213,7 @@ fn diagnostics_state_path() -> Result<PathBuf, String> {
     Ok(app_dir()?.join("diagnostics-state.json"))
 }
 
-fn connector_config_path() -> Result<PathBuf, String> {
+pub(crate) fn connector_config_path() -> Result<PathBuf, String> {
     let base = dirs::config_dir().ok_or_else(|| "无法定位用户配置目录".to_string())?;
     Ok(base.join("FengzhuAgentBridge").join("config.json"))
 }
@@ -376,6 +384,51 @@ fn request(
     Ok(value)
 }
 
+fn parse_wininet_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_schemes = trimmed.contains('=');
+    let value = if has_schemes {
+        let mut https = None;
+        let mut http = None;
+        let mut socks = None;
+        for part in trimmed.split(';') {
+            let p = part.trim();
+            if let Some(v) = p.strip_prefix("https=") {
+                https = Some(v.trim());
+            } else if let Some(v) = p.strip_prefix("http=") {
+                http = Some(v.trim());
+            } else if let Some(v) = p.strip_prefix("socks=").or_else(|| p.strip_prefix("socks5=")) {
+                socks = Some(v.trim());
+            }
+        }
+        if let Some(v) = https.or(http).filter(|s| !s.is_empty()) {
+            return Some(if v.starts_with("http://") || v.starts_with("https://") {
+                v.to_string()
+            } else {
+                format!("http://{v}")
+            });
+        }
+        if let Some(v) = socks.filter(|s| !s.is_empty()) {
+            return Some(if v.contains("://") {
+                v.to_string()
+            } else {
+                format!("socks5://{v}")
+            });
+        }
+        return None;
+    } else {
+        trimmed
+    };
+    if value.starts_with("http://") || value.starts_with("https://") || value.starts_with("socks5://") || value.starts_with("socks5h://") {
+        Some(value.to_string())
+    } else {
+        Some(format!("http://{value}"))
+    }
+}
+
 fn wininet_proxy_url() -> Option<String> {
     let settings = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
@@ -384,21 +437,7 @@ fn wininet_proxy_url() -> Option<String> {
         return None;
     }
     let raw = settings.get_value::<String, _>("ProxyServer").ok()?;
-    let value = raw
-        .split(';')
-        .find_map(|part| {
-            part.strip_prefix("https=")
-                .or_else(|| part.strip_prefix("http="))
-        })
-        .unwrap_or(raw.as_str())
-        .trim();
-    if value.is_empty() {
-        None
-    } else if value.starts_with("http://") || value.starts_with("https://") {
-        Some(value.to_string())
-    } else {
-        Some(format!("http://{value}"))
-    }
+    parse_wininet_proxy_server(&raw)
 }
 
 /// Take a short snapshot of the runtime, perform token refresh outside the
@@ -601,6 +640,38 @@ fn adopt_shared_key(shared: &Mutex<Runtime>, wait: Duration) -> Result<bool, Str
 const SHARED_KEY_WAITING: &str =
     "这个账号已经有另一台电脑。请保持那台电脑上的 khLink 在线，这台电脑会自动拿到共享的账户密钥后开始同步。";
 
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        std::process::id(),
+        now_ms()
+    );
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        let _ = file.sync_all();
+    }
+    if let Err(rename_err) = fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(rename_err);
+    }
+    Ok(())
+}
+
 fn provision_connector_runtime(shared: &Mutex<Runtime>) -> Result<Value, String> {
     let (server, access_token) = request_context(shared)?;
     let identity = lock_runtime(shared)?.secrets.identity.clone();
@@ -649,15 +720,9 @@ fn provision_connector_runtime(shared: &Mutex<Runtime>) -> Result<Value, String>
         "directOnly": false,
         "protected": protected,
     });
-    let directory = path
-        .parent()
-        .ok_or_else(|| "连接器配置目录无效".to_string())?;
-    fs::create_dir_all(directory).map_err(|error| format!("创建连接器配置目录失败：{error}"))?;
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("保存连接器账户会话失败：{error}"))?;
+    let bytes = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+    write_file_atomic(&path, &bytes)
+        .map_err(|error| format!("保存连接器账户会话失败：{error}"))?;
     Ok(json!({ "configured": true, "accountId": account_id, "deviceId": device_id }))
 }
 
@@ -683,11 +748,25 @@ fn decode_32(value: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "密钥长度无效".to_string())
 }
 
-fn connector_status() -> Value {
-    let path = dirs::config_dir()
+pub(crate) fn connector_status_path() -> PathBuf {
+    dirs::config_dir()
         .unwrap_or_default()
         .join("FengzhuAgentBridge")
-        .join("status.json");
+        .join("status.json")
+}
+
+/// Remove or invalidate the connector heartbeat file right after force-stopping
+/// the bundled engine so `start_bundled_engine` / `wait_until_running` never
+/// mistake the dead process's recent timestamp for a live engine.
+pub(crate) fn invalidate_connector_status() {
+    let path = connector_status_path();
+    if path.is_file() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn connector_status() -> Value {
+    let path = connector_status_path();
     fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -700,12 +779,21 @@ fn waiting_sessions(status: &Value) -> usize {
     if updated_at == 0 || now_ms().saturating_sub(updated_at) > 30_000 {
         return 0;
     }
+    let muted = notifications::effective_muted_threads(Some(status));
     status
         .get("activeThreads")
         .and_then(Value::as_array)
         .map(|rows| {
             rows.iter()
                 .filter(|row| {
+                    let id = row
+                        .get("threadId")
+                        .or_else(|| row.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !id.is_empty() && muted.contains(id) {
+                        return false;
+                    }
                     row.get("status")
                         .and_then(Value::as_str)
                         .is_some_and(|s| s.contains("waiting"))
@@ -778,8 +866,8 @@ fn record_connector_observation(connector: &Value) {
     let status_missing =
         connector.get("updatedAt").is_none() && connector.get("updated_at").is_none();
     let key = format!(
-        "{}|{}|{}|{}|{}",
-        online, heartbeat_fresh, lifecycle, restart_safe, status_missing
+        "{}|{}|{}|{}",
+        online, heartbeat_fresh, lifecycle, status_missing
     );
     let previous = diagnostics_state_path()
         .ok()
@@ -794,7 +882,7 @@ fn record_connector_observation(connector: &Value) {
     if previous.as_deref() == Some(key.as_str()) {
         return;
     }
-    let level = if online && heartbeat_fresh && lifecycle == "running" && restart_safe {
+    let level = if online && heartbeat_fresh && lifecycle == "running" {
         "info"
     } else {
         "warn"
@@ -807,15 +895,14 @@ fn record_connector_observation(connector: &Value) {
         "connector_offline"
     } else if lifecycle != "running" {
         "lifecycle_changed"
-    } else if !restart_safe {
-        "restart_not_safe"
     } else {
         "connection_recovered"
     };
     let entry = json!({
         "at": now_ms(), "level": level, "kind": kind,
-        "message": if online { "连接器状态已恢复" } else { "连接器状态异常或心跳过期" },
+        "message": if online && heartbeat_fresh && lifecycle == "running" { "内置后台引擎状态已恢复" } else { "内置后台引擎状态异常或心跳过期" },
         "online": online, "heartbeatFresh": heartbeat_fresh,
+        "restartSafe": restart_safe,
         "heartbeatAgeMs": if age == u64::MAX { Value::Null } else { json!(age) },
         "lifecycle": lifecycle,
         "version": connector.get("version").cloned().unwrap_or(Value::Null),
@@ -838,6 +925,30 @@ fn record_connector_observation(connector: &Value) {
     }
     if let Ok(path) = diagnostics_state_path() {
         let _ = fs::write(path, json!({ "key": key, "at": now_ms() }).to_string());
+    }
+}
+
+pub(crate) fn append_custom_diagnostic(level: &str, kind: &str, message: &str, connector: &Value) {
+    let (online, heartbeat_fresh, age, lifecycle) = connector_observation(connector);
+    let entry = json!({
+        "at": now_ms(),
+        "level": level,
+        "kind": kind,
+        "message": message,
+        "online": online,
+        "heartbeatFresh": heartbeat_fresh,
+        "heartbeatAgeMs": if age == u64::MAX { Value::Null } else { json!(age) },
+        "lifecycle": lifecycle,
+        "version": connector.get("version").cloned().unwrap_or(Value::Null),
+        "activeThreads": connector.get("activeThreads").and_then(Value::as_array).map(|items| items.len()).unwrap_or(0),
+    });
+    if let Ok(path) = diagnostics_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", entry);
+        }
     }
 }
 
@@ -984,35 +1095,29 @@ fn codex_usage() -> Value {
         "totalTokens": totals.total, "sessionCount": totals.sessions, "updatedAt": now_ms() })
 }
 
-fn connector_is_running() -> bool {
-    connector_status()
+pub(crate) fn connector_status_is_running(status: &Value, now: u64) -> bool {
+    let lifecycle = status
+        .get("lifecycle")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(lifecycle, "offline" | "stopped" | "draining") {
+        return false;
+    }
+    status
         .get("updatedAt")
         .and_then(Value::as_u64)
-        .is_some_and(|updated_at| now_ms().saturating_sub(updated_at) <= 15_000)
+        .is_some_and(|updated_at| updated_at > 0 && now.saturating_sub(updated_at) <= 15_000)
+}
+
+pub(crate) fn connector_is_running() -> bool {
+    connector_status_is_running(&connector_status(), now_ms())
 }
 
 fn start_connector_task() -> Result<(), String> {
-    if connector_is_running() {
-        return Ok(());
-    }
-    let mut command = Command::new("schtasks.exe");
-    command.args(["/Run", "/TN", "FengzhuAgentBridge"]);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let output = command
-        .output()
-        .map_err(|error| format!("无法启动后台连接器：{error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "后台连接器启动失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+    embedded_engine::ensure_engine_running()
 }
 
-fn autostart_enabled() -> bool {
+pub(crate) fn autostart_enabled() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(RUN_KEY)
         .ok()
@@ -1042,6 +1147,7 @@ fn get_state(state: State<AppState>) -> Result<DesktopState, String> {
     Ok(DesktopState {
         authenticated: runtime.secrets.session.is_some(),
         connection_mode,
+        engine_mode: embedded_engine::engine_mode_name().to_string(),
         server: runtime.server.clone(),
         device_id: runtime.secrets.identity.device_id.clone(),
         profile: runtime
@@ -1050,6 +1156,7 @@ fn get_state(state: State<AppState>) -> Result<DesktopState, String> {
             .as_ref()
             .map(|session| session.profile.clone()),
         autostart,
+        desktop_notifications: notifications::notifications_enabled(),
         connector,
         awaiting_shared_key: runtime.secrets.awaiting_shared_key,
         key_holders: runtime.key_holders.clone(),
@@ -1063,11 +1170,14 @@ fn diagnostics() -> Result<Value, String> {
     let (online, heartbeat_fresh, age, lifecycle) = connector_observation(&connector);
     let status_file_ok =
         connector.get("updatedAt").is_some() || connector.get("updated_at").is_some();
+    let bundled = embedded_engine::bundled_dir().is_some();
     Ok(json!({
         "current": connector,
+        "engineMode": embedded_engine::engine_mode_name(),
         "checks": [
-            { "name": "连接器心跳", "ok": online && heartbeat_fresh, "message": if online && heartbeat_fresh { "心跳正常" } else { "心跳缺失或已过期" } },
-            { "name": "状态文件", "ok": status_file_ok, "message": if status_file_ok { "状态文件可读" } else { "尚未发现连接器状态" } },
+            { "name": "运行架构", "ok": true, "message": if bundled { "一体化内置引擎" } else { "外部计划任务引擎" } },
+            { "name": "内置引擎心跳", "ok": online && heartbeat_fresh, "message": if online && heartbeat_fresh { "心跳正常" } else { "心跳缺失或已过期" } },
+            { "name": "状态文件", "ok": status_file_ok, "message": if status_file_ok { "状态文件可读" } else { "尚未发现引擎状态" } },
             { "name": "生命周期", "ok": lifecycle == "running", "message": format!("当前为 {lifecycle}") },
         ],
         "heartbeatAgeMs": if age == u64::MAX { Value::Null } else { json!(age) },
@@ -1249,6 +1359,16 @@ fn begin_login_runtime(shared: &Mutex<Runtime>) -> Result<Value, String> {
         Some(json!({ "codeChallenge": challenge, "redirectUri": redirect_uri })),
     )?;
     let authorization_url = field(&response, "authorizationUrl")?;
+    let parsed_auth_url = Url::parse(&authorization_url)
+        .map_err(|_| "登录授权地址格式无效".to_string())?;
+    let allowed_auth_url = match parsed_auth_url.scheme() {
+        "https" => true,
+        "http" => matches!(parsed_auth_url.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    };
+    if !allowed_auth_url {
+        return Err("拒绝打开非安全的登录授权地址".into());
+    }
     let bridge_state = field(&response, "state")?;
     let callback = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -1319,6 +1439,7 @@ fn listen_for_callback(
         while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buffer = [0u8; 8192];
                     let read = stream.read(&mut buffer).unwrap_or(0);
@@ -1525,6 +1646,44 @@ async fn account(state: State<'_, AppState>) -> Result<Value, String> {
             None,
         );
         if result.as_ref().is_err_and(|error| error.contains("(401)")) {
+            let can_retry = {
+                let mut runtime = lock_runtime(&shared)?;
+                if let Some(session) = runtime.secrets.session.as_mut() {
+                    if session.access_token == token && !session.refresh_token.is_empty() {
+                        session.expires_at = 0;
+                        true
+                    } else if session.access_token != token && !session.access_token.is_empty() {
+                        // Another concurrent request already refreshed the token; retry once with it.
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if can_retry {
+                let (retry_server, refreshed_token) = request_context(&shared)?;
+                let retry_result = request(
+                    "GET",
+                    &format!("{retry_server}/api/v2/account"),
+                    Some(&refreshed_token),
+                    None,
+                );
+                if retry_result.as_ref().is_err_and(|error| error.contains("(401)")) {
+                    let mut runtime = lock_runtime(&shared)?;
+                    if runtime
+                        .secrets
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.access_token == refreshed_token)
+                    {
+                        runtime.secrets.session = None;
+                        save_runtime(&runtime)?;
+                    }
+                }
+                return retry_result;
+            }
             let mut runtime = lock_runtime(&shared)?;
             if runtime
                 .secrets
@@ -1584,14 +1743,14 @@ async fn create_pairing(state: State<'_, AppState>) -> Result<PairingView, Strin
     .await
 }
 
-fn direct_request(method: &str, route: &str, body: Option<Value>) -> Result<Value, String> {
+pub(crate) fn direct_control_credentials() -> Result<(u64, String), String> {
     let directory = connector_config_path()?
         .parent()
         .ok_or("连接器目录无效")?
         .to_path_buf();
     let control: Value = serde_json::from_str(
         &fs::read_to_string(directory.join("direct-control.json"))
-            .map_err(|_| "请启动支持二维码直连的新版本连接器".to_string())?,
+            .map_err(|_| "请启动支持本地工作台的新版本连接器".to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let port = control
@@ -1604,6 +1763,11 @@ fn direct_request(method: &str, route: &str, body: Option<Value>) -> Result<Valu
             .map_err(|e| e.to_string())?,
     )?)
     .map_err(|e| e.to_string())?;
+    Ok((port, token))
+}
+
+fn direct_request(method: &str, route: &str, body: Option<Value>) -> Result<Value, String> {
+    let (port, token) = direct_control_credentials()?;
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1644,21 +1808,55 @@ fn activate_account_connector() -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn ensure_local_engine_config(shared: &Mutex<Runtime>) -> Result<(), String> {
+    let config_path = connector_config_path()?;
+    if config_path.exists() {
+        return Ok(());
+    }
+    let runtime = lock_runtime(shared)?;
+    let identity = &runtime.secrets.identity;
+    let protected = B64.encode(protect(
+        &serde_json::to_vec(&json!({ "accountKey": identity.account_key, "refreshToken": null }))
+            .map_err(|e| e.to_string())?,
+    )?);
+    let bytes = serde_json::to_vec_pretty(&json!({
+        "protocolVersion": 2,
+        "directOnly": true,
+        "serverUrl": DEFAULT_SERVER,
+        "accountId": format!("direct:{}", identity.device_id),
+        "deviceId": identity.device_id,
+        "deviceName": hostname::get().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|_| "电脑".to_string()),
+        "workspace": std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string()),
+        "protected": protected
+    }))
+    .map_err(|e| e.to_string())?;
+    write_file_atomic(&config_path, &bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn restart_engine() -> Result<Value, String> {
+    run_blocking(embedded_engine::restart_engine).await
+}
+
+#[tauri::command]
+async fn quit_all(app: tauri::AppHandle) -> Result<(), String> {
+    let close_app = app.clone();
+    run_blocking(move || {
+        close_app.state::<workbench_terminal::Terminals>().close_all();
+        embedded_engine::stop_engine_for_exit();
+        Ok(())
+    })
+    .await?;
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 async fn direct_begin(state: State<'_, AppState>, stun: bool) -> Result<Value, String> {
     let shared = state.0.clone();
     run_blocking(move || {
-        let config_path = connector_config_path()?;
-        if !config_path.exists() {
-            let runtime = lock_runtime(&shared)?;
-            let identity = &runtime.secrets.identity;
-            let protected = B64.encode(protect(&serde_json::to_vec(&json!({ "accountKey": identity.account_key, "refreshToken": null })).map_err(|e| e.to_string())?)?);
-            fs::create_dir_all(config_path.parent().ok_or("连接器目录无效")?).map_err(|e| e.to_string())?;
-            fs::write(&config_path, serde_json::to_vec_pretty(&json!({ "protocolVersion": 2, "directOnly": true,
-                "serverUrl": DEFAULT_SERVER, "accountId": format!("direct:{}", identity.device_id), "deviceId": identity.device_id,
-                "deviceName": hostname::get().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|_| "电脑".to_string()),
-                "workspace": std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string()), "protected": protected })).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        }
+        ensure_local_engine_config(&shared)?;
         start_connector_task()?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while !connector_is_running() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(200)); }
@@ -1809,6 +2007,8 @@ async fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<
 fn logout(state: State<AppState>) -> Result<(), String> {
     let mut runtime = lock_runtime(&state.0)?;
     runtime.secrets.session = None;
+    runtime.secrets.awaiting_shared_key = false;
+    runtime.key_holders.clear();
     if let Some(pending) = runtime.pending_login.take() {
         pending.cancelled.store(true, Ordering::Relaxed);
     }
@@ -1816,24 +2016,49 @@ fn logout(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> Result<bool, String> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu
-        .create_subkey(RUN_KEY)
-        .map_err(|error| format!("无法修改开机启动：{error}"))?;
-    if enabled {
-        let path = std::env::current_exe().map_err(|error| error.to_string())?;
-        key.set_value(RUN_VALUE, &format!("\"{}\" --background", path.display()))
-            .map_err(|error| error.to_string())?;
-    } else {
-        let _ = key.delete_value(RUN_VALUE);
-    }
-    Ok(autostart_enabled())
+async fn set_autostart(enabled: bool) -> Result<bool, String> {
+    run_blocking(move || {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey(RUN_KEY)
+            .map_err(|error| format!("无法修改开机启动：{error}"))?;
+        if enabled {
+            let path = std::env::current_exe().map_err(|error| error.to_string())?;
+            key.set_value(RUN_VALUE, &format!("\"{}\" --background", path.display()))
+                .map_err(|error| error.to_string())?;
+        } else {
+            let _ = key.delete_value(RUN_VALUE);
+        }
+        embedded_engine::sync_engine_autostart(enabled);
+        Ok(autostart_enabled())
+    })
+    .await
 }
 
 #[tauri::command]
+fn set_notifications(enabled: bool) -> Result<bool, String> {
+    notifications::set_notifications_enabled(enabled)
+}
+
+#[tauri::command]
+fn set_muted_threads(ids: Vec<String>) -> Result<Vec<String>, String> {
+    notifications::set_muted_threads(ids)
+}
+
+#[tauri::command]
+fn take_pending_focus_thread() -> Option<String> {
+    notifications::take_pending_focus_thread()
+}
+
+static UPDATE_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
 async fn connector_update_check() -> Result<Value, String> {
-    run_blocking(connector_update::check).await
+    let info = run_blocking(connector_update::check).await?;
+    let connector = info["bundled"] == true && info["available"] == true;
+    let desktop = info["desktop"]["available"] == true && info["desktop"]["url"].as_str().is_some_and(|s| !s.is_empty());
+    UPDATE_AVAILABLE.store(connector || desktop, Ordering::Relaxed);
+    Ok(info)
 }
 
 #[tauri::command]
@@ -1857,11 +2082,42 @@ async fn desktop_update_download() -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn desktop_update_apply(app: tauri::AppHandle) -> Result<Value, String> {
+    static UPDATING_DESKTOP: Mutex<()> = Mutex::new(());
+    let progress_app = app.clone();
+    let result = run_blocking(move || {
+        let _guard = UPDATING_DESKTOP.lock().map_err(|_| "更新状态异常".to_string())?;
+        connector_update::apply_desktop_with_progress(|stage, percent| {
+            let _ = progress_app.emit(
+                "desktop-update-progress",
+                json!({ "stage": stage, "percent": percent }),
+            );
+        })
+    })
+    .await?;
+    if result.get("started") == Some(&Value::Bool(true)) {
+        // Let the frontend receive the reply and show the restart toast before
+        // exiting so NSIS can overwrite kh-link-desktop.exe immediately.
+        let exit_app = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            exit_app.state::<workbench_terminal::Terminals>().close_all();
+            exit_app.exit(0);
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     let parsed = Url::parse(&url).map_err(|_| "链接无效".to_string())?;
     let allowed = matches!(
         parsed.host_str(),
-        Some("khsci.com") | Some("www.khsci.com") | Some("khsci.vip") | Some("www.khsci.vip")
+        Some("khsci.com")
+            | Some("www.khsci.com")
+            | Some("khsci.vip")
+            | Some("www.khsci.vip")
+            | Some("antigravity.google")
     );
     if parsed.scheme() != "https" || !allowed {
         return Err("只允许打开 KH 官方 HTTPS 链接".into());
@@ -1869,20 +2125,180 @@ fn open_external(url: String) -> Result<(), String> {
     open::that(url).map_err(|error| error.to_string())
 }
 
+static NOTIFIED_TRAY_MINIMIZE: AtomicBool = AtomicBool::new(false);
+static TRAY_RECOVERY_LOCK: Mutex<()> = Mutex::new(());
+static LAST_TRAY_REBUILD: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn tray_tooltip(waiting: usize, update: bool) -> String {
+    let tip = if waiting > 0 {
+        format!("khLink · {waiting} 个会话等你处理")
+    } else {
+        "khLink".to_string()
+    };
+    if update {
+        format!("{tip} · 有可用更新，点击打开控制台")
+    } else {
+        tip
+    }
+}
+
+fn owned_default_icon(app: &tauri::AppHandle) -> Option<tauri::image::Image<'static>> {
+    app.default_window_icon()
+        .map(|icon| tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()))
+}
+
+fn build_main_tray_icon(
+    app: &tauri::AppHandle,
+    icon: Option<tauri::image::Image<'static>>,
+    tooltip: &str,
+) -> tauri::Result<tauri::tray::TrayIcon> {
+    let show = MenuItem::with_id(app, "show", "打开 khLink", true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "restart_engine", "重启内置后台引擎", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_ui = MenuItem::with_id(app, "quit", "关闭界面（保持手机连接）", true, None::<&str>)?;
+    let quit_all_item = MenuItem::with_id(app, "quit_all", "完全退出 khLink", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &restart, &separator, &quit_ui, &quit_all_item])?;
+    let mut builder = TrayIconBuilder::with_id("main");
+    if let Some(icon) = icon {
+        builder = builder.icon(icon);
+    }
+    builder
+        .tooltip(tooltip)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                show_main_window(tray.app_handle());
+            }
+            _ => {}
+        })
+        .build(app)
+}
+
+/// Verify the `"main"` tray icon is still registered in the Windows Shell
+/// notification area; if Shell/Explorer dropped it (or an icon/tooltip update
+/// failed), cleanly remove the stale handle and re-register it.
+/// Must be called from a background thread (never synchronously on the main UI thread).
+fn ensure_main_tray_alive(
+    app: &tauri::AppHandle,
+    icon: Option<tauri::image::Image<'static>>,
+    tooltip: &str,
+    force: bool,
+) -> bool {
+    let Ok(_guard) = TRAY_RECOVERY_LOCK.lock() else {
+        return false;
+    };
+    if !force {
+        if let Some(tray) = app.tray_by_id("main") {
+            // Shell can omit the rectangle of an icon hidden in the overflow area.
+            if tray.set_tooltip(Some(tooltip)).is_ok() {
+                return false;
+            }
+        }
+        let slot = LAST_TRAY_REBUILD.get_or_init(|| Mutex::new(None));
+        if let Ok(last) = slot.lock() {
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+                return false;
+            }
+        }
+    }
+    // Drop the old handle before creating a fresh one so NIM_DELETE completes first.
+    drop(app.remove_tray_by_id("main"));
+    let target_icon = icon.or_else(|| owned_default_icon(app));
+    if build_main_tray_icon(app, target_icon, tooltip).is_ok() {
+        let slot = LAST_TRAY_REBUILD.get_or_init(|| Mutex::new(None));
+        if let Ok(mut last) = slot.lock() {
+            *last = Some(Instant::now());
+        }
+        let status = connector_status();
+        append_custom_diagnostic(
+            "warn",
+            "tray_icon_restored",
+            "检测到系统托盘图标丢失，已自动重新注册",
+            &status,
+        );
+        return true;
+    }
+    false
+}
+
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+pub(crate) fn hide_main_window_to_tray(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())?;
+    let app = window.app_handle().clone();
+    let first_hide = !NOTIFIED_TRAY_MINIMIZE.swap(true, Ordering::SeqCst);
+    thread::spawn(move || {
+        let status = connector_status();
+        let waiting = waiting_sessions(&status);
+        let update = UPDATE_AVAILABLE.load(Ordering::Relaxed);
+        let icon = owned_default_icon(&app).map(|base| {
+            if waiting > 0 || update {
+                badged_icon(&base)
+            } else {
+                base
+            }
+        });
+        let tip = tray_tooltip(waiting, update);
+        ensure_main_tray_alive(&app, icon, &tip, false);
+        if first_hide {
+            notifications::notify_if_appropriate(
+                "khLink 已最小化到托盘",
+                "正在后台保持连接；左键托盘图标恢复，右键可退出。",
+                None,
+            );
+        }
+    });
+    Ok(())
+}
+
 pub fn run() {
     if claude_profiles::headless() {
         return;
     }
-    tauri::Builder::default()
+    let launch_args: Vec<String> = std::env::args().collect();
+    let focus_thread = notifications::parse_focus_thread_from_args(&launch_args);
+    let background = launch_args.iter().any(|argument| argument == "--background")
+        && focus_thread.is_none();
+    #[cfg(windows)]
+    let startup_lock = match desktop_startup::prepare(&launch_args, background) {
+        desktop_startup::Launch::Start(lock) => lock,
+        desktop_startup::Launch::Existing => return,
+        desktop_startup::Launch::Blocked(error) => {
+            let (kind, message) = error.diagnostic();
+            append_custom_diagnostic("warn", kind, message, &Value::Null);
+            if !background && error.can_show_notice() {
+                desktop_startup::show_notice(message);
+            }
+            return;
+        }
+    };
+    let app = tauri::Builder::default()
         .manage(AppState(Arc::new(Mutex::new(load_runtime()))))
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+        .manage(workbench_terminal::Terminals::default())
+        .manage(workbench_html::HtmlPreviews::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            show_main_window(app);
+            if let Some(thread_id) = notifications::parse_focus_thread_from_args(&args) {
+                let _ = app.emit("focus-thread", json!({ "threadId": thread_id }));
             }
         }))
         .invoke_handler(tauri::generate_handler![
+            transcript::codex_transcript_meta,
             get_state,
             claude_profiles::claude_profiles,
             claude_profiles::claude_switch,
@@ -1913,79 +2329,147 @@ pub fn run() {
             revoke_device,
             logout,
             ensure_connector,
+            restart_engine,
+            quit_all,
             connector_update_check,
             connector_update_apply,
             desktop_update_download,
+            desktop_update_apply,
             set_autostart,
+            set_notifications,
+            set_muted_threads,
+            take_pending_focus_thread,
+            usage_index::token_dashboard,
+            phone_shell::phone_shell_state,
+            phone_shell::phone_shell_set,
+            phone_shell::phone_shell_allow,
+            phone_shell::phone_shell_dismiss,
+            workbench::workbench_request,
+            workbench::workbench_start_events,
+            workbench::workbench_open_path,
+            workbench::workbench_file_info,
+            workbench::workbench_focus_self,
+            workbench::workbench_window_action,
+            workbench::workbench_open_url,
+            workbench::workbench_list_files,
+            workbench::workbench_read_file,
+            workbench_html::media_preview_open,
+            workbench_html::html_preview_open,
+            workbench_html::html_preview_close,
+            workbench::workbench_git_diff,
+            workbench::workbench_run_shell,
+            workbench_terminal::terminal_open,
+            workbench_terminal::terminal_write,
+            workbench_terminal::terminal_resize,
+            workbench_terminal::terminal_close,
             open_external,
         ])
-        .setup(|app| {
-            let background = std::env::args().any(|argument| argument == "--background");
-            let show = MenuItem::with_id(app, "show", "打开 khLink", true, None::<&str>)?;
-            let separator = PredefinedMenuItem::separator(app)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &separator, &quit])?;
-            let base_icon = app.default_window_icon().map(|icon| {
-                tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height())
+        .setup(move |app| {
+            notifications::set_pending_focus_thread(focus_thread);
+            notifications::register_focus_protocol();
+            embedded_engine::spawn_lifecycle_watchdog(
+                app.state::<AppState>().0.clone(),
+                app.handle().clone(),
+            );
+            app.on_menu_event(|app, event| match event.id.as_ref() {
+                "show" => show_main_window(app),
+                "restart_engine" => {
+                    thread::spawn(|| {
+                        let _ = embedded_engine::restart_engine();
+                    });
+                }
+                "quit" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    let handle = app.clone();
+                    thread::spawn(move || {
+                        handle.state::<workbench_terminal::Terminals>().close_all();
+                        handle.exit(0);
+                    });
+                }
+                "quit_all" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    let handle = app.clone();
+                    thread::spawn(move || {
+                        handle.state::<workbench_terminal::Terminals>().close_all();
+                        embedded_engine::stop_engine_for_exit();
+                        handle.exit(0);
+                    });
+                }
+                _ => {}
             });
-            let mut builder = TrayIconBuilder::with_id("main");
-            if let Some(icon) = base_icon.clone() {
-                builder = builder.icon(icon);
+            let base_icon = owned_default_icon(app.handle());
+            if build_main_tray_icon(app.handle(), base_icon.clone(), "khLink").is_err() {
+                append_custom_diagnostic(
+                    "warn",
+                    "tray_icon_startup_failed",
+                    "暂时无法注册 khLink 托盘图标，稍后自动重试。",
+                    &Value::Null,
+                );
             }
-            let tray = builder
-                .tooltip("khLink")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                })
-                .build(app)?;
             // A session waiting for the user (permission / question) marks the
-            // tray icon with a dot and says how many in the tooltip.
-            if let Some(base) = base_icon {
-                let badged = badged_icon(&base);
-                std::thread::spawn(move || {
-                    let mut shown = usize::MAX;
-                    loop {
-                        let waiting = waiting_sessions(&connector_status());
-                        if waiting != shown {
-                            shown = waiting;
-                            let _ = tray.set_icon(Some(if waiting > 0 {
-                                badged.clone()
-                            } else {
-                                base.clone()
-                            }));
-                            let tip = if waiting > 0 {
-                                format!("khLink · {waiting} 个会话等你处理")
-                            } else {
-                                "khLink".to_string()
-                            };
-                            let _ = tray.set_tooltip(Some(tip));
+            // tray icon with a dot, updates the tooltip, shows a native Windows
+            // Toast notification when the window is in the background, and
+            // periodically verifies/restores the tray icon if Windows Shell drops it.
+            let badged = base_icon.as_ref().map(badged_icon);
+            let notify_app = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut shown = None;
+                let mut tracker = notifications::TransitionTracker::new();
+                let mut ticks: u64 = 0;
+                loop {
+                    ticks = ticks.wrapping_add(1);
+                    let status = connector_status();
+                    let waiting = waiting_sessions(&status);
+                    let update = UPDATE_AVAILABLE.load(Ordering::Relaxed);
+                    let current_icon = if waiting > 0 || update {
+                        badged.clone().or_else(|| base_icon.clone())
+                    } else {
+                        base_icon.clone()
+                    };
+                    let tip = tray_tooltip(waiting, update);
+                    if shown != Some((waiting, update)) {
+                        shown = Some((waiting, update));
+                        let updated = notify_app.tray_by_id("main").is_some_and(|tray| {
+                            let icon_ok = current_icon
+                                .as_ref()
+                                .map(|img| tray.set_icon(Some(img.clone())).is_ok())
+                                .unwrap_or(true);
+                            let tip_ok = tray.set_tooltip(Some(tip.clone())).is_ok();
+                            let vis_ok = tray.set_visible(true).is_ok();
+                            icon_ok && tip_ok && vis_ok
+                        });
+                        if !updated {
+                            ensure_main_tray_alive(&notify_app, current_icon.clone(), &tip, true);
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    } else if ticks % 6 == 0 {
+                        ensure_main_tray_alive(&notify_app, current_icon.clone(), &tip, false);
                     }
-                });
-            }
+                    let notices = tracker.observe(&status, notifications::now_ms_compat());
+                    if !notices.is_empty() {
+                        let is_active_window = notify_app
+                            .get_webview_window("main")
+                            .map(|w| {
+                                w.is_visible().unwrap_or(false)
+                                    && w.is_focused().unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if !is_active_window {
+                            for notice in notices {
+                                notifications::notify_if_appropriate(
+                                    &notice.title,
+                                    &notice.body,
+                                    Some(&notice.thread_id),
+                                );
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            });
             if let Some(window) = app.get_webview_window("main") {
                 if !background {
                     let _ = window.show();
@@ -1995,14 +2479,46 @@ pub fn run() {
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = hidden.hide();
+                        let _ = hide_main_window_to_tray(&hidden);
                     }
                 });
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("khLink 启动失败");
+        .build(tauri::generate_context!());
+    #[cfg(windows)]
+    drop(startup_lock);
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            append_custom_diagnostic(
+                "error",
+                "desktop_startup_failed",
+                &error.to_string(),
+                &Value::Null,
+            );
+            #[cfg(windows)]
+            if !background {
+                desktop_startup::show_notice(
+                    "khLink 启动失败。请重新打开 khLink。如果问题持续，启动错误已记录在本机诊断日志中。",
+                );
+            }
+            return;
+        }
+    };
+    app.run(|app_handle, event| {
+        match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                app_handle.state::<workbench_terminal::Terminals>().close_all();
+            }
+            _ => {}
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2045,6 +2561,17 @@ mod tests {
     }
 
     #[test]
+    fn tray_tooltip_reflects_waiting_and_update_states() {
+        assert_eq!(tray_tooltip(0, false), "khLink");
+        assert_eq!(tray_tooltip(2, false), "khLink · 2 个会话等你处理");
+        assert_eq!(tray_tooltip(0, true), "khLink · 有可用更新，点击打开控制台");
+        assert_eq!(
+            tray_tooltip(1, true),
+            "khLink · 1 个会话等你处理 · 有可用更新，点击打开控制台"
+        );
+    }
+
+    #[test]
     fn tray_counts_waiting_sessions_from_a_fresh_status_only() {
         let fresh = json!({ "updatedAt": now_ms(), "activeThreads": [
             { "threadId": "a", "status": "desktop_waiting" },
@@ -2052,6 +2579,12 @@ mod tests {
             { "threadId": "c", "status": "waitingOnApproval" },
         ]});
         assert_eq!(waiting_sessions(&fresh), 2);
+        let with_muted = json!({ "updatedAt": now_ms(), "mutedThreads": ["a"], "activeThreads": [
+            { "threadId": "a", "status": "desktop_waiting" },
+            { "threadId": "b", "status": "desktop_running" },
+            { "threadId": "c", "status": "waitingOnApproval" },
+        ]});
+        assert_eq!(waiting_sessions(&with_muted), 1);
         let stale = json!({ "updatedAt": now_ms() - 60_000, "activeThreads": [{ "status": "desktop_waiting" }] });
         assert_eq!(waiting_sessions(&stale), 0);
         assert_eq!(waiting_sessions(&json!({ "online": false })), 0);
@@ -2151,6 +2684,42 @@ mod usage_tests {
         let mut again = UsageTotals::default();
         scan_usage_dir(&dir, &mut again, &mut cache, &mut HashSet::new());
         assert_eq!(again.total, 99);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connector_status_rejects_stopped_and_offline_lifecycles() {
+        let now = 1_000_000u64;
+        assert!(connector_status_is_running(&json!({ "updatedAt": now - 2_000, "lifecycle": "running" }), now));
+        assert!(!connector_status_is_running(&json!({ "updatedAt": now - 1_000, "lifecycle": "stopped" }), now));
+        assert!(!connector_status_is_running(&json!({ "updatedAt": now - 1_000, "lifecycle": "offline" }), now));
+        assert!(!connector_status_is_running(&json!({ "updatedAt": now - 1_000, "lifecycle": "draining" }), now));
+        assert!(!connector_status_is_running(&json!({ "updatedAt": now - 20_000, "lifecycle": "running" }), now));
+    }
+
+    #[test]
+    fn wininet_proxy_parser_handles_socks_and_scheme_lists() {
+        assert_eq!(parse_wininet_proxy_server("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(parse_wininet_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(), Some("http://127.0.0.1:7891"));
+        assert_eq!(parse_wininet_proxy_server("socks=127.0.0.1:1080").as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(parse_wininet_proxy_server("ftp=127.0.0.1:2121"), None);
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_overwrites_without_temp_leftovers() {
+        let dir = std::env::temp_dir().join(format!("khlink-atomic-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = dir.join("config.json");
+        write_file_atomic(&cfg, br#"{"v":1}"#).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), r#"{"v":1}"#);
+        write_file_atomic(&cfg, br#"{"v":2,"updated":true}"#).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), r#"{"v":2,"updated":true}"#);
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files, vec!["config.json".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

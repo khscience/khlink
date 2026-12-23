@@ -1,10 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const { JsonLineReader, rpcIdFromPrefix, oversizedRpcError, isReadOnlyRpc } = require('./json-line-reader');
+const { killChildTree } = require('./process-tree');
 // Resolved on use: codex-host.js requires this file too (for findCodexBinary),
 // and a top-level require would warn about the circular dependency.
 const hostModule = () => require('./codex-host');
@@ -24,7 +25,13 @@ function onPath(name) {
 // The installed Codex binary, or null when this computer has none. khLink
 // works without Codex: the other agents must not wait for, or fail with, it.
 function resolveCodexBinary(configured) {
-  const found = codexCandidates(configured).find((candidate) => candidate === 'codex' ? onPath('codex') : fs.existsSync(candidate));
+  if (configured && configured !== 'codex' && fs.existsSync(configured)) return configured;
+  const store = new Set();
+  const found = codexCandidates(configured, store).find(candidate => {
+    if (candidate === 'codex') return onPath('codex');
+    if (!fs.existsSync(candidate)) return false;
+    return candidate === configured || !store.has(candidate) || canLaunchStoreBinary(candidate);
+  });
   return found === 'codex' ? 'codex' : found || null;
 }
 
@@ -34,17 +41,56 @@ function codexNotInstalled() {
   return Object.assign(new Error('这台电脑没有安装 Codex'), { code: 'CODEX_NOT_INSTALLED', delivery: 'not_sent' });
 }
 
-function codexCandidates(configured) {
+// A standard user can run a registered Store app without permission to list
+// WindowsApps. Cache the AppX lookup because discovery also runs on status reads.
+const storeProbes = new Map();
+function canLaunchStoreBinary(file) {
+  // A stale package can pass existsSync but fail CreateProcess with EPERM.
+  const cached = storeProbes.get(file);
+  if (cached && Date.now() < cached.until) return cached.ok;
+  const result = spawnSync(file, ['--version'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+  const ok = !result.error && result.status === 0;
+  storeProbes.set(file, { ok, until: Date.now() + (ok ? 180_000 : 30_000) });
+  return ok;
+}
+
+function newestPackage(a, b) {
+  const name = dir => path.basename(dir);
+  const version = dir => name(dir).split('_')[1] || '';
+  return version(b).localeCompare(version(a), 'en', { numeric: true })
+    || Number(name(a).startsWith('OpenAI.CodexBeta_')) - Number(name(b).startsWith('OpenAI.CodexBeta_'));
+}
+
+let storeLookup;
+function registeredStoreCodex() {
+  if (storeLookup && Date.now() < storeLookup.until) return storeLookup.dirs;
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  let dirs = [];
+  try {
+    const location = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-AppxPackage | Where-Object { $_.Name -eq 'OpenAI.Codex' -or $_.Name -eq 'OpenAI.CodexBeta' } | ForEach-Object { $_.InstallLocation }",
+    ], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    dirs = location.split(/\r?\n/).filter(p => path.isAbsolute(p)).sort(newestPackage);
+  } catch { /* AppX unavailable on this installation. */ }
+  storeLookup = { dirs, until: Date.now() + 180_000 };
+  return dirs;
+}
+
+function codexCandidates(configured, store = new Set()) {
   const candidates = [];
   if (configured) candidates.push(configured);
   const local = process.env.LOCALAPPDATA || '';
   const userBin = path.join(process.env.USERPROFILE || '', '.codex', 'bin', 'codex.cmd');
   const windowsApps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
-  try {
-    for (const dir of fs.readdirSync(windowsApps).filter((n) => n.startsWith('OpenAI.Codex_')).sort().reverse()) {
-      candidates.push(path.join(windowsApps, dir, 'app', 'resources', 'codex.exe'));
-    }
-  } catch {}
+  if (process.platform === 'win32' && fs.existsSync(windowsApps)) {
+    const add = dir => store.add(path.join(dir, 'app', 'resources', 'codex.exe'));
+    registeredStoreCodex().forEach(add);
+    try {
+      fs.readdirSync(windowsApps).filter(n => n.startsWith('OpenAI.Codex_') || n.startsWith('OpenAI.CodexBeta_'))
+        .sort(newestPackage).forEach(dir => add(path.join(windowsApps, dir)));
+    } catch { /* Standard users may not enumerate the Store directory. */ }
+    candidates.push(...store);
+  }
   const desktopLocal = path.join(local, 'OpenAI', 'Codex', 'bin');
   if (fs.existsSync(desktopLocal)) {
     // The folder names are content hashes, not versions: the newest install is
@@ -55,6 +101,15 @@ function codexCandidates(configured) {
       try { installs.push({ exe, mtimeMs: fs.statSync(exe).mtimeMs }); } catch { /* an emptied old install */ }
     }
     for (const install of installs.sort((a, b) => b.mtimeMs - a.mtimeMs)) candidates.push(install.exe);
+  }
+  // The Mac Codex app (ChatGPT.app) carries its own CLI, kept as new as the
+  // models the app offers; an npm-installed `codex` on PATH falls behind
+  // (2026-11-27: 0.149 refused the app's model as too old).
+  if (process.platform === 'darwin') {
+    const os = require('node:os');
+    for (const apps of ['/Applications', path.join(os.homedir(), 'Applications')]) {
+      candidates.push(path.join(apps, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'CodexCLI.app', 'Contents', 'MacOS', 'codex'));
+    }
   }
   candidates.push(userBin, 'codex');
   return candidates;
@@ -98,12 +153,22 @@ class CodexClient extends EventEmitter {
       this.host.on('error', (error) => this.emit('diagnostic', error.message));
       this.host.on('close', () => {
         if (this.host) { this.host = null; this.hostInitialized = false; this.ready = false;
+          this.serverRequests.clear();
           this.rejectPending('Codex host transport disconnected');
           this.emit('offline', { reason: 'codex_host_disconnect' }); }
       });
       if (!this.hostInitialized) {
-        const initialized = await this.request('initialize', { clientInfo: { name: 'fengzhu-connect', version: '0.1.0' }, capabilities: { experimentalApi: true } });
-        this.hostInitialized = true; this.ready = true; this.dangerousOperationsEnabled = Boolean(initialized);
+        try {
+          const initialized = await this.request('initialize', { clientInfo: { name: 'fengzhu-connect', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+          this.hostInitialized = true; this.ready = true; this.dangerousOperationsEnabled = Boolean(initialized);
+        } catch (error) {
+          const host = this.host;
+          this.host = null; this.hostInitialized = false; this.ready = false; this.mode = 'direct';
+          this.reader.reset(); this.serverRequests.clear();
+          this.rejectPending('Codex host initialize failed');
+          try { host?.close?.(); } catch {}
+          throw error;
+        }
       } else {
         this.ready = true; this.dangerousOperationsEnabled = true;
       }
@@ -118,6 +183,7 @@ class CodexClient extends EventEmitter {
       env: { ...process.env, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'Fengzhu Mobile' },
     });
     this.child = child;
+    child.stdin?.on?.('error', () => {});
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.onData(chunk));
     child.stderr.setEncoding('utf8');
@@ -126,17 +192,27 @@ class CodexClient extends EventEmitter {
     child.on('error', (error) => {
       if (this.child !== child) return;
       this.child = null; this.ready = false;
+      this.serverRequests.clear();
       this.rejectPending(`Codex app-server failed to start: ${error.message}`);
     });
     child.on('close', (code) => {
       if (this.child !== child) return;
       this.child = null;
       this.ready = false;
+      this.serverRequests.clear();
       this.rejectPending(`Codex app-server exited: ${code}`);
       this.emit('offline', { reason: 'app_server_exit', code });
     });
-    const initialized = await this.request('initialize', { clientInfo: { name: 'fengzhu-connect', version: '0.1.0' }, capabilities: { experimentalApi: true } });
-    this.ready = true; this.dangerousOperationsEnabled = Boolean(initialized);
+    try {
+      const initialized = await this.request('initialize', { clientInfo: { name: 'fengzhu-connect', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+      this.ready = true; this.dangerousOperationsEnabled = Boolean(initialized);
+    } catch (error) {
+      if (this.child === child) this.child = null;
+      this.ready = false; this.reader.reset(); this.serverRequests.clear();
+      this.rejectPending('Codex app-server initialize failed');
+      killChildTree(child);
+      throw error;
+    }
   }
 
   async stop() {
@@ -160,7 +236,7 @@ class CodexClient extends EventEmitter {
     this.rejectPending('Codex app-server restarted'); this.serverRequests.clear();
     if (!child || child.exitCode !== null) return;
     const closed = new Promise((resolve) => child.once('close', resolve));
-    child.kill();
+    killChildTree(child);
     await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 3000))]);
   }
 
@@ -174,7 +250,8 @@ class CodexClient extends EventEmitter {
       // file, wait for that state to disappear, then start a fresh child.
       const hostState = this.mode === 'host' ? (this.host?.state || hostModule().readState(this.config)) : null;
       await this.stop();
-      if (hostState?.pid && hostState.pid !== process.pid) {
+      if (hostState?.pid && hostState.pid !== process.pid &&
+          ((await hostModule().hostIsAlive(hostState)) || hostModule().isCodexHostProcess?.(hostState.pid))) {
         try {
           if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(hostState.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
           else process.kill(hostState.pid, 'SIGTERM');
@@ -192,7 +269,9 @@ class CodexClient extends EventEmitter {
   }
 
   request(method, params = {}, timeoutMs = 30_000) {
-    if (!this.isAvailable()) return Promise.reject(Object.assign(new Error('Codex app-server is unavailable'), { delivery: 'not_sent' }));
+    if (!this.isAvailable()) return Promise.reject(Object.assign(new Error('Codex app-server is unavailable'), {
+      code: 'codex_unavailable', method, delivery: 'not_sent',
+    }));
     // Responses still in the persistent host after a soft reload must never
     // match a new connector's request #1. JSON-RPC accepts string IDs.
     const id = `${this.requestPrefix}:${++this.nextId}`;

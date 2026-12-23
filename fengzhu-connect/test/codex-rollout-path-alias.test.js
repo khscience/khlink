@@ -54,6 +54,26 @@ test('a new finished turn publishes its own terminal event even when the previou
   assert.deepEqual(emitted.map((event) => [event.status, event.turnId]), [['completed', 'new']]);
 });
 
+test('only the matching terminal rollout releases a cached mobile turn after a missing notification', async () => {
+  const id = 'chat'; const connector = Object.create(Connector.prototype);
+  Object.assign(connector, {
+    threadState: new Map([[id, { activeTurnId: 'new', model: 'model' }]]),
+    desktopStatuses: new Map(), desktopStatusAt: new Map(), followups: { items: [] }, log() {}, emit() {},
+  });
+  const released = [];
+  connector.afterMobileTurn = async thread => released.push(thread);
+  const terminal = (turn, at) => connector.publishRolloutStatus(id, 'completed', 'rollout.jsonl', {
+    status: 'completed', statusMarker: { at, ordinal: at }, statusTurnId: turn,
+  });
+  terminal('previous', 1);
+  assert.equal(connector.threadState.get(id).activeTurnId, 'new');
+  terminal('new', 2);
+  terminal('new', 2);
+  await connector.withThreadTurnLock(id, () => {});
+  assert.deepEqual(released, [id]);
+  assert.deepEqual(connector.threadState.get(id), { activeTurnId: null, model: 'model' });
+});
+
 test('a slow desktop poll cannot block the independent rollout end check', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-slow-desktop-poll-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

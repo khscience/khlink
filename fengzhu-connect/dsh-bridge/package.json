@@ -1,6 +1,6 @@
 {
   "name": "kh-link-dsh-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Publishes the running DeepSeek Harness desktop Host's local API URL to KH Link.",
   "type": "module",

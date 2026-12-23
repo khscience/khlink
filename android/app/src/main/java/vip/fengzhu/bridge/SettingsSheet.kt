@@ -483,3 +483,32 @@ internal fun SheetLoading(text: String) {
         Text(text, color = p.muted, fontSize = 13.sp)
     }
 }
+
+/** A small outlined action with its one-line result beside it (e.g. 检测实际模型). */
+@Composable
+internal fun SheetActionRow(label: String, busy: Boolean, text: String, tone: SheetTone = SheetTone.Info, positive: Boolean = false, onClick: () -> Unit) {
+    val p = Pal
+    val look = Look
+    val horizontal = if (look == SheetLook.Chat) 16.dp else if (look == SheetLook.Sand) 4.dp else 0.dp
+    val ink = when {
+        tone == SheetTone.Danger -> p.danger
+        tone == SheetTone.Waiting -> p.waitingInk
+        positive -> p.success
+        else -> p.muted
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = horizontal), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.clip(RoundedCornerShape(50)).border(1.dp, p.accent.copy(alpha = if (busy) 0.4f else 1f), RoundedCornerShape(50))
+                .clickable(enabled = !busy, onClick = onClick).padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (busy) {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = p.accent)
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(label, color = p.accent, fontSize = 13.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(text, Modifier.weight(1f), color = ink, fontSize = 12.5.sp, lineHeight = 18.sp)
+    }
+}

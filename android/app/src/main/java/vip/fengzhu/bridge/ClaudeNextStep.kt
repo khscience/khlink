@@ -67,5 +67,21 @@ internal fun activeClaudeNextSteps(items: List<HistoryItem>): List<HistoryItem> 
         .takeLastWhile { it.type == "claudeWrapUp" }
         .filter { it.status == "completed" && it.nextStep != null && !it.nextStep.isRecapOnly() }
 
-internal fun claudeNextStepDraft(current: String, action: ClaudeNextStepAction): String =
-    if (current.isBlank()) action.message else current
+internal fun claudeNextStepReply(
+    currentDraft: String,
+    action: ClaudeNextStepAction,
+    accountSwitching: Boolean = false,
+): String? =
+    if (currentDraft.isNotBlank() || accountSwitching) null
+    else action.message.trim().takeIf { it.isNotEmpty() }
+
+internal fun claudeNextStepHint(
+    step: ClaudeNextStep,
+    hasDraft: Boolean,
+    accountSwitching: Boolean = false,
+): String = when {
+    accountSwitching -> "电脑正在切换 Claude 账号，请稍后再点选。"
+    step.actions.isEmpty() -> "可在下方输入回复，再点发送。"
+    hasDraft -> "下方有未发送的草稿，修改后点发送，或清空后直接点选。"
+    else -> "点选选项会直接发送，也可在下方输入反馈后发送。"
+}

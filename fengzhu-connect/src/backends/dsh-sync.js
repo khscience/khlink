@@ -22,7 +22,7 @@ const { DshClient, DshApiError } = require('./dsh-api');
 const POLL_MS = 5_000;
 const ACTIVE_POLL_MS = 1_500;
 const FIRST_SYNC_MESSAGES = 400;
-const ITEMS_SCHEMA = 5;   // 5: reconcile image receipts and recover the final live status
+const ITEMS_SCHEMA = 6;   // 6: replay the final event to distinguish a user abort from completion
 const UPLOAD_BATCH = 100;
 const UPLOAD_BATCH_BYTES = 1_500_000;
 const THREAD_PREFIX = 'dsh-';
@@ -160,7 +160,7 @@ function toolResultText(data) {
 function turnStatus(reason) {
   const kind = reason?.kind || reason || '';
   if (kind === 'error') return 'failed';
-  if (kind === 'cancelled' || kind === 'interrupted') return 'interrupted';
+  if (kind === 'cancelled' || kind === 'interrupted' || kind === 'aborted') return 'interrupted';
   return 'completed';
 }
 
@@ -194,7 +194,7 @@ function pendingQuestionFor(meta) {
     id: String(question?.id || ''),
     question: String(question?.question || ''),
     header: String(question?.header || ''),
-    multiSelect: Boolean(question?.multiSelect),
+    multiSelect: Boolean(question?.multiSelect ?? question?.multi_select),
     options: (Array.isArray(question?.options) ? question.options : []).map((option) => ({ label: String(option?.label || ''), description: String(option?.description || '') })),
   })).filter((question) => question.question);
   const list = questions.length ? questions : [{ id: callId, question: 'DSH 桌面端正在等待回答', header: '', multiSelect: false, options: [] }];
@@ -466,7 +466,7 @@ const methods = {
         this.applyDshSpend(this.dshAccount);
       }
       this.dshAccountAt = Date.now();
-      this.emitDshUsage(true);
+      this.emitDshUsage(false, { allowImmediateChange: true });
     } catch (error) {
       this.log(error);
     } finally { this._dshAccountLoading = false; }
@@ -489,12 +489,31 @@ const methods = {
     };
   },
 
-  emitDshUsage(force = false) {
+  dshUsageSignature(state) {
+    const account = state?.account ? { ...state.account, at: undefined } : null;
+    return JSON.stringify({
+      day: state?.day ?? null,
+      today: state?.today ?? null,
+      account,
+      spent: state?.spent ?? null,
+      spentCurrency: state?.spentCurrency ?? null,
+      spentSince: state?.spentSince ?? null,
+    });
+  },
+
+  emitDshUsage(force = false, { allowImmediateChange = false } = {}) {
     if (this.stopping || !this.isConnected?.()) return;
     const now = Date.now();
-    if (!force && now - (this._dshUsageEmitAt || 0) < 5_000) return;
+    const state = this.dshUsageState();
+    const sig = this.dshUsageSignature(state);
+    if (!force) {
+      const changed = sig !== this._dshUsageEmitSig;
+      if (!changed && now - (this._dshUsageEmitAt || 0) < 15 * 60_000) return;
+      if (!(allowImmediateChange && changed) && now - (this._dshUsageEmitAt || 0) < 5_000) return;
+    }
     this._dshUsageEmitAt = now;
-    this.emit('dsh.usage', null, this.dshUsageState());
+    this._dshUsageEmitSig = sig;
+    this.emit('dsh.usage', null, state);
   },
 
   readDshThreads() {
@@ -549,6 +568,8 @@ const methods = {
 
   async uploadDshItems(id, items) {
     let batch = []; let bytes = 0;
+    const meta = this.dshThreads?.get?.(id);
+    let prevAt = Number(meta?.createdAt) || 0;
     const flush = async () => {
       if (!batch.length) return;
       await this.putHistoryItems(id, batch);
@@ -566,7 +587,10 @@ const methods = {
           remaining -= size; return true;
         });
       }
-      const row = { id: item.id, order: item.order, createdAt: item.at || Date.now(), ...await this.historyItemFrame(id, item.id, value) };
+      const rawAt = Number(item.at) || Number(value.createdAt) || 0;
+      const createdAt = rawAt > 0 ? rawAt : (prevAt > 0 ? prevAt + 1 : Math.max(1, Number(item.order) || 1));
+      prevAt = Math.max(prevAt, createdAt);
+      const row = { id: item.id, order: item.order, createdAt, ...await this.historyItemFrame(id, item.id, value) };
       const size = row.ciphertext.length + 200;
       if (batch.length >= UPLOAD_BATCH || (batch.length && bytes + size > UPLOAD_BATCH_BYTES)) await flush();
       batch.push(row); bytes += size;
@@ -663,15 +687,17 @@ const methods = {
     }
   },
 
-  async syncDshSession(summary, force = false) {    const sessionId = summary.sessionId;
+  async syncDshSession(summary, force = false) {
+    const sessionId = summary.sessionId;
     const id = threadIdOf(sessionId);
     const meta = this.dshThreads.get(id) || { sessionId, syncedSeq: -1, pendingCalls: {}, pendingApprovals: {}, itemsSchema: ITEMS_SCHEMA };
     const schemaReplay = (meta.itemsSchema || 1) < ITEMS_SCHEMA;
-    if (schemaReplay) { meta.syncedSeq = -1; meta.pendingCalls = {}; meta.pendingApprovals = {}; meta.itemsSchema = ITEMS_SCHEMA; }
+    if (schemaReplay) { meta.lastEventSeq = -1; meta.syncedSeq = -1; meta.pendingCalls = {}; meta.pendingApprovals = {}; meta.itemsSchema = ITEMS_SCHEMA; }
     let reconciledReceipts = 0;
     const asOf = Number(summary.projections?.asOfSeq);
     const throughSeq = Number.isFinite(asOf) && asOf >= 0 ? asOf : Math.max(0, Number(meta.syncedSeq) || 0);
-    const contentChanged = force || throughSeq > Number(meta.syncedSeq ?? -1);
+    const previousProjection = Number(meta.syncedSeq ?? -1);
+    const contentChanged = force || throughSeq !== previousProjection;
     if (!contentChanged) await this.probeDshApproval(meta, summary);
     let waiting = waitingFor(summary) || pendingQuestionFor(meta) || pendingApprovalFor(meta);
     // Older pending calls predate the cached questions. Pull their tool/call
@@ -702,16 +728,17 @@ const methods = {
     const waitingShapeChanged = Boolean(waiting) && JSON.stringify(waiting) !== JSON.stringify(meta.waiting);
     if (!contentChanged && !waitingChanged && !labelChanged && !waitingShapeChanged) return false;
 
+    const indexChanged = waitingChanged || waitingSummaryChanged || waitingShapeChanged || meta.title !== title
+      || Boolean(meta.pinned) !== pinned || meta.pinOrder !== pinOrder || Boolean(meta.archived) !== archived;
     meta.waiting = waiting;
     Object.assign(meta, {
       sessionId, title, cwd: summary.cwd || meta.cwd || '', updatedAt: Number(summary.updatedAt) || Date.now(),
+      createdAt: Number(meta.createdAt) || Number(summary.createdAt) || 0,
       running: Boolean(summary.running), model, effort, permissionMode, unread: false,
       pinned, pinOrder, archived,
       activityAt: Math.max(Number(meta.activityAt) || 0, Number(summary.updatedAt) || 0),
     });
 
-    const indexChanged = waitingChanged || waitingSummaryChanged || waitingShapeChanged || meta.title !== title
-      || Boolean(meta.pinned) !== pinned || Boolean(meta.archived) !== archived;
     // The item table references the thread row, so the index row must exist
     // before the first history batch of a newly discovered session.
     await this.uploadDshIndex(id, meta, indexChanged);
@@ -728,15 +755,23 @@ const methods = {
         page = await this.dsh.sessionPage(sessionId, throughSeq, meta.syncedSeq > -1 ? 300 : FIRST_SYNC_MESSAGES);
       }
       const records = Array.isArray(page?.records) ? page.records : [];
-      const maxSeq = records.reduce((max, record) => Math.max(max, Number(record?.event?.seq) || 0), Number(meta.syncedSeq) || -1);
-      const fresh = meta.syncedSeq > -1 ? records.filter((record) => Number(record?.event?.seq) > meta.syncedSeq) : records;
+      // The projection and individual session events have independent cursors.
+      // For older caches, replay the page once. Event ids are stable on replay.
+      const lastEventSeq = throughSeq < previousProjection ? -1 : Number(meta.lastEventSeq ?? -1);
+      const fresh = records.filter(record => Number(record?.event?.seq) > lastEventSeq);
       const items = [];
+      const staged = {
+        ...meta,
+        pendingCalls: { ...(meta.pendingCalls || {}) },
+        pendingQuestions: { ...(meta.pendingQuestions || {}) },
+        pendingApprovals: { ...(meta.pendingApprovals || {}) },
+      };
       for (const record of fresh) {
         const event = record?.event;
         if (!event || typeof event.type !== 'string') continue;
-        const produced = this.dshItemsForEvent(id, meta, event);
+        const produced = this.dshItemsForEvent(id, staged, event);
         for (const item of produced) items.push(item);
-        if (event.type === 'turn/end') meta.terminalStatus = turnStatus(event.data?.reason);
+        if (event.type === 'turn/end') staged.terminalStatus = turnStatus(event.data?.reason);
       }
       if (items.length) reconciledReceipts = this.reconcileSendReceipts?.('dsh', id, items) || 0;
       if (items.length) {
@@ -745,12 +780,21 @@ const methods = {
         for (const item of items) unique.set(item.id, item);
         await this.uploadDshItems(id, [...unique.values()]);
       }
+      // Commit staged state only after upload succeeds so a failed upload
+      // retries with intact pendingCalls/pendingQuestions/pendingApprovals.
+      meta.pendingCalls = staged.pendingCalls;
+      meta.pendingQuestions = staged.pendingQuestions;
+      meta.pendingApprovals = staged.pendingApprovals;
+      meta.terminalStatus = staged.terminalStatus;
+      meta.running = staged.running;
+      if (staged.title) meta.title = staged.title;
       // A session's own events can end well below the summary's asOfSeq (seen:
       // events to 206, asOfSeq 28165). The page read up to asOfSeq is the
       // whole story, so count it as synced there; otherwise the session looked
       // changed on every poll and re-uploaded its list row each time
       // (2026-11-05: 59 sessions, ~3,500 uploads an hour of free traffic).
-      meta.syncedSeq = Math.max(Number(meta.syncedSeq) || -1, maxSeq, throughSeq);
+      meta.lastEventSeq = fresh.reduce((max, record) => Math.max(max, Number(record.event.seq)), lastEventSeq);
+      meta.syncedSeq = throughSeq;
       if (items.length) this.emit('history.updated', id, { threadId: id, itemCount: items.length, updatedAt: Math.max(...items.map((item) => Number(item.at) || 0), 0) || Date.now(), backend: 'dsh' });
     }
 
@@ -783,7 +827,7 @@ const methods = {
   // and orders make a tool result an update of its call rather than a second row.
   dshItemsForEvent(threadId, meta, event) {
     const seq = Number(event.seq) || 0;
-    const at = Number(event.time) || Date.now();
+    const at = Number(event.time) || (Number(meta.createdAt) > 0 ? Number(meta.createdAt) + Math.max(0, seq) : Math.max(1, seq));
     const items = [];
     const push = (suffix, order, value) => items.push({ id: `${threadId}-${seq}${suffix}`, order: seq * 20 + order, at, value });
     const data = event.data || {};
@@ -811,11 +855,21 @@ const methods = {
     if (event.type === 'assistant/message') {
       this.addDshUsage?.(sessionIdOf(threadId), event);
       const blocks = assistantBlocks(data.message);
+      // Each event owns 20 order slots (seq * 20 .. seq * 20 + 19); offsets
+      // start at 2, so at most 18 distinct items fit before colliding with
+      // (seq + 1) * 20. Fold overflow blocks into the last slot.
+      const MAX_ASSISTANT_SLOTS = 18;
       let index = 0;
       for (const block of blocks) {
-        if (block.type === 'reasoning') push(`-r${index}`, 2 + index, { type: 'reasoning', text: textOf(block.text), status: null, createdAt: at });
-        else push(`-t${index}`, 2 + index, { type: 'agentMessage', text: textOf(block.text), status: null, createdAt: at });
-        index += 1;
+        const text = textOf(block.text);
+        if (index < MAX_ASSISTANT_SLOTS) {
+          if (block.type === 'reasoning') push(`-r${index}`, 2 + index, { type: 'reasoning', text, status: null, createdAt: at });
+          else push(`-t${index}`, 2 + index, { type: 'agentMessage', text, status: null, createdAt: at });
+          index += 1;
+        } else if (items.length) {
+          const last = items[items.length - 1];
+          last.value.text = [last.value.text, text].filter(Boolean).join('\n\n');
+        }
       }
       return items;
     }
@@ -960,6 +1014,9 @@ const methods = {
       if (!option) throw new Error('请选择一个答案');
       return { ...(await this.runDshUia('answer', meta, option)), threadId: id, backend: 'dsh' };
     }
+    if (action === 'thread.pin.reorder') {
+      return { synced: false, unsupported: true, backend: 'dsh', reason: 'DeepSeek Harness 桌面端暂不支持拖拽调整置顶顺序，已仅在手机端保存顺序' };
+    }
     let state;
     try { state = await this.dsh.probe(); } catch { state = 'down'; }
     if (state !== 'up' && !/^dsh\./.test(action) && (BACKGROUND_READ.test(action) || action === 'history.sync')) {
@@ -1003,7 +1060,12 @@ const methods = {
           this.dshThreads.get(newId).model = args.model;
           this.saveDshThreads();
         }
-        if (String(args.text || '').trim() || args.attachments?.length) {
+        if (args._workbench && args.attachments?.length) {
+          // The Host stores attachment references in its transcript. Keep the
+          // first turn's receipt under the newly assigned session as well.
+          const first = { ...payload, action: 'turn.start', threadId: newId, args: { ...args, threadId: newId } };
+          await this.deliverOnce(first, command => this.dshCommand(command), 'dsh');
+        } else if (String(args.text || '').trim() || args.attachments?.length) {
           const parts = this.dshAttachmentParts(args);
           await this.dsh.prompt(sessionId, { text: parts.text, images: parts.images, requestId: payload.requestId || args.requestId || crypto.randomUUID(), mode: 'queue' });
           this.watchDshTurn(newId);
@@ -1066,6 +1128,8 @@ const methods = {
         this.emit('threads.updated', null, { updatedAt: Date.now() });
         return { pinned: meta.pinned, pinOrder: meta.pinOrder, pinnedSessionIds: ids, backend: 'dsh' };
       }
+      case 'thread.pin.reorder':
+        return { synced: false, unsupported: true, backend: 'dsh', reason: 'DeepSeek Harness 桌面端暂不支持拖拽调整置顶顺序，已仅在手机端保存顺序' };
       case 'dsh.usage': {
         if (!this._dshUsageSeeded) {
           try { await this.seedDshUsage(await this.dsh.sessionList()); }
@@ -1113,6 +1177,9 @@ const methods = {
       case 'claude.desktop.answer': {
         if (!meta?.waiting?.requestId?.startsWith('uq:')) return { ok: false, error: '这个问题已经在别处回答过了' };
         const callId = meta.waiting.requestId.slice(3);
+        if (args.requestId && args.requestId !== meta.waiting.requestId) {
+          return { ok: false, error: 'DeepSeek 的问题已变化，请查看新问题后再回答' };
+        }
         const given = Array.isArray(args.answers) ? args.answers : [];
         const answers = meta.waiting.questions.map((question, index) => {
           const answer = given[index] || {};
@@ -1129,7 +1196,18 @@ const methods = {
           if (answers.some((answer) => answer.custom || answer.selected.length !== 1)) {
             return { ok: false, error: 'DSH 没有接收这个回答；自己写的答案或多选请在电脑上回答', backend: 'dsh' };
           }
-          await this.runDshUia('answer', meta, '', answers.map((answer) => answer.selected[0]));
+          let target = meta;
+          if (this.dsh.sessionList) {
+            const sessions = await this.dsh.sessionList();
+            const current = sessions.find(s => s.sessionId === meta.sessionId);
+            const title = current?.projections?.values?.title || meta.title;
+            if (!title || sessions.some(s => s.sessionId !== meta.sessionId && s.projections?.values?.title === title)) {
+              return { ok: false, error: 'DeepSeek 会话标题尚未确定或有重名，请在原窗口回答', backend: 'dsh' };
+            }
+            target = { ...meta, title };
+          }
+          if (meta.waiting?.requestId !== `uq:${callId}`) return { ok: false, error: 'DeepSeek 的问题已变化，请重新选择' };
+          await this.runDshUia('answer', target, '', answers.map((answer) => answer.selected[0]));
         }
         this.nudgeDsh();
         return { ok: true, continued: true, backend: 'dsh' };

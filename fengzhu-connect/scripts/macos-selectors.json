@@ -1,0 +1,117 @@
+{
+  "composerHints": [
+    "和 codex 一起工作",
+    "随心输入",
+    "message",
+    "ask",
+    "codex",
+    "prompt",
+    "输入",
+    "发送",
+    "提问",
+    "询问",
+    "向",
+    "说点什么",
+    "问题"
+  ],
+  "sendLabels": [
+    "send",
+    "发送",
+    "send message",
+    "send prompt",
+    "发送消息",
+    "发送提示",
+    "queue",
+    "排队",
+    "引导",
+    "调整方向",
+    "继续",
+    "提交"
+  ],
+  "stopLabels": [
+    "stop",
+    "停止",
+    "stop generating",
+    "stop task",
+    "停止生成",
+    "停止任务",
+    "停止响应",
+    "中断",
+    "取消生成"
+  ],
+  "queuedHeaderHints": [
+    "queued",
+    "排队",
+    "待发送",
+    "等待发送",
+    "队列",
+    "steer",
+    "插队"
+  ],
+  "queuedCancelLabels": [
+    "删除排队的消息",
+    "remove queued message",
+    "delete queued message",
+    "cancel",
+    "delete",
+    "remove",
+    "取消",
+    "删除",
+    "移除"
+  ],
+  "queuedSteerLabels": [
+    "引导",
+    "调整方向",
+    "steer",
+    "send now",
+    "立即发送",
+    "插队",
+    "优先发送",
+    "马上发送"
+  ],
+  "modelButtonHints": [
+    "gpt-",
+    "gpt",
+    "o3",
+    "o4",
+    "codex",
+    "model",
+    "模型",
+    "选择模型"
+  ],
+  "effortButtonHints": [
+    "轻度",
+    "标准",
+    "极高",
+    "低",
+    "中",
+    "高",
+    "reasoning",
+    "effort",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "推理",
+    "思考",
+    "深度"
+  ],
+  "permissionButtonHints": [
+    "更改权限",
+    "权限",
+    "permission",
+    "approval",
+    "sandbox",
+    "auto",
+    "full access",
+    "完全访问",
+    "完整访问",
+    "默认权限",
+    "审批"
+  ],
+  "planButtonHints": [
+    "plan",
+    "计划",
+    "规划"
+  ]
+}

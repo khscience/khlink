@@ -167,6 +167,8 @@ async function loginAccount(options) {
   if (identity.keyAccountId && identity.keyAccountId !== accountId) identity.accountKey = crypto.randomBytes(32).toString('base64');
   identity.keyAccountId = accountId;
   store.save(identity);
+  // The khLink window on a Mac shows the account, pairing codes and devices with this session.
+  if (options.saveSession) { try { options.saveSession({ session, profile: completed.profile }); } catch (error) { log(`没能保存账户会话：${error.message || error}`); } }
   log(`已登录：${completed.profile?.displayName || completed.profile?.name || accountId}`);
 
   if (completed.keyPending) {

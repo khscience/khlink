@@ -97,6 +97,25 @@ test('a record older than its age limit is dropped', (t) => {
   assert.equal(digests.filter('th', [{ id: 'a', nonce: 'n3', order: 1 }]).send.length, 1);
 });
 
+test('a record in use does not lapse, and one written before last use was kept counts as used now', (t) => {
+  const dir = home(t); let now = 1_000;
+  const digests = new UploadDigests(dir, key, { now: () => now, maxAgeMs: 100 });
+  const send = (nonce) => { digests.noteFrame({ nonce }, 'th', 'a', { text: 'x' }); return digests.filter('th', [{ id: 'a', nonce, order: 1 }]); };
+  digests.remember('th', send('n1').send);
+  // Used every 60 ms for longer than the age limit: still skipped.
+  for (let i = 2; i < 6; i += 1) { now += 60; assert.equal(send(`n${i}`).skipped.length, 1); }
+  now += 200;
+  assert.equal(send('n9').send.length, 1);
+
+  // A record saved by 0.2.167–0.2.178 has only startedAt: it is not dropped
+  // just because that start is old (all of them began on 2026-11-15).
+  const file = digests.file('old');
+  fs.writeFileSync(file, JSON.stringify({ threadId: 'old', startedAt: 1, items: { a: `${digests.digest('old', 'a', { text: 'x' })}:1:` } }));
+  const later = new UploadDigests(dir, key, { now: () => 10_000, maxAgeMs: 100 });
+  later.noteFrame({ nonce: 'm' }, 'old', 'a', { text: 'x' });
+  assert.equal(later.filter('old', [{ id: 'a', nonce: 'm', order: 1 }]).skipped.length, 1);
+});
+
 test('the hourly upload log says how much went to text, images and tools, and what was skipped', () => {
   const lines = []; let now = 0;
   const stats = new UploadStats((line) => lines.push(line), { now: () => now, intervalMs: 1000 });
@@ -107,4 +126,22 @@ test('the hourly upload log says how much went to text, images and tools, and wh
   assert.equal(lines.length, 1);
   assert.match(lines[0], /sent 3\.00 MB in 2 requests \[image 2\.00 MB \(1\), text 1\.00 MB \(1\), tool 0\.00 MB \(1\)\]; skipped 1 unchanged rows/);
   assert.match(lines[0], /top thread-one-long- 3\.00 MB/);
+});
+
+test('Antigravity re-reads skip rows already uploaded unchanged, even without step times', async (t) => {
+  await ready();
+  const dir = home(t); const puts = [];
+  const connector = connectorIn(dir, puts);
+  const items = [
+    { id: 'ag-1', at: 1000, value: { type: 'userMessage', text: '看一下' } },
+    { id: 'ag-2', at: null, value: { type: 'agentMessage', text: '好' } },
+  ];
+  await connector.uploadAntigravityItems('ag-th', items);
+  assert.deepEqual(puts, [['ag-1', 'ag-2']]);
+  // The same steps read again (a stale open step, or the WAL moving): nothing goes up.
+  await connector.uploadAntigravityItems('ag-th', items);
+  assert.deepEqual(puts, [['ag-1', 'ag-2']]);
+  // A changed step does.
+  await connector.uploadAntigravityItems('ag-th', [items[0], { ...items[1], value: { type: 'agentMessage', text: '好了' } }]);
+  assert.deepEqual(puts, [['ag-1', 'ag-2'], ['ag-2']]);
 });

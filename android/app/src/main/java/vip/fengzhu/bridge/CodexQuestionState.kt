@@ -8,7 +8,20 @@ data class CodexQuestionState(
     val askedAt: Long, val updatedAt: Long, val turnId: String? = null,
 ) {
     val pending: Boolean get() = questions.isNotEmpty()
-    fun prompt() = CodexQuestionPrompt(threadId, itemId, questions)
+}
+
+/** The state event may precede the matching history row, including after reconnect. */
+internal fun withPendingQuestion(history: List<HistoryItem>, state: CodexQuestionState?): List<HistoryItem> {
+    if (state == null || !state.pending) return history
+    val shown = history.filter { it.type == "codexQuestion" }.flatMap { it.questions }.map { it.id }.toSet()
+    val missing = state.questions.filterNot { it.id in shown }
+    if (missing.isEmpty()) return history
+    val same = history.indexOfLast { it.type == "codexQuestion" && it.id == state.itemId }
+    if (same >= 0) return history.toMutableList().apply {
+        this[same] = this[same].copy(questions = this[same].questions + missing)
+    }
+    val id = state.itemId.takeIf { it.isNotBlank() && history.none { row -> row.id == it } } ?: "pending-question:${missing.first().id}"
+    return history + HistoryItem(id, state.askedAt, "codexQuestion", "", null, false, createdAt = state.askedAt, questions = missing)
 }
 
 internal fun parseCodexQuestionState(threadId: String, payload: JSONObject?): CodexQuestionState? {
@@ -45,16 +58,26 @@ internal fun confirmedCodexAnswers(history: List<HistoryItem>, outgoing: List<Qu
     (outgoing.filter { it.state in setOf("started", "steered") }.map { it.text } + history.map { it.text })
         .flatMap(::parseQuestionReplies).associate { it.id to it.answer }
 
-internal fun pendingCodexAnswers(outgoing: List<QueuedInstruction>): Map<String, String> =
-    outgoing.filter { it.state !in setOf("started", "steered", "cancelled") }.flatMap { item ->
+internal data class PendingCodexAnswer(val label: String, val failedIds: List<String> = emptyList())
+
+internal fun pendingCodexAnswers(outgoing: List<QueuedInstruction>): Map<String, PendingCodexAnswer> = buildMap {
+    for (item in outgoing) {
+        if (item.state in setOf("started", "steered", "cancelled")) continue
         val label = when (item.state) {
             "uncertain" -> "回答是否送达尚未确认，请检查对话；不会自动重发"
-            "failed" -> "回答发送失败，请先处理下方的待发送消息"
+            "failed" -> "上次回答未送达"
             "pending", "desktop_queued" -> "回答仍在电脑队列中，尚未送达当前任务"
             else -> "正在发送回答…"
         }
-        parseQuestionReplies(item.text).map { it.id to label }
-    }.toMap()
+        for (reply in parseQuestionReplies(item.text)) {
+            val previous = get(reply.id)
+            if (item.state != "failed") put(reply.id, PendingCodexAnswer(label))
+            else if (previous == null || previous.failedIds.isNotEmpty()) {
+                put(reply.id, PendingCodexAnswer(label, previous?.failedIds.orEmpty() + item.id))
+            }
+        }
+    }
+}
 
 /** An option answer is an explicit send-now action, independent of stale
  * running badges or a live-question snapshot cleared at turn completion. */

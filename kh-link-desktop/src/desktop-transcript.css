@@ -1,0 +1,183 @@
+/* Desktop reading column, shared by single chats, group timelines and member windows. */
+body:not(.mobile-wb) .wb :is(.wb-stream, .wb-split-col-stream) {
+  --transcript-measure: var(--wb-col-max, 760px);
+  container: transcript / inline-size;
+  gap: 10px;
+}
+body:not(.mobile-wb) .wb .wb-member-window .wb-split-col-stream {
+  padding: 8px clamp(10px, 2.5%, 16px) 12px;
+}
+body:not(.mobile-wb) .wb :is(.wb-stream, .wb-split-col-stream) > :where(.wb-msg, .wb-steps, .wb-process-log, .wb-member-activity, .wb-system-log, .wb-turn-timing, .m-task, .wb-next-step, .wb-tasklist-card, .wb-img-step, .wb-step-card) {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--transcript-measure);
+  min-width: 0;
+  margin-inline: auto;
+}
+body:not(.mobile-wb) .wb .wb-msg { gap: 3px; }
+body:not(.mobile-wb) .wb .wb-msg:is(.is-user,.is-agent) .wb-msg-bubble {
+  box-sizing: border-box;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+body:not(.mobile-wb) .wb .wb-msg.is-user .wb-msg-bubble {
+  width: fit-content;
+  max-width: min(85%, 564px);
+  padding: 7px 12px;
+  border-radius: 13px;
+  background: var(--wb-user-bubble);
+  box-shadow: none;
+}
+body:not(.mobile-wb) .wb .wb-msg.is-agent .wb-msg-bubble {
+  width: 100%;
+  padding: 0;
+}
+body:not(.mobile-wb) .wb .wb-msg-head {
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--wb-muted);
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-p { margin: 0 0 6px; }
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-h {
+  margin: 10px 0 4px;
+  font-weight: 620;
+  line-height: 1.45;
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-list {
+  margin: 3px 0 6px;
+  padding-inline-start: 1.6em;
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-list li { margin-block: 2px; }
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-list .wb-list { margin-block: 2px 3px; }
+body:not(.mobile-wb) .wb .wb-msg-bubble > :first-child { margin-block-start: 0; }
+body:not(.mobile-wb) .wb .wb-msg-bubble > :last-child,
+body:not(.mobile-wb) .wb .wb-msg-bubble li > .wb-p:last-child { margin-block-end: 0; }
+body:not(.mobile-wb) .wb .wb-msg-bubble :is(.wb-table-wrap, .wb-code-block, .wb-path-pill) {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-code-block {
+  margin-block: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--wb-code-bg);
+}
+body:not(.mobile-wb) .wb .wb-code-block .wb-code-head {
+  background: var(--surface-high);
+  border-bottom: 1px solid var(--line);
+  color: var(--wb-muted);
+}
+body:not(.mobile-wb) .wb .wb-code-block .wb-code-copy {
+  color: var(--wb-muted);
+  border-color: var(--line);
+}
+body:not(.mobile-wb) .wb .wb-code-block .wb-code-copy:hover {
+  background: var(--surface-strong);
+  color: var(--ink);
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-code-block pre {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 0;
+  color: var(--ink);
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-code-block code {
+  background: transparent;
+  white-space: pre;
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-table { font-size: 13px; }
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-table :is(th,td) { padding: 4px 7px; }
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-quote {
+  margin: 5px 0;
+  padding: 3px 10px;
+  border-left-width: 2px;
+}
+body:not(.mobile-wb) .wb .wb-msg-bubble .wb-inline-code { font-size: .91em; }
+
+/* Tool rows read like activity in the conversation. The details remain keyboard accessible. */
+body:not(.mobile-wb) .wb details.wb-steps > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 24px;
+  margin: 0;
+  padding: 2px 3px 2px 0;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 5px;
+  color: var(--wb-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+body:not(.mobile-wb) .wb details.wb-steps:is([open], :hover) > summary { border: 0; }
+body:not(.mobile-wb) .wb details.wb-steps > summary:is(:hover,:focus-visible) {
+  color: var(--ink);
+  background: var(--surface-high);
+}
+body:not(.mobile-wb) .wb .wb-process-icon,
+body:not(.mobile-wb) .wb .wb-process-members {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+body:not(.mobile-wb) .wb .wb-process-icon .wb-i { width: 14px; height: 14px; }
+body:not(.mobile-wb) .wb .wb-steps-text { min-width: 0; }
+body:not(.mobile-wb) .wb .wb-process-members { gap: 2px; }
+body:not(.mobile-wb) .wb .wb-process-member { display: inline-grid; place-items: center; }
+body:not(.mobile-wb) .wb .wb-process-member:nth-child(4n+1) { color: #7861a3; }
+body:not(.mobile-wb) .wb .wb-process-member:nth-child(4n+2) { color: #9f602d; }
+body:not(.mobile-wb) .wb .wb-process-member:nth-child(4n+3) { color: #36766d; }
+body:not(.mobile-wb) .wb .wb-process-member:nth-child(4n) { color: #496d98; }
+body:not(.mobile-wb) .wb .wb-steps-chev { flex: none; font-size: 14px; }
+body:not(.mobile-wb) .wb .wb-steps.has-failed > summary .wb-steps-text { color: var(--wb-muted); }
+body:not(.mobile-wb) .wb .wb-steps.has-failed > summary .wb-process-icon { color: #a66129; }
+body:not(.mobile-wb) .wb .wb-process-log-body {
+  margin: 4px 0 2px 6px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--line);
+}
+body:not(.mobile-wb) .wb .wb-steps.is-live .wb-process-icon { color: var(--accent); }
+body:not(.mobile-wb) .wb details.wb-steps .wb-steps-body {
+  margin: 4px 0 2px 6px;
+  padding: 0 0 0 10px;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+body:not(.mobile-wb) .wb .wb-turn-timing {
+  color: var(--wb-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+body:not(.mobile-wb) .wb .wb-turn-timing > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  max-width: 100%;
+  padding: 0 3px 0 0;
+  border: 0;
+  border-radius: 4px;
+  list-style: none;
+  cursor: pointer;
+}
+body:not(.mobile-wb) .wb .wb-turn-timing > summary::-webkit-details-marker { display: none; }
+body:not(.mobile-wb) .wb .wb-turn-timing > summary svg { width: 12px; height: 12px; }
+body:not(.mobile-wb) .wb .wb-turn-timing > summary:is(:hover,:focus-visible) {
+  color: var(--ink);
+  background: var(--surface-high);
+}
+body:not(.mobile-wb) .wb .wb-turn-timing:not([open]) + :is(.wb-msg,.wb-steps,.wb-member-activity) { margin-block-start: -4px; }
+@container transcript (max-width: 420px) {
+  body:not(.mobile-wb) .wb .wb-msg.is-user .wb-msg-bubble { max-width: 94%; }
+  body:not(.mobile-wb) .wb .wb-msg-bubble .wb-list { padding-inline-start: 1.45em; }
+}

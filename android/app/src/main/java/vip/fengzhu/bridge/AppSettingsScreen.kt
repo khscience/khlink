@@ -29,6 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ChevronRight
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
@@ -92,16 +95,36 @@ internal fun AppSettingsScreen(
     claudeEnabled: Boolean = false, claudeNotice: () -> Unit = {}, disableClaude: () -> Unit = {},
     lightMode: Boolean = false, lightModeChanged: (Boolean) -> Unit = {},
     showPcLoad: Boolean = false, showPcLoadChanged: (Boolean) -> Unit = {},
+    hideGroupedThreads: Boolean = false, hideGroupedThreadsChanged: (Boolean) -> Unit = {},
     claudeStatusline: ClaudeStatuslineState? = null, claudeStatuslineChanged: (Boolean) -> Unit = {},
     autoDownloadUpdates: Boolean = true, autoDownloadUpdatesChanged: (Boolean) -> Unit = {},
     computerScreen: ComputerScreenState? = null, computerOnline: Boolean = false, computerKeepAwakeChanged: (Boolean) -> Unit = {},
+    tokenDashboard: () -> Unit = {}, appDrivers: () -> Unit = {},
+    skyListen: Boolean = false, skyListenChanged: ((Boolean) -> Unit)? = null,
+    skyCapture: Boolean = false, skyCaptureChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var membershipDetails by rememberSaveable { mutableStateOf(false) }
     var feedbackOpen by rememberSaveable { mutableStateOf(false) }
     val directMode = account?.effectiveSource == "direct"
-    val notifications = remember { context.getSystemService(android.app.NotificationManager::class.java) }
-    val notificationsEnabled = notifications?.areNotificationsEnabled() != false
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    fun restricted() = android.os.Build.VERSION.SDK_INT >= 28 &&
+        context.getSystemService(android.app.ActivityManager::class.java)?.isBackgroundRestricted == true
+    fun optimized() = context.getSystemService(android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == false
+    var alerts by remember { mutableStateOf(context.eventAlerts()) }
+    var backgroundRestricted by remember { mutableStateOf(restricted()) }
+    var batteryOptimized by remember { mutableStateOf(optimized()) }
+    androidx.compose.runtime.DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                alerts = context.eventAlerts()
+                backgroundRestricted = restricted()
+                batteryOptimized = optimized()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Scaffold(topBar = {
@@ -147,6 +170,13 @@ internal fun AppSettingsScreen(
                             }
                         }
                         SettingsGroup("显示与统计") {
+                            SettingsEntry(
+                                Icons.Default.BarChart,
+                                "全机 Token 用量总览",
+                                "查看电脑全部智能体趋势、构成、排行、额度与热力图",
+                                tokenDashboard,
+                            )
+                            SettingsDivider()
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     SettingsIcon(Icons.Default.BarChart)
@@ -175,8 +205,12 @@ internal fun AppSettingsScreen(
                             }
                             SettingsDivider()
                             SettingsSwitch(Icons.Default.Memory, "显示电脑负载",
-                                if (showPcLoad) "已开启 · 点列表标题时显示 CPU、GPU 和内存占用" else "未开启 · 列表顶部只显示电脑和额度",
+                                if (showPcLoad) "已开启 · 列表顶部再下拉时显示 CPU、GPU 和内存占用" else "未开启 · 列表顶部再下拉时只显示电脑和额度",
                                 showPcLoad, showPcLoadChanged)
+                            SettingsDivider()
+                            SettingsSwitch(Icons.Default.Groups, "隐藏已入群的单独对话",
+                                if (hideGroupedThreads) "已开启 · 已加入协作群组的对话不再单独显示在对话列表中" else "未开启 · 已加入协作群组的对话仍同时显示在对话列表中",
+                                hideGroupedThreads, hideGroupedThreadsChanged)
                             SettingsDivider()
                             SettingsEntry(Icons.Default.Palette, "主题", KhThemeState.current.name, theme)
                             SettingsDivider()
@@ -185,6 +219,8 @@ internal fun AppSettingsScreen(
                             SettingsEntry(Icons.Default.Psychology, if (KhThemeState.current.chatLayout) "显示与排序" else "显示的 Agent", visibleHomeAgents(visibleAgents, agentOrder).joinToString(" · ") { homeTabLabel(it, 4) }, agentSettings)
                         }
                         SettingsGroup("连接与账号") {
+                            SettingsEntry(Icons.Default.Devices, "应用运行方式", "管理这台电脑上各应用的前台与后台调度", appDrivers)
+                            SettingsDivider()
                             SettingsEntry(Icons.Default.Psychology, "Claude 远程控制", if (claudeEnabled) "已开启 · 查看使用提示" else "未开启 · 阅读提示后开启", claudeNotice)
                             if (claudeEnabled) TextButton(disableClaude, Modifier.padding(horizontal = 12.dp)) { Text("关闭 Claude 远程控制") }
                             // Only offered by connectors that have the option.
@@ -207,14 +243,41 @@ internal fun AppSettingsScreen(
                             if (!v2) { SettingsDivider(); SettingsEntry(Icons.Default.Build, "服务器密码", "修改登录这台服务器的密码", password) }
                         }
                         SettingsGroup("电脑屏幕") {
+                            if (!directMode && skyListenChanged != null) {
+                                SettingsSwitch(Icons.Default.Mic, "连接时自动开启电脑听音",
+                                    "仅限已授权的电脑。Skydive 会听音、查看屏幕并消耗额度，断开共享后，已启用开麦助手的电脑会自动停止它。",
+                                    skyListen, skyListenChanged)
+                                SettingsDivider()
+                            }
+                            SettingsSwitch(Icons.Default.Videocam, "允许录屏 Skydive 画面", SKY_CAPTURE_SUMMARY,
+                                skyCapture, skyCaptureChanged)
+                            SettingsDivider()
                             SettingsSwitch(Icons.Default.Devices, "保持电脑屏幕唤醒", computerScreenSettingText(computerScreen, computerOnline),
                                 computerScreen?.keepAwake == true, computerKeepAwakeChanged,
                                 enabled = computerOnline && computerScreen?.supported == true)
                         }
                         SettingsGroup("任务与文件") {
-                            SettingsEntry(Icons.Default.NotificationsActive, "任务通知", if (notificationsEnabled) "已开启 · 完成、审批与离线提醒" else "未开启 · 前往系统设置", {
-                                context.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName))
-                            })
+                            SettingsEntry(Icons.Default.NotificationsActive, "任务通知", when (alerts) {
+                                EventAlerts.APP_DISABLED -> "应用通知已关闭，点此开启"
+                                EventAlerts.CHANNEL_DISABLED -> "「任务与审批」通知已关闭，点此开启"
+                                EventAlerts.SILENT -> "系统已设为静默，点此调整提醒方式"
+                                EventAlerts.ENABLED -> "已开启 · 任务完成、提问和审批"
+                            }) { runCatching { context.startActivity(context.eventSettingsIntent(alerts)) } }
+                            SettingsDivider()
+                            SettingsEntry(Icons.Default.Autorenew, "后台收消息", when {
+                                showPowerGuide && !batteryOptimized -> POWER_GUIDE
+                                backgroundRestricted -> "系统限制了后台运行，请在耗电管理中允许后台行为"
+                                batteryOptimized -> "电池优化可能延迟提醒，点此检查后台运行权限"
+                                else -> "已免电池优化 · 若仍有延迟，请检查自启动和后台行为"
+                            }) {
+                                val app = Uri.parse("package:${context.packageName}")
+                                val details = Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, app)
+                                runCatching {
+                                    @Suppress("BatteryLife")
+                                    context.startActivity(if (batteryOptimized && !backgroundRestricted)
+                                        Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app) else details)
+                                }.onFailure { runCatching { context.startActivity(details) } }
+                            }
                             SettingsDivider()
                             SettingsSwitch(Icons.Default.Speed, "轻量模式",
                                 if (lightMode) "已开启 · 命令、工具输出和截图留在电脑上，点开时再取回" else "未开启 · 执行过程连同截图全部同步",
@@ -231,7 +294,7 @@ internal fun AppSettingsScreen(
                             SettingsEntry(Icons.Default.SystemUpdate, "检查更新", "当前版本 ${BuildConfig.VERSION_NAME}", update)
                             SettingsDivider()
                             SettingsSwitch(Icons.Default.Autorenew, "后台下载更新",
-                                if (autoDownloadUpdates) "已开启 · 发现新版本时在后台自动下载，下好后提醒你安装" else "未开启 · 发现新版本时只提醒，打开后再下载",
+                                if (autoDownloadUpdates) "已开启 · 收到新版本后静默后台下载，不弹下载界面，下好后再提醒你安装" else "未开启 · 发现新版本时只提醒，打开后再下载",
                                 autoDownloadUpdates, autoDownloadUpdatesChanged)
                             SettingsDivider()
                             SettingsEntry(Icons.Default.Settings, "隐私、协议与支持", "协议、数据权利与连接帮助", legal)
@@ -346,3 +409,6 @@ internal fun trafficExplanation(traffic: TrafficUsage, hasUnlimitedAccess: Boole
     traffic.exhausted -> "本月免费流量已用完，远程操作已暂停，$resets 恢复。直连和自建服务器不受影响。"
     else -> "官方服务器每月免费 ${formatTraffic(traffic.limitBytes)}，$resets 重新计算；直连和自建服务器不计流量。"
 }
+
+internal const val SKY_CAPTURE_SUMMARY =
+    "默认关闭。打开后，手机录屏、截图和投屏能拍到共享的电脑屏幕，录完建议关掉。"

@@ -9,6 +9,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { parseSteerOutput } = require('./codex-desktop-steer');
+const { displayedQuestion } = require('./codex-desktop-async-answer');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'codex-desktop-answer.ps1');
 const MAX_TAIL = 16 * 1024 * 1024;
@@ -22,6 +23,7 @@ function canAnswerDesktopQuestion(waiting) {
 }
 
 function desktopQuestionAnswer(waiting, args) {
+  if (canAnswerDesktopQuestion(waiting) && args?.requestId === waiting.requestId && args.choice === 'skip' && !args.answers && !args.feedback) return { skip: true, questionId: waiting.questions[0].id };
   if (!canAnswerDesktopQuestion(waiting) || args?.requestId !== waiting.requestId || !Array.isArray(args.answers) || args.answers.length !== 1 || args.choice || args.feedback) {
     throw new Error('这个问题已变化或暂不支持在手机回答，请检查电脑上的问题');
   }
@@ -90,6 +92,10 @@ function pendingDesktopQuestion(file) {
 }
 
 function questionAnswerMatches(state, answer) {
+  if (answer.skip) {
+    const answers = state?.output?.answers;
+    return state?.state === 'answered' && answers != null && typeof answers === 'object' && !Array.isArray(answers) && (Object.keys(answers).length === 0 || (Object.keys(answers).length === 1 && Array.isArray(answers[answer.questionId]?.answers) && answers[answer.questionId].answers.length === 0));
+  }
   const values = state?.output?.answers?.[answer.questionId]?.answers;
   return state?.state === 'answered' && Array.isArray(values) && values.length === 1 && values[0] === answer.value;
 }
@@ -99,13 +105,13 @@ class CodexDesktopAnswer {
     this.execFileFn = execFileFn; this.script = script; this.tempDir = tempDir; this.timeoutMs = timeoutMs;
   }
 
-  answer({ threadId, title, question, answer, questions, answers, asynchronous = false }) {
+  answer({ threadId, title, archivedNamesake = false, question, answer, questions, answers, asynchronous = false }) {
     const file = path.join(this.tempDir, `khlink-codex-answer-${crypto.randomUUID()}.json`);
-    const group = questions && answers ? questions.map((q, i) => ({ question: q.question,
-      labels: q.options.map(o => o.label), answer: answers[i]?.value, custom: answers[i]?.custom })) : null;
-    const first = group?.[0] || { question: question.question, labels: question.options.map(o => o.label), answer: answer.value, custom: answer.custom };
+    const group = questions && answers ? questions.map((q, i) => ({ question: q.question, heading: displayedQuestion(q.question),
+      labels: q.options.map(o => o.label), answer: answers[i]?.value ?? null, custom: Boolean(answers[i]?.custom), skipStep: answers[i]?.skip === true })) : null;
+    const first = group?.[0] || { question: question.question, heading: displayedQuestion(question.question), labels: question.options.map(o => o.label), answer: answer.value ?? null, custom: Boolean(answer.custom), skipStep: answer.skip === true };
     const submit = asynchronous ? ['发送', 'Send', '发送更新', 'Send update'] : ['提交', 'Submit'];
-    const data = { threadId, title, ...first, group, asynchronous, skip: ['跳过', 'Skip'], submit, finalSubmit: submit,
+    const data = { threadId, title, archivedNamesake, ...first, group, asynchronous, withSkips: Boolean(first.skipStep || group?.some(step => step.skipStep)), skip: ['跳过', 'Skip'], submit, finalSubmit: submit,
       nextSubmit: ['下一步', '下一题', '下一个', 'Next', 'Continue'] };
     fs.writeFileSync(file, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
     return new Promise((resolve) => {

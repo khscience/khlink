@@ -1,0 +1,266 @@
+{
+ "note": "Chinese labels from community Antigravity localizations (QingniaoDawn/Antigravity-YiJianHanHua, yunjuanyunshu114-byte/antigravity-zh-plugin, zhonghugo/antigravity-zh, WhiteBr1ck/agy-powertools, kdczyz/antigravity-chinese), mapped back to the English names antigravity-send.ps1 matches. Regenerate when a plugin renames a label.",
+ "exact": {
+  "Select model": [
+   "选择模型"
+  ],
+  "Message input": [
+   "消息输入框",
+   "消息输入"
+  ],
+  "Agent permissions preset": [
+   "智能体权限预设",
+   "智能体权限预设选择器"
+  ],
+  "Send message": [
+   "发送消息"
+  ],
+  "Send": [
+   "发送"
+  ],
+  "Stop": [
+   "停止"
+  ],
+  "Stop Task": [
+   "停止任务"
+  ],
+  "Stop execution": [
+   "停止执行"
+  ],
+  "Cancel": [
+   "取消"
+  ],
+  "Submit": [
+   "提交"
+  ],
+  "Next": [
+   "下一个",
+   "下一步"
+  ],
+  "Next question": [
+   "下一个问题"
+  ],
+  "Continue": [
+   "继续"
+  ],
+  "Cancel questionnaire": [
+   "取消问卷",
+   "取消问答"
+  ],
+  "Other": [
+   "其他"
+  ],
+  "View Usage": [
+   "查看用量",
+   "查看用量明细"
+  ],
+  "Weekly limit": [
+   "每周限额",
+   "每周额度",
+   "每周限制",
+   "本周限额",
+   "本周额度"
+  ],
+  "Weekly Limit Remaining": [
+   "每周剩余限额",
+   "每周剩余额度"
+  ],
+  "5h limit": [
+   "5 小时限额",
+   "5小时限额",
+   "五小时限额",
+   "五小时限制",
+   "5 小时额度",
+   "5小时额度"
+  ],
+  "5-hour limit": [
+   "5 小时限额"
+  ],
+  "Five Hour Limit": [
+   "五小时限额",
+   "五小时限制"
+  ],
+  "Five Hour Limit Remaining": [
+   "5 小时剩余限额",
+   "5 小时剩余额度"
+  ],
+  "Manage your model quota and credits.": [
+   "管理您的模型配额与个人 AI 点数。",
+   "管理您的模型配额与额度。"
+  ],
+  "Gemini Models": [
+   "Gemini 模型"
+  ],
+  "Claude and GPT models": [
+   "Claude 与 GPT 模型",
+   "Claude 和 GPT 模型"
+  ],
+  "Your Plan": [
+   "当前方案",
+   "您的套餐"
+  ],
+  "Available AI Credits": [
+   "可用 AI 点数"
+  ],
+  "Pin conversation": [
+   "置顶对话"
+  ],
+  "Unpin conversation": [
+   "取消置顶对话"
+  ],
+  "Edit title": [
+   "编辑标题"
+  ],
+  "Rename": [
+   "重命名"
+  ],
+  "More options": [
+   "更多选项"
+  ],
+  "Select project": [
+   "选择项目"
+  ],
+  "No Project": [
+   "无项目"
+  ],
+  "This Computer": [
+   "此电脑",
+   "本机",
+   "这台电脑"
+  ],
+  "New Conversation": [
+   "新建对话"
+  ],
+  "Queued Messages": [
+   "后续消息",
+   "排队中的消息",
+   "队列消息"
+  ],
+  "Sends after agent finishes working": [
+   "智能体完成工作后发送",
+   "智能体结束工作后发送"
+  ],
+  "Expand queued messages": [
+   "展开排队中的消息"
+  ],
+  "Collapse queued messages": [
+   "折叠排队中的消息",
+   "收起排队中的消息"
+  ],
+  "Send Immediately": [
+   "立即发送"
+  ],
+  "Steer": [
+   "实时插话指导",
+   "实时引导"
+  ],
+  "Edit": [
+   "编辑"
+  ],
+  "Delete": [
+   "删除"
+  ],
+  "Remove": [
+   "移除"
+  ],
+  "Request Review": [
+   "请求审核",
+   "请求审查"
+  ],
+  "Default": [
+   "默认"
+  ],
+  "Auto": [
+   "自动"
+  ],
+  "Turbo": [
+   "极速",
+   "Turbo 极速"
+  ],
+  "Unavailable": [
+   "不可用"
+  ],
+  "Notice": [
+   "提示",
+   "通知",
+   "重要提示"
+  ],
+  "New": [
+   "新",
+   "新建"
+  ],
+  "Toggle Sidebar": [
+   "切换侧栏",
+   "切换侧边栏"
+  ],
+  "Recent": [
+   "最近"
+  ]
+ },
+ "prefix": [
+  {
+   "zh": "选择模型，当前：",
+   "en": "Select model, current: "
+  },
+  {
+   "zh": "选择模型,当前:",
+   "en": "Select model, current: "
+  },
+  {
+   "zh": "选择模型",
+   "en": "Select model"
+  },
+  {
+   "zh": "智能体权限预设选择器",
+   "en": "Agent permissions preset"
+  },
+  {
+   "zh": "智能体权限预设",
+   "en": "Agent permissions preset"
+  },
+  {
+   "zh": "选择项目",
+   "en": "Select project"
+  },
+  {
+   "zh": "编排器 ",
+   "en": "Orchestrator "
+  },
+  {
+   "zh": "每周剩余限额",
+   "en": "Weekly Limit Remaining"
+  },
+  {
+   "zh": "每周剩余额度",
+   "en": "Weekly Limit Remaining"
+  },
+  {
+   "zh": "每周限额",
+   "en": "Weekly limit"
+  },
+  {
+   "zh": "每周额度",
+   "en": "Weekly limit"
+  },
+  {
+   "zh": "本周限额",
+   "en": "Weekly limit"
+  },
+  {
+   "zh": "5 小时限额",
+   "en": "5h limit"
+  },
+  {
+   "zh": "5小时限额",
+   "en": "5h limit"
+  },
+  {
+   "zh": "五小时限额",
+   "en": "5h limit"
+  },
+  {
+   "zh": "五小时限制",
+   "en": "5h limit"
+  }
+ ]
+}

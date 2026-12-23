@@ -6,6 +6,7 @@ const { WORKER_ENV } = require('./supervisor');
 const { spawn, execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { JsonLineReader, rpcIdFromPrefix, oversizedRpcError, isReadOnlyRpc } = require('./json-line-reader');
+const { killChildTree } = require('./process-tree');
 
 const HOST_VERSION = 2;   // 2: unanswered server requests survive a connector restart
 const STREAM_VERSION = 1; // bounded, linear NDJSON decoding
@@ -135,6 +136,30 @@ function killHostTree(pid) {
 
 function processExists(pid) { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } }
 
+// Verify that `pid` is genuinely our Codex host process before force-killing
+// it after a failed auth probe. A stale codex-host.json after a reboot/crash
+// can point at a PID now owned by an unrelated user application.
+function isCodexHostProcess(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0 || num === process.pid) return false;
+  try {
+    let cmdline = '';
+    if (process.platform === 'win32') {
+      cmdline = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${num}" -ErrorAction SilentlyContinue).CommandLine`,
+      ], { windowsHide: true, encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } else {
+      cmdline = execFileSync('ps', ['-p', String(num), '-o', 'args='], {
+        encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    }
+    return /codex-host\.js/i.test(cmdline) && /--serve\b/i.test(cmdline);
+  } catch {
+    return false;
+  }
+}
+
 async function ensureCodexHost(config, { probeAttempts = 3 } = {}) {
   const existing = readState(config);
   if (existing?.version === HOST_VERSION && await hostIsAlive(existing)) return existing;
@@ -143,9 +168,9 @@ async function ensureCodexHost(config, { probeAttempts = 3 } = {}) {
   // app-servers writing the same tasks (seen). Ask again, longer.
   if (existing?.version === HOST_VERSION && existing.pid && existing.pid !== process.pid && processExists(existing.pid)) {
     for (let attempt = 1; attempt < probeAttempts; attempt++) if (await hostIsAlive(existing, 5000 * attempt)) return existing;
-    // Still silent: it is ours (the state file says so) and stuck. Stop it, and
-    // its app-server, before a fresh one takes the tasks over.
-    killHostTree(existing.pid);
+    // Still silent: only terminate if the OS confirms the PID still belongs to
+    // our codex-host.js --serve process (never kill a reused unrelated PID).
+    if (isCodexHostProcess(existing.pid)) killHostTree(existing.pid);
   }
   // An older host version still answering our token is ours: stop it before
   // starting the new one, or both hold Codex thread-writer locks.
@@ -212,6 +237,7 @@ function spawnCodex(config) {
 async function serve(config) {
   const token = crypto.randomBytes(32).toString('base64url');
   const { child, version, bin } = spawnCodex(config);
+  child.stdin?.on?.('error', () => {});
   console.log(`[fengzhu-codex-host] serving pid=${process.pid} codexVersion=${version} appServerPid=${child.pid}`);
   // The app-server's stderr is otherwise discarded; keep a small ring so a crash
   // leaves its last output in the host log instead of vanishing.
@@ -296,8 +322,8 @@ ${stderrTail.trim()}` : ''}`);
     // holding its loopback port; the connector re-spawns a fresh host on demand.
     process.exit(1);
   });
-  process.once('SIGINT', () => { console.log('[fengzhu-codex-host] SIGINT'); cleanup(); child.kill(); });
-  process.once('SIGTERM', () => { console.log('[fengzhu-codex-host] SIGTERM'); cleanup(); child.kill(); });
+  process.once('SIGINT', () => { console.log('[fengzhu-codex-host] SIGINT'); cleanup(); killChildTree(child, { sync: true }); });
+  process.once('SIGTERM', () => { console.log('[fengzhu-codex-host] SIGTERM'); cleanup(); killChildTree(child, { sync: true }); });
 }
 
 function parseArg(name) {
@@ -317,4 +343,4 @@ if (process.argv[2] === '--serve') {
   serve(config).catch((error) => { console.error(`[fengzhu-codex-host] ${error.stack || error}`); process.exit(1); });
 }
 
-module.exports = { HOST_VERSION, STREAM_VERSION, HostTransport, connectHost, ensureCodexHost, hostIsAlive, readState, stateFile, serve };
+module.exports = { HOST_VERSION, STREAM_VERSION, HostTransport, connectHost, ensureCodexHost, hostIsAlive, isCodexHostProcess, readState, stateFile, serve };

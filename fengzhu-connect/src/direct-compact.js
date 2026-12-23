@@ -45,7 +45,7 @@ function encodeCompactOffer(offer) {
   const endpoints = (offer.signaling?.endpoints || []).slice(0, 4);
   const name = Buffer.from(String(offer.pcName || ''), 'utf8').subarray(0, 24);
   const tunnel = typeof offer.tunnel === 'string' && /^[a-z0-9-]{1,80}$/.test(offer.tunnel) ? offer.tunnel : null;
-  const flags = (offer.stun ? 1 : 0) | (pcMatch[2] ? 2 : 0) | (tunnel ? 4 : 0);
+  const flags = (offer.stun ? 1 : 0) | (pcMatch[2] ? 2 : 0) | (tunnel ? 4 : 0) | (offer.skyPreview ? 8 : 0);
   const parts = [Buffer.from([3, flags]), uuidBytes(offer.id), uuidBytes(pcMatch[1]), key, finger];
   const expires = Buffer.alloc(4); expires.writeUInt32BE(Math.floor(offer.expiresAt / 1000)); parts.push(expires);
   parts.push(Buffer.from([ufrag.length]), Buffer.from(ufrag), Buffer.from([pwd.length]), Buffer.from(pwd));
@@ -90,6 +90,7 @@ function decodeCompactOffer(payload) {
   const tunnel = flags & 4 ? take(take(1)[0]).toString() : undefined;
   if (tunnel !== undefined && !/^[a-z0-9-]{1,80}$/.test(tunnel)) throw new Error('无效的跨网络通道地址');
   return { v: 2, id, expiresAt, pcId, pcName, key, stun: Boolean(flags & 1),
+    ...(flags & 8 ? { skyPreview: true } : {}),
     signaling: { v: 1, transport: 'udp', endpoints }, sdp: compactSdp({ ufrag, pwd, fingerprint, candidates }),
     ...(tunnel ? { tunnel } : {}) };
 }

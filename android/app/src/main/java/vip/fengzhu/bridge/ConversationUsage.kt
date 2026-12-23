@@ -18,12 +18,13 @@ data class ConversationTokenCounts(
     val cacheRead: Long? = null, val cacheWrite: Long? = null, val reasoning: Long? = null,
 )
 
-/** Pi's request boundaries come from its own message and persisted-entry clocks. */
+/** Request-level output speed measured by Pi or Antigravity native clocks. */
 data class OutputSpeedSample(
     val outputTokens: Long, val durationMs: Long, val completedAt: Long,
     val turnId: String?, val messageId: String,
+    val method: String = "pi_request_elapsed_v1",
 ) {
-    fun toFields(): Map<String, Any?> = mapOf("method" to "pi_request_elapsed_v1", "outputTokens" to outputTokens,
+    fun toFields(): Map<String, Any?> = mapOf("method" to method, "outputTokens" to outputTokens,
         "durationMs" to durationMs, "completedAt" to completedAt, "turnId" to turnId, "messageId" to messageId)
 }
 
@@ -70,7 +71,7 @@ data class ConversationTokenUsage(
             val backend = text("backend") ?: ""
             val latest = if (supported) tokenCounts(fields["latest"] as? Map<*, *>) else null
             val sourceAt = tokenNumber(fields["usageUpdatedAt"]) ?: 0
-            val latestSpeed = if (supported && backend == "pi") outputSpeedSample(fields["latestOutputSpeed"] as? Map<*, *>)?.takeIf {
+            val latestSpeed = if (supported && backend in setOf("pi", "antigravity")) outputSpeedSample(fields["latestOutputSpeed"] as? Map<*, *>)?.takeIf {
                 it.completedAt == sourceAt && it.outputTokens == latest?.output
             } else null
             return ConversationTokenUsage(
@@ -96,11 +97,18 @@ data class ConversationTokenUsage(
                     if (start <= 0 || finalAt < start || end < finalAt) return@mapNotNull null
                     val counts = tokenCounts(row["usage"] as? Map<*, *>) ?: return@mapNotNull null
                     val finalId = (row["finalMessageId"] as? String)?.takeIf { it.isNotBlank() && it != "null" }
-                    val speed = if (backend == "pi") outputSpeedSample(row["finalOutputSpeed"] as? Map<*, *>)?.takeIf {
-                        it.turnId == id && it.messageId == finalId && it.completedAt in finalAt..end &&
-                            it.completedAt - it.durationMs == finalAt && it.outputTokens <= counts.output
-                    } else null
-                    val duration = tokenNumber(row["durationMs"])?.takeIf { backend == "codex" && it > 0 }
+                    val speed = when (backend) {
+                        "pi" -> outputSpeedSample(row["finalOutputSpeed"] as? Map<*, *>)?.takeIf {
+                            it.turnId == id && it.messageId == finalId && it.completedAt in finalAt..end &&
+                                it.completedAt - it.durationMs == finalAt && it.outputTokens <= counts.output
+                        }
+                        "antigravity" -> outputSpeedSample(row["finalOutputSpeed"] as? Map<*, *>)?.takeIf {
+                            it.turnId == id && it.messageId == finalId && it.completedAt in finalAt..end &&
+                                it.outputTokens <= counts.output
+                        }
+                        else -> null
+                    }
+                    val duration = tokenNumber(row["durationMs"])?.takeIf { backend in setOf("codex", "antigravity") && it > 0 }
                     val first = tokenNumber(row["firstTokenMs"])?.takeIf { duration != null && it <= duration }
                     CompletedTurnTokenUsage(id, start, end, finalAt, finalId, counts, row["partial"] == true, speed, duration, first)
                 }?.takeLast(200).orEmpty() else emptyList(),
@@ -127,13 +135,14 @@ private fun tokenNumber(value: Any?): Long? = (value as? Number)?.let {
 
 internal fun outputSpeedSample(fields: Map<*, *>?): OutputSpeedSample? {
     fields ?: return null
-    if (fields["method"] != "pi_request_elapsed_v1") return null
+    val method = fields["method"] as? String ?: return null
+    if (method !in setOf("pi_request_elapsed_v1", "antigravity_request_elapsed_v1")) return null
     val count = tokenNumber(fields["outputTokens"])?.takeIf { it > 0 } ?: return null
     val duration = tokenNumber(fields["durationMs"])?.takeIf { it > 0 } ?: return null
     val completed = tokenNumber(fields["completedAt"])?.takeIf { it >= duration && it - duration >= 1_000_000_000_000L } ?: return null
     val id = (fields["messageId"] as? String)?.takeIf { it.isNotBlank() } ?: return null
     val turn = (fields["turnId"] as? String)?.takeIf { it.isNotBlank() }
-    return OutputSpeedSample(count, duration, completed, turn, id)
+    return OutputSpeedSample(count, duration, completed, turn, id, method)
 }
 
 private fun formatOutputRate(outputTokens: Long, durationMs: Long): String {
@@ -229,7 +238,7 @@ internal data class MessageUsageFooter(
 /** Visible reply text per wall-clock turn, including tools and waiting. Source timestamps
  * keep this reproducible when the phone opens a conversation after it finished. */
 internal fun visibleTurnSpeeds(items: List<HistoryItem>, busy: Boolean, backend: String? = null,
-    measuredMs: Map<String, Long> = emptyMap()): Map<String, String> = buildMap {
+    measuredMs: Map<String, Long> = emptyMap(), visibleCodePoints: Map<String, Int> = emptyMap()): Map<String, String> = buildMap {
     var start = 0L
     var answer: HistoryItem? = null
     var count = 0L
@@ -252,10 +261,14 @@ internal fun visibleTurnSpeeds(items: List<HistoryItem>, busy: Boolean, backend:
             count = 0
             answer = null
             completeText = true
-        } else if (item.type == "agentMessage" && start > 0 && item.text.isNotBlank()) {
+        } else if (item.type == "agentMessage" && start > 0) {
+            // The mobile workbench already owns the transcript in its WebView.
+            // It sends the Unicode length of visible replies across the bridge.
+            val length = visibleCodePoints[item.id] ?: item.text.takeIf { it.isNotBlank() }?.codePointCount(0, item.text.length) ?: 0
+            if (length <= 0) continue
             if (item.status == "inProgress" || item.id.endsWith("-noreply") || item.id.endsWith("-live")) continue
             completeText = completeText && !item.truncated && item.createdAt >= start
-            count += item.text.codePointCount(0, item.text.length)
+            count += length
             answer = item
         }
     }
@@ -283,11 +296,12 @@ internal class LiveTextSpeed {
 
 internal fun messageUsageFooters(
     items: List<HistoryItem>, usage: ConversationTokenUsage?, busy: Boolean, backend: String? = usage?.backend,
+    visibleCodePoints: Map<String, Int> = emptyMap(),
 ): Map<String, MessageUsageFooter> {
     val turns = completedTurnFooters(items, usage)
     val latestReply = if (busy) null else items.lastOrNull { it.type == "agentMessage" || it.type == "userMessage" }
         ?.takeIf { it.type == "agentMessage" }
-    val textSpeeds = visibleTurnSpeeds(items, busy, backend, usage?.measuredReplyMs.orEmpty())
+    val textSpeeds = visibleTurnSpeeds(items, busy, backend, usage?.measuredReplyMs.orEmpty(), visibleCodePoints)
     return buildMap {
         textSpeeds.forEach { (id, speed) -> put(id, MessageUsageFooter(turns[id], textSpeed = speed)) }
         turns.forEach { (id, turn) -> put(id, MessageUsageFooter(turn, textSpeed = textSpeeds[id])) }

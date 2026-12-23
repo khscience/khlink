@@ -20,3 +20,6 @@
 -dontwarn java.awt.Window
 -keep class com.goterl.lazysodium.** { *; }
 -keep class com.sun.jna.** { *; }
+-keepclassmembers class vip.fengzhu.bridge.WechatMarkdownJsBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -14,14 +14,14 @@ function Result($code, $delivery, $message) {
   exit 0
 }
 if ($data.threadId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or
-    -not $data.title -or -not $data.question -or -not $data.answer -or @($data.labels).Count -lt 2) {
+    -not $data.title -or -not $data.question -or (-not $data.answer -and -not $data.skipStep) -or (-not $data.withSkips -and @($data.labels).Count -lt 2)) {
   Result 'invalid_input' 'not_sent' 'The question is not supported'
 }
 $steps = @($data)
 if ($data.group) { $steps = @($data.group) }
 if ($steps.Count -gt 8 -or ($steps.Count -gt 1 -and -not $data.asynchronous)) { Result 'invalid_input' 'not_sent' 'The question group is not supported' }
 foreach ($step in $steps) {
-  if (-not $step.question -or -not $step.answer -or @($step.labels).Count -lt 2 -or @($step.labels).Count -gt 8) {
+  if (-not $step.question -or (-not $step.answer -and -not $step.skipStep) -or (-not $data.withSkips -and @($step.labels).Count -lt 2) -or @($step.labels).Count -gt 8) {
     Result 'invalid_input' 'not_sent' 'The question group is incomplete'
   }
 }
@@ -29,7 +29,7 @@ function Get-Window {
   $best = $null; $area = -1
   foreach ($p in Get-Process -Name ChatGPT -ErrorAction SilentlyContinue) {
     if ($p.MainWindowHandle -eq 0 -or $p.MainWindowTitle -ne 'ChatGPT') { continue }
-    try { if ($p.Path -notlike '*\OpenAI.Codex_*') { continue } } catch { continue }
+    try { if ($p.Path -notlike '*\OpenAI.Codex_*' -and $p.Path -notlike '*\OpenAI.CodexBeta_*') { continue } } catch { continue }
     $w = $AE::FromHandle($p.MainWindowHandle); $r = $w.Current.BoundingRectangle
     $n = if ($r.IsEmpty) { 0 } else { $r.Width * $r.Height }
     if ($n -gt $area) { $best = $w; $area = $n }
@@ -44,8 +44,38 @@ function Elements($parent, $type) {
   return @($parent.FindAll($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type))) |
     Where-Object { -not $_.Current.IsOffscreen })
 }
+function Matches-Heading($panel) {
+  $texts = @(Elements $panel ([System.Windows.Automation.ControlType]::Text) | Where-Object { $_.Current.Name -ceq $data.question })
+  if ($texts.Count) { return $texts.Count -eq 1 }
+  if (-not $data.heading -or ($panel.Current.ClassName -split ' ') -cnotcontains '@container/request-card') { return $false }
+  # Inline code splits the heading into adjacent Text siblings. Match a whole
+  # run on the active card, never text from the transcript, options or editor.
+  $children = $panel.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  $run = ''; $count = 0
+  foreach ($child in $children) {
+    if ($child.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and -not $child.Current.IsOffscreen) {
+      $run += $child.Current.Name
+    } else {
+      if ($run -ceq $data.heading) { $count++ }
+      $run = ''
+    }
+  }
+  if ($run -ceq $data.heading) { $count++ }
+  return $count -eq 1
+}
 function Get-Card($window) {
-  if (-not $window -or (Get-Title $window) -ne $data.title) { return $null }
+  if (-not $window -or (Get-Title $window) -cne $data.title) { return $null }
+  # When an archived namesake may already be open, the heading alone cannot
+  # confirm navigation. Only a current, active sidebar row can identify it.
+  if ($requireSelectedRow) {
+    $named = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $data.title)
+    $selected = @($window.FindAll($Scope, $named) | Where-Object {
+      $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+      $_.Current.ClassName -like '*app-action-sidebar-thread-selected*' -and
+      ($_.Current.ClassName -split ' ') -ccontains 'bg-secondary-ghost-hover'
+    })
+    if ($selected.Count -ne 1) { return $null }
+  }
   if ($data.asynchronous) {
     # Nonblocking questions can have a nested heading and an older copy of
     # the same question in the transcript. Find the smallest visible panel
@@ -58,13 +88,16 @@ function Get-Card($window) {
       for ($depth = 0; $node -and $depth -lt 12; $depth++) {
         $radios = @(Elements $node ([System.Windows.Automation.ControlType]::RadioButton))
         if ($radios.Count -eq @($data.labels).Count) {
-          $headings = @(Elements $node ([System.Windows.Automation.ControlType]::Text) | Where-Object { $_.Current.Name -ceq $data.question })
-          $valid = $headings.Count -eq 1
+          $valid = Matches-Heading $node
           foreach ($label in $data.labels) {
             if (@($radios | Where-Object { $_.Current.Name -ceq $label -and $_.Current.IsEnabled }).Count -ne 1) { $valid = $false }
           }
+          if ($valid -and $radios.Count -eq 0) {
+            $valid = @(Elements $node ([System.Windows.Automation.ControlType]::Edit) | Where-Object { $_.Current.ClassName -like 'ProseMirror*' }).Count -eq 1
+          }
           if ($valid) { $panels += $node; break }
         }
+        if (($node.Current.ClassName -split ' ') -ccontains '@container/request-card') { break }
         $node = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
       }
     }
@@ -98,13 +131,15 @@ function Empty-Draft($card) {
 for ($stepIndex = 0; $stepIndex -lt $steps.Count; $stepIndex++) {
 $step = $steps[$stepIndex]
 $data.question = $step.question; $data.labels = $step.labels; $data.answer = $step.answer; $data.custom = $step.custom
+if ($step.heading) { $data.heading = $step.heading }
 $intermediate = $stepIndex -lt ($steps.Count - 1)
 if ($data.asynchronous) {
   $data.submit = if ($intermediate) { @($data.nextSubmit) } else { @($data.finalSubmit) }
 }
 $w = Get-Window
 if (-not $w) { Result 'desktop_not_ready' 'not_sent' 'Codex Desktop was not found' }
-if ((Get-Title $w) -cne $data.title) {
+if ($stepIndex -eq 0) { $requireSelectedRow = $data.archivedNamesake -and (Get-Title $w) -ceq $data.title }
+if ((Get-Title $w) -cne $data.title -or ($stepIndex -eq 0 -and $data.archivedNamesake)) {
   Start-Process "codex://threads/$($data.threadId)"
   for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 200; $w = Get-Window; if ($w -and (Get-Title $w) -ceq $data.title) { break } }
 }
@@ -125,20 +160,62 @@ if (-not $card) {
 }
 if (-not (Empty-Draft $card)) { Result 'draft_present' 'not_sent' 'The Desktop question already has a reply in progress' }
 
+if ($step.skipStep) {
+  $w = Get-Window; $card = Get-Card $w
+  if (-not $card -or -not (Empty-Draft $card)) { Result 'question_changed' 'not_sent' 'The question changed before skipping' }
+  $buttons = @(Buttons $card $data.skip)
+  if ($buttons.Count -ne 1) { Result 'skip_unavailable' 'not_sent' 'The question cannot be skipped' }
+  [Console]::Out.WriteLine('{"phase":"write"}')
+  try { $buttons[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+  catch { Result 'delivery_uncertain' 'uncertain' 'The skip may have been submitted' }
+  if ($intermediate) { continue }
+  # An all-skipped async group writes no reply to the rollout. Verify the
+  # exact panel disappeared while still showing this same conversation.
+  for ($i = 0; $i -lt 25; $i++) {
+    Start-Sleep -Milliseconds 200
+    $w = Get-Window
+    if ($w -and (Get-Title $w) -ceq $data.title -and -not (Get-Card $w)) {
+      Result 'skipped' 'confirmed' 'Desktop dismissed the question'
+    }
+  }
+  Result 'delivery_uncertain' 'uncertain' 'Desktop has not confirmed dismissal'
+}
 if (-not $data.custom) {
   if (-not (@($data.labels) -ccontains $data.answer)) { Result 'choice_mismatch' 'not_sent' 'The selected choice no longer exists' }
   $w = Get-Window
   if (-not $w -or (Get-Title $w) -cne $data.title) { Result 'question_changed_title' 'not_sent' 'The Desktop thread changed' }
   try {
     if (-not (Empty-Draft $card)) { Result 'question_changed_draft' 'not_sent' 'The Desktop question changed' }
-    $sameQuestion = @(Elements $card ([System.Windows.Automation.ControlType]::Text) | Where-Object { $_.Current.Name -ceq $data.question }).Count -eq 1
+    $sameQuestion = Matches-Heading $card
     if (-not $sameQuestion) { Result 'question_changed_text' 'not_sent' 'The Desktop question changed' }
   } catch { Result 'question_changed_stale' 'not_sent' 'The Desktop question changed' }
   $radio = @(Elements $card ([System.Windows.Automation.ControlType]::RadioButton) | Where-Object { $_.Current.Name -ceq $data.answer })
   if ($radio.Count -ne 1) { Result 'choice_mismatch' 'not_sent' 'The choice could not be identified' }
+  $inactiveSubmit = @(Elements $card ([System.Windows.Automation.ControlType]::Button) | Where-Object { -not $_.Current.IsEnabled -and $data.submit -ccontains $_.Current.Name })
   if ($intermediate) { [Console]::Out.WriteLine('{"phase":"editing"}') } else { [Console]::Out.WriteLine('{"phase":"write"}') }
   try { $radio[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
   catch { Result 'delivery_uncertain' 'uncertain' 'The choice may have been submitted' }
+  # Some versions select the radio and enable Send; others submit the choice
+  # immediately. Only finish a selection on the same still-open request card.
+  if ($data.asynchronous -and $inactiveSubmit.Count -eq 1) {
+    Start-Sleep -Milliseconds 200
+    $current = Get-Card (Get-Window)
+    if ($current -and [System.Windows.Automation.Automation]::Compare($current, $card)) {
+      $buttons = @(Buttons $current $data.submit)
+      if ($buttons.Count -eq 1) {
+        $selected = @(Elements $current ([System.Windows.Automation.ControlType]::RadioButton) | Where-Object {
+          $_.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+        })
+        $editor = @(Elements $current ([System.Windows.Automation.ControlType]::Edit) | Where-Object { $_.Current.ClassName -like 'ProseMirror*' })
+        if ($selected.Count -ne 1 -or $selected[0].Current.Name -cne $data.answer -or $editor.Count -ne 1 -or
+            -not [string]::IsNullOrWhiteSpace($editor[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value)) {
+          Result 'delivery_uncertain' 'uncertain' 'The selected reply could not be verified'
+        }
+        try { $buttons[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+        catch { Result 'delivery_uncertain' 'uncertain' 'The selected reply may have been submitted' }
+      }
+    }
+  }
   if ($intermediate) { continue }
   Result 'invoked' 'confirmed' 'Desktop choice invoked; checking the original result'
 }

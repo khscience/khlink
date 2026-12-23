@@ -1,10 +1,19 @@
 {
   "name": "fengzhu-connect",
-  "version": "0.2.178",
+  "version": "0.4.32",
   "private": true,
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "commonjs",
-  "files": ["src", "scripts", "native", "dsh-bridge", "bin/fengzhu-desktop-adapter-v2.1-0.2.121-composer.exe", "bin/khlink-claude-desktop-native-v1.dll"],
+  "files": [
+    "src",
+    "scripts",
+    "native",
+    "dsh-bridge",
+    "macos-adapter",
+    "!macos-adapter/khLink.icns",
+    "bin/fengzhu-desktop-adapter-v2.1-0.4.20-cua-approval.exe",
+    "bin/khlink-claude-desktop-native-v1.dll"
+  ],
   "bin": {
     "fengzhu-connect": "src/cli.js"
   },

@@ -1,8 +1,12 @@
 // Official Desktop data locations only. Discovery stats session metadata; it
-// never opens login, cookie or token files, and never includes Claude-3p.
+// never opens login, cookie or token files. On Windows Claude-3p (the gateway
+// build) is left alone; on a Mac it is the same app in gateway mode, so its
+// folder counts too.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+function platformOf(options = {}) { return options.platform || process.platform; }
 
 function roots(options = {}) {
   return {
@@ -11,7 +15,18 @@ function roots(options = {}) {
   };
 }
 
+// macOS: ~/Library/Application Support/Claude (signed in to claude.ai) and
+// Claude-3p (the same app using a gateway), logs in ~/Library/Logs/<name>.
+function macRoots(options = {}) {
+  const library = options.library || path.join(os.homedir(), 'Library');
+  return { support: path.join(library, 'Application Support'), logs: path.join(library, 'Logs') };
+}
+
 function claudeDataDirs(options) {
+  if (platformOf(options) === 'darwin') {
+    const { support } = macRoots(options);
+    return [path.join(support, 'Claude'), path.join(support, 'Claude-3p')];
+  }
   const { roaming, local } = roots(options);
   const candidates = [path.join(roaming, 'Claude')];
   // Desktop 2.42304.0.0 migrated here on this Windows machine after reopening
@@ -66,6 +81,8 @@ function realDesktopPath(dir, options) {
 }
 
 function desktopLogFiles(root = claudeAppDir(), options) {
+  // macOS keeps logs apart from the data: ~/Library/Logs/Claude(-3p)/main.log.
+  if (platformOf(options) === 'darwin') return [path.join(macRoots(options).logs, path.basename(root), 'main.log')];
   const current = path.join(root, 'logs', 'main.log');
   // Do not revive a pending prompt from a retired copy of the app's log.
   if (fs.existsSync(current)) return [current];
@@ -74,6 +91,8 @@ function desktopLogFiles(root = claudeAppDir(), options) {
 }
 
 function isDesktopClaudeBinaryPath(exe) {
+  // macOS: ~/Library/Application Support/Claude(-3p)/claude-code/<version>/…/claude
+  if (/\/Library\/Application Support\/Claude(?:-3p)?\/claude-code\//.test(exe)) return true;
   return /\\(?:Claude|ClaudeSwitch\\profiles\\[a-z][a-z0-9-]*|Claude-Data\\claude_[\w.-]+)\\claude-code\\/i.test(exe);
 }
 

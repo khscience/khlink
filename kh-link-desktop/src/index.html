@@ -5,38 +5,223 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>khLink</title>
   <link rel="stylesheet" href="vendor/weui.min.css">
+  <link rel="stylesheet" href="desktop-fonts.css">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="workbench.css">
+  <link rel="stylesheet" href="workspace-chrome.css">
+  <link rel="stylesheet" href="desktop-settings.css">
+  <link rel="stylesheet" href="collab-manager.css">
+  <link rel="stylesheet" href="pane-layout.css">
+  <link rel="stylesheet" href="pane-composer.css">
+  <link rel="stylesheet" href="desktop-transcript.css">
+  <link rel="stylesheet" href="desktop-conversation.css">
+  <link rel="stylesheet" href="vendor/xterm-5.5.0.css">
+  <link rel="stylesheet" href="workbench-terminal.css">
 </head>
 <body>
   <a class="skip-link" href="#app-view">跳到控制台内容</a>
+  <header id="app-titlebar" class="app-titlebar" aria-label="窗口功能栏">
+    <div class="tb-left">
+      <button type="button" id="chrome-toggle-sidebar" class="tb-btn" title="展开 / 折叠左边栏 (Ctrl+B)" aria-label="展开或折叠左边栏" aria-pressed="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+      </button>
+      <button type="button" id="chrome-help-btn" class="tb-btn tb-btn-text" title="使用帮助与快捷键" aria-label="帮助">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.7 1.2c0 1.6-2.2 2-2.2 3.3"/><circle cx="12" cy="17.2" r=".7" fill="currentColor" stroke="none"/></svg>
+        <span>帮助</span>
+      </button>
+    </div>
+    <div class="tb-drag-spacer"></div>
+    <div class="tb-right">
+      <div id="chrome-quotas" class="tb-quotas" aria-label="智能体剩余用量"></div>
+      <span class="tb-sep" aria-hidden="true"></span>
+      <div class="tb-tools" role="toolbar" aria-label="工作台工具">
+        <button type="button" class="tb-btn tb-tool-btn" data-tool="browser" title="浏览器预览" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+        </button>
+        <button type="button" class="tb-btn tb-tool-btn" data-tool="terminal" title="集成终端" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
+        </button>
+        <button type="button" class="tb-btn tb-tool-btn" data-tool="files" title="文件列表" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+        </button>
+        <button type="button" class="tb-btn tb-tool-btn" data-tool="diff" title="Git Diff" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14M5 19h14" style="display:none"/><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M13 6h3a2 2 0 0 1 2 2v7.8M6 8.2V16a2 2 0 0 0 2 2h3"/><path d="m15 4-2 2 2 2M9 20l2-2-2-2"/></svg>
+          <span id="chrome-diff-badge" class="tb-tool-badge hidden"></span>
+        </button>
+        <button type="button" class="tb-btn tb-tool-btn" data-tool="sidechat" title="Side Chat（并排副对话）" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14 4v16"/><path d="M6.5 10h4.5M6.5 14h3"/></svg>
+        </button>
+      </div>
+      <span class="tb-sep" aria-hidden="true"></span>
+      <div class="tb-win-controls" aria-label="窗口控制">
+        <button type="button" id="win-min-btn" class="tb-win-btn" title="最小化" aria-label="最小化">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8"/></svg>
+        </button>
+        <button type="button" id="win-max-btn" class="tb-win-btn" title="最大化 / 还原" aria-label="最大化或还原">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+        </button>
+        <button type="button" id="win-close-btn" class="tb-win-btn is-close" title="最小化到托盘（托盘右键退出）" aria-label="最小化到托盘">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
   <main id="app-view" class="app-shell hidden">
-    <aside class="app-sidebar" aria-label="功能导航">
-      <div class="sidebar-brand"><img src="brand/khlink-blue.png" alt="" width="30" height="30"><strong>kh<span>Link</span></strong><small>桌面工作台</small></div>
-      <p class="nav-caption">工作区</p>
-      <nav class="workspace-nav">
-        <button id="nav-remote" class="nav-item" data-page="remote" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 18h4M10 5h4"/></svg><span>手机远程控制</span></button>
+    <nav class="app-icon-rail" aria-label="主功能切换">
+      <div class="icon-rail-top">
+        <button id="nav-workbench" class="rail-icon-btn" data-page="workbench" aria-current="page" title="聚合对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1h-5.5v-6.2a1 1 0 0 0-1-1h-2a1 1 0 0 0-1 1V21H4.5a1 1 0 0 1-1-1v-9.5Z"/></svg>
+          <span id="rail-home-dot" class="rail-icon-dot hidden"></span>
+        </button>
+        <button id="nav-remote" class="rail-icon-btn" data-page="remote" title="手机远程控制">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 18h3M10.5 5.5h3"/></svg>
+        </button>
+        <button id="nav-usage" class="rail-icon-btn" data-page="usage" title="Token 用量">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 20V11M10 20V4.5M15.5 20v-7M21 20H3"/></svg>
+        </button>
+      </div>
+      <div class="icon-rail-bottom">
+        <button type="button" id="nav-settings" class="rail-icon-btn" data-page="settings" title="设置" aria-label="设置" aria-keyshortcuts="Control+, Meta+,">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3.5h4l.6 2.8 2 .9 2.6-.9 2 3.4-2 2v2.2l2 2-2 3.4-2.6-.9-2 .9-.6 2.7h-4l-.6-2.7-2-.9-2.6.9-2-3.4 2-2v-2.2l-2-2 2-3.4 2.6.9 2-.9z"/><circle cx="12" cy="12.7" r="3"/></svg>
+        </button>
+        <button type="button" id="account-button" class="rail-avatar-btn" title="khLink 账户" aria-label="khLink 账户">
+          <span id="avatar" class="rail-avatar">KH</span>
+          <span id="nav-account-name" class="sr-only">账户与设置</span>
+        </button>
+      </div>
+    </nav>
+    <aside id="app-sidebar" class="app-sidebar" aria-label="会话列表">
+      <div class="sidebar-brand">
+        <button type="button" id="sidebar-brand-home" class="sidebar-brand-btn" title="回到聚合对话">
+          <img src="brand/khlink-blue.png" alt="" width="22" height="22">
+          <strong>kh<span>Link</span></strong>
+        </button>
+        <button type="button" id="sidebar-kbd" class="wb-kbd" data-action="open-palette" title="打开全局命令面板 (Ctrl+K)">Ctrl+K</button>
+      </div>
+      <div id="wb-sidebar-rail" class="wb-sidebar-rail wb" aria-label="聚合会话列表"></div>
+      <div class="sidebar-accounts-wrap">
         <button id="nav-accounts" class="nav-item nav-group" aria-expanded="true" aria-controls="account-navigation"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 21v-2a7 7 0 0 1 14 0v2M2 8l2-2M20 6l2 2"/></svg><span>账号切换</span><span class="nav-chevron" aria-hidden="true">⌄</span></button>
         <div id="account-navigation" class="nav-children">
           <button id="nav-claude" class="nav-item nav-child" data-page="claude"><span class="nav-agent claude-agent" aria-hidden="true">✳</span><span>Claude 切换</span></button>
           <button id="nav-codex" class="nav-item nav-child" data-page="codex"><span class="nav-agent codex-agent" aria-hidden="true">⌘</span><span>Codex 切换</span></button>
         </div>
-      </nav>
-      <div class="sidebar-spacer"></div>
-      <div class="sidebar-status"><span id="connector-dot" class="status-dot"></span><span id="connector-title">读取连接状态</span></div>
-      <button id="account-button" class="sidebar-account" title="账户与设置" aria-label="账户与设置"><span id="avatar" class="account-avatar">KH</span><span class="sidebar-account-copy"><strong id="nav-account-name">账户与设置</strong><small>管理账户与设置</small></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
-      <div class="sidebar-version">khLink <span id="desktop-version"></span></div>
+      </div>
+      <div class="sidebar-version sr-only">khLink <span id="desktop-version"></span></div>
     </aside>
+    <div class="workspace-frame">
+    <div class="workspace-body">
     <div class="workspace">
     <header class="app-header">
       <div class="page-context"><span class="breadcrumb"><span id="page-group">工作区</span> <i>/</i></span><strong id="page-title">手机远程控制</strong></div>
       <div class="header-actions"><span class="desktop-label">Windows 桌面</span><button id="header-login-button" class="secondary">登录 khLink</button></div>
     </header>
+    <section id="update-row" class="update-banner hidden" aria-labelledby="update-label">
+      <div><strong id="update-label" role="status">有可用更新</strong>
+        <details id="update-details"><summary>查看更新内容</summary><ul id="update-notes" class="update-notes"></ul></details>
+      </div>
+      <button id="update-button" class="primary" type="button">更新</button>
+    </section>
 
-    <section id="remote-view" class="dashboard">
+    <section id="workbench-view" class="wb" aria-label="聚合对话工作台"></section>
+
+    <section id="settings-view" class="desktop-settings hidden" aria-labelledby="settings-title">
+      <header class="settings-header">
+        <h1 id="settings-title" tabindex="-1">设置</h1>
+        <button type="button" id="settings-back" class="secondary small settings-back">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6-6 6 6 6M4 12h16"/></svg>
+          返回
+        </button>
+      </header>
+      <div class="settings-layout">
+        <div class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="设置分类">
+          <button type="button" id="settings-tab-general" role="tab" aria-selected="true" aria-controls="settings-general">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h2.5m5 0H20M4 17h8.5m5 0H20"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>通用
+          </button>
+          <button type="button" id="sheet-driver-settings" role="tab" aria-selected="false" aria-controls="app-drivers" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 7 4 5-4 5m7 0h7"/><rect x="2.5" y="3.5" width="19" height="17" rx="3"/></svg>应用运行方式
+          </button>
+          <button type="button" id="settings-tab-account" role="tab" aria-selected="false" aria-controls="settings-account" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="7" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h6m4-2h2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Zm0 7h2"/></svg>账户与设备
+          </button>
+          <button type="button" id="settings-tab-about" role="tab" aria-selected="false" aria-controls="settings-about" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>关于与诊断
+          </button>
+        </div>
+        <div class="settings-content">
+          <section id="settings-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general" tabindex="0">
+            <h2>通用</h2>
+            <div class="settings-card">
+              <label class="settings-row">
+                <span class="settings-copy"><strong>开机自动运行</strong><small id="settings-autostart-help">登录系统后自动启动 khLink 后台，手机可连接这台电脑。</small></span>
+                <span class="switch"><input id="sheet-autostart-toggle" type="checkbox" role="switch" aria-label="开机自动运行" aria-describedby="settings-autostart-help"><span></span></span>
+              </label>
+              <label class="settings-row">
+                <span class="settings-copy"><strong>后台桌面通知</strong><small id="settings-notifications-help">khLink 在后台时，在桌面提示新回复和待处理请求。</small></span>
+                <span class="switch"><input id="sheet-notifications-toggle" type="checkbox" role="switch" aria-label="后台桌面通知" aria-describedby="settings-notifications-help" checked><span></span></span>
+              </label>
+            </div>
+          </section>
+          <section id="app-drivers" class="settings-panel hidden" role="tabpanel" aria-labelledby="sheet-driver-settings" tabindex="0">
+            <h2>应用运行方式</h2>
+            <p class="settings-description">设置这台电脑上各应用的默认调度方式。前台通过应用窗口操作，后台发送时可继续使用桌面。</p>
+            <div class="settings-card">
+              <div id="app-drivers-list"></div>
+              <label class="settings-row app-drivers-toggle">
+                <span class="settings-copy"><strong>前台操作后自动最小化</strong><small id="settings-minimize-help">khLink 完成前台操作后，将应用窗口最小化。</small></span>
+                <span class="switch"><input id="app-drivers-minimize" type="checkbox" role="switch" aria-label="前台操作后自动最小化" aria-describedby="settings-minimize-help" disabled><span></span></span>
+              </label>
+            </div>
+            <p id="app-drivers-status" class="settings-feedback" role="status"></p>
+          </section>
+          <section id="settings-account" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-account" tabindex="0">
+            <h2>账户与设备</h2>
+            <div class="settings-card">
+              <div class="settings-row settings-account-row">
+                <span id="settings-avatar" class="rail-avatar" aria-hidden="true">KH</span>
+                <div class="settings-copy"><strong id="settings-account-name">khLink 账户</strong><small id="settings-account-detail"></small></div>
+                <button type="button" id="settings-manage-account" class="secondary small">管理账户</button>
+              </div>
+              <div class="settings-row">
+                <div class="settings-copy"><strong>手机远程控制</strong><small>绑定手机、查看设备和管理直连。</small></div>
+                <button type="button" id="sheet-devices" class="secondary small">管理设备</button>
+              </div>
+              <div class="settings-row">
+                <div class="settings-copy"><strong>手机命令行</strong><small>管理手机在这台电脑执行命令的权限。</small></div>
+                <button type="button" id="sheet-phone-shell" class="secondary small">命令行权限</button>
+              </div>
+            </div>
+            <div class="settings-extra">
+              <button type="button" id="sheet-claude" class="secondary small">管理本机 Claude 账号</button>
+              <button type="button" id="sheet-codex" class="secondary small">管理本机 Codex 账号</button>
+            </div>
+          </section>
+          <section id="settings-about" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-about" tabindex="0">
+            <h2>关于与诊断</h2>
+            <div class="settings-card">
+              <div class="settings-row settings-version-row">
+                <img src="brand/khlink-blue.png" alt="" width="40" height="40">
+                <div class="settings-copy"><strong>khLink 桌面版</strong><small id="settings-desktop-version">正在读取版本</small></div>
+                <button type="button" id="settings-check-updates" class="secondary small">检查更新</button>
+              </div>
+              <div class="settings-row">
+                <div class="settings-copy"><strong>后台引擎</strong><small id="settings-engine-status">正在读取本机状态</small></div>
+                <button type="button" id="settings-diagnostics" class="secondary small">查看诊断</button>
+              </div>
+            </div>
+            <div class="settings-extra">
+              <button type="button" class="link" data-url="https://khsci.com/khlink/legal">隐私</button>
+              <button type="button" class="link" data-url="https://khsci.com/khlink/support">联系支持</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="remote-view" class="dashboard hidden">
       <section id="connection-strip" class="connection-strip" aria-live="polite">
         <div>
           <p id="connection-mode-label" class="eyebrow">账户连接</p>
-          <h1 id="connection-heading">电脑连接器</h1>
+          <h1 id="connection-heading">khLink 本机服务</h1>
           <p id="connector-detail">正在读取本机连接状态</p>
         </div>
         <button id="refresh-button" class="secondary weui-btn weui-btn_default">重新连接</button>
@@ -84,36 +269,83 @@
             <div class="panel-heading compact"><div><p class="eyebrow">本机状态</p><h2>连接与后台运行</h2></div></div>
             <div class="runtime-row"><span>连接方式</span><strong id="transport-diagnostic">读取中</strong></div>
             <div class="runtime-row"><span>账户服务</span><strong id="relay-diagnostic">待检查</strong></div>
-            <div class="runtime-row"><span>电脑连接器</span><strong id="connector-diagnostic">待检查</strong></div>
+            <div class="runtime-row"><span>内置后台引擎</span><strong id="connector-diagnostic">待检查</strong></div>
+            <div class="runtime-row"><span>引擎维护</span><button id="restart-engine-button" class="link weui-btn_reset" type="button">重启后台引擎</button></div>
             <div class="runtime-row"><span>软件更新</span><button id="check-updates-button" class="link weui-btn_reset" type="button">检查更新</button></div>
-            <div id="update-row" class="runtime-row hidden"><span id="update-label">有新版本</span><button id="update-button" class="link weui-btn_reset" type="button">更新</button></div>
-            <ul id="update-notes" class="update-notes hidden"></ul>
+            <div class="runtime-row"><span>桌面通知</span><label class="switch"><input id="notifications-toggle" type="checkbox" checked><span></span></label></div>
             <div class="runtime-row"><span>开机启动</span><label class="switch"><input id="autostart-toggle" type="checkbox"><span></span></label></div>
           </section>
 
-          <section class="panel weui-panel usage-dashboard-panel">
-            <div class="panel-heading compact">
-              <div><p class="eyebrow">Codex 用量</p><h2>Token 用量</h2></div>
-              <span id="usage-updated-dashboard" class="subtle">读取中</span>
-            </div>
-            <div class="usage-dashboard-total"><strong id="dashboard-usage-total">0</strong><span>本机累计 token</span></div>
-            <div class="usage-grid usage-dashboard-grid">
-              <span>输入 <b id="dashboard-usage-input">0</b></span>
-              <span>输出 <b id="dashboard-usage-output">0</b></span>
-              <span>推理 <b id="dashboard-usage-reasoning">0</b></span>
-              <span>缓存 <b id="dashboard-usage-cache">0</b></span>
-            </div>
+          <section id="token-mini" class="panel weui-panel token-mini" role="button" tabindex="0" aria-label="打开 Token 用量页">
+            <div class="panel-heading compact"><div><p class="eyebrow">TOKEN 用量</p><h2>今日 Token</h2></div><span class="td-open">查看详情 →</span></div>
+            <div class="td-mini-total" id="td-mini-total">—</div>
+            <div class="td-mini-row"><span>实时 <b id="td-mini-speed">0</b> Token/分钟</span><svg viewBox="0 0 240 30" preserveAspectRatio="none" aria-hidden="true"><polyline id="td-mini-spark" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg></div>
           </section>
         </div>
       </div>
 
       <footer class="app-footer">
-        <span><b id="server-label">账户连接</b> · 桌面端 <span id="desktop-version-footer"></span></span>
+        <span><b id="server-label">账户连接</b> · khLink <span id="desktop-version-footer"></span></span>
         <div>
           <button id="diagnostics-button" class="link weui-btn_reset">连接诊断</button>
           <button class="link weui-btn_reset" data-url="https://khsci.com/khlink/legal">隐私</button>
         </div>
       </footer>
+    </section>
+    <section id="usage-view" class="td hidden" aria-labelledby="td-title">
+      <h1 id="td-title" class="sr-only">Token 用量</h1>
+      <div class="td-toolbar">
+        <div class="td-ranges" role="tablist" aria-label="时间范围">
+          <button data-range="today" role="tab">今天</button><button data-range="7d" role="tab">7 天</button><button data-range="30d" role="tab">30 天</button><button data-range="all" role="tab">全部</button>
+        </div>
+        <div class="td-tools">
+          <span id="td-scan" class="subtle"></span>
+          <span class="td-info" tabindex="0" title="汇总本机 Codex、Claude Code、反重力、Pi、Hermes 与 DeepSeek Harness 的会话用量；仅读取用量数字、模型名与目录名，不读消息内容，不等于账单。构成按互斥四项（新输入 / 缓存命中 / 输出 / 推理）拆分；额度来自后台引擎最近一次读取。">数据说明</span>
+          <button id="td-refresh" class="secondary small" title="立即重新扫描本机用量记录">刷新</button>
+          <button id="td-replay" class="secondary small">重播</button>
+        </div>
+      </div>
+      <div class="td-top">
+      <section class="td-card td-hero" id="td-hero">
+        <div class="td-hero-main">
+          <div class="td-hero-label"><span id="td-label">今日 Token</span><span id="td-tier" class="td-tier"></span><span id="td-live-badge" class="td-live-badge hidden"><i></i>运行中</span></div>
+          <div id="td-big" class="td-big">0</div>
+          <div class="td-hero-sub"><span>缓存命中 <b id="td-hit">—</b></span><span id="td-vs"></span><span>实时 <b id="td-speed">0</b> Token/分钟</span></div>
+          <div id="td-agent-pills" class="td-agent-pills"></div>
+        </div>
+        <div class="td-lanes" aria-hidden="true"><svg id="td-flow" viewBox="0 0 320 44" preserveAspectRatio="none"></svg></div>
+      </section>
+      <div id="td-quota" class="td-quota"></div>
+      </div>
+      <div class="td-row">
+        <section class="td-card td-river-card">
+          <div class="td-card-head">
+            <div class="td-card-head-left"><strong id="td-rtitle">今天 24 小时</strong><div id="td-river-legend" class="td-river-legend"></div></div>
+            <span id="td-hover" class="subtle">移到图上看各家数值</span>
+          </div>
+          <svg id="td-river" viewBox="0 0 640 176" preserveAspectRatio="none" role="img" aria-label="分智能体用量堆叠面积图"></svg>
+          <div id="td-axis" class="td-axis"></div>
+        </section>
+        <section class="td-card">
+          <div class="td-card-head"><strong>花在哪个项目</strong></div>
+          <div id="td-projects" class="td-list"></div>
+        </section>
+      </div>
+      <div class="td-row">
+        <section class="td-card td-heat-card">
+          <div class="td-card-head"><strong>过去一年</strong><span id="td-heat-tip" class="subtle">每格一天，颜色越深用得越多</span></div>
+          <svg id="td-heat" viewBox="0 0 640 94" role="img" aria-label="一年热力日历"></svg>
+          <div id="td-heat-stats" class="td-heat-stats"></div>
+        </section>
+        <section class="td-card">
+          <div class="td-card-head"><strong>Token 构成</strong><span id="td-comp-note" class="subtle"></span></div>
+          <div id="td-comp" class="td-comp"></div>
+          <div id="td-complbl" class="td-complbl"></div>
+          <div class="td-card-head td-models-head"><strong>按模型</strong></div>
+          <div id="td-models" class="td-list"></div>
+        </section>
+      </div>
+      <div id="td-float-tip" class="td-float-tip hidden" role="status" aria-live="off"></div>
     </section>
     <section id="claude-view" class="claude-view hidden" aria-labelledby="claude-title">
       <div class="page-intro">
@@ -155,7 +387,74 @@
       <footer class="claude-footer"><span id="codex-data-location">本地账号数据</span><span id="codex-app-version"></span></footer>
     </section>
     </div>
+    <aside id="chrome-side-drawer" class="chrome-side-drawer hidden" aria-label="右侧工作台工具栏">
+      <div id="chrome-side-resizer" class="chrome-resizer-v" title="拖拽调整宽度"></div>
+      <div id="chrome-side-content" class="chrome-side-content"></div>
+    </aside>
+    </div>
+    <section id="chrome-term-drawer" class="chrome-term-drawer hidden" aria-label="集成终端">
+      <div id="chrome-term-resizer" role="separator" aria-label="终端高度" aria-orientation="horizontal" tabindex="0"></div>
+      <header class="terminal-head">
+        <span class="terminal-heading">终端</span>
+        <span id="terminal-path" class="terminal-path"></span>
+        <div class="terminal-actions">
+          <button type="button" data-terminal="quote" class="terminal-quote" title="把选中的终端输出加入当前对话草稿" hidden>引用选区</button>
+          <button type="button" data-terminal="new" aria-label="新建终端" title="新建终端"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+          <button type="button" data-terminal="columns" aria-label="左右分屏" title="左右分屏"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
+          <button type="button" data-terminal="rows" aria-label="上下分屏" title="上下分屏"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 12h16"/></svg></button>
+          <button type="button" data-terminal="close" aria-label="结束当前终端" title="结束当前终端"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button>
+          <button type="button" data-terminal="hide" aria-label="收起终端" title="收起终端"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+        </div>
+      </header>
+      <div id="chrome-term-content" class="terminal-body">
+        <div id="terminal-panes" class="terminal-panes"></div>
+        <div id="terminal-sessions" class="terminal-sessions" aria-label="终端会话" hidden></div>
+      </div>
+    </section>
+    </div>
   </main>
+
+  <div id="chrome-help-dialog" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="chrome-help-title">
+    <section class="chrome-help-card">
+      <button type="button" class="close-button" data-close="chrome-help-dialog" aria-label="关闭">×</button>
+      <div class="chrome-help-head">
+        <img src="brand/khlink-blue.png" alt="" width="28" height="28">
+        <div>
+          <h3 id="chrome-help-title">khLink 聚合工作台</h3>
+          <p class="subtle">本地多智能体聚合对话、手机远程控制与 Token 用量中心</p>
+        </div>
+      </div>
+      <div class="chrome-help-grid">
+        <div class="chrome-help-block">
+          <h4>常用快捷键</h4>
+          <ul>
+            <li><kbd>Ctrl</kbd> + <kbd>K</kbd> <span>全局搜索与命令面板</span></li>
+            <li><kbd>Ctrl</kbd> + <kbd>B</kbd> <span>展开 / 折叠左侧会话栏</span></li>
+            <li><kbd>Ctrl</kbd> + <kbd>`</kbd> <span>展开 / 收起底部终端</span></li>
+            <li><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd> <span>发送消息 / 换行</span></li>
+            <li><kbd>Ctrl</kbd> + <kbd>V</kbd> <span>在输入框直接粘贴截图</span></li>
+          </ul>
+        </div>
+        <div class="chrome-help-block">
+          <h4>右上角工具栏</h4>
+          <ul>
+            <li><strong>浏览器</strong> <span>实时预览本地页面或网页</span></li>
+            <li><strong>终端</strong> <span>在当前项目目录运行命令</span></li>
+            <li><strong>文件列表</strong> <span>浏览与快速查看项目代码</span></li>
+            <li><strong>Diff</strong> <span>查看当前仓库的 Git 改动</span></li>
+            <li><strong>Side Chat</strong> <span>并排打开第二个对话协同</span></li>
+          </ul>
+        </div>
+      </div>
+      <div class="chrome-help-foot">
+        <span class="subtle">khLink 版本 <b id="chrome-help-version"></b></span>
+        <div class="chrome-help-actions">
+          <button type="button" id="chrome-help-diag" class="secondary small">连接诊断</button>
+          <button type="button" class="primary small" data-close="chrome-help-dialog">知道了</button>
+        </div>
+      </div>
+    </section>
+  </div>
 
   <div id="account-sheet" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="account-name">
     <section class="sheet">
@@ -167,14 +466,28 @@
       <div class="sheet-actions">
         <button class="weui-btn_reset" data-url="https://khsci.com/khlink/account">管理 khLink 账号</button>
         <button class="weui-btn_reset" data-url="https://khsci.com/khlink/account#membership">流量说明</button>
-        <button id="sheet-devices">已绑定设备</button>
-        <button id="sheet-claude">管理本机 Claude 账号</button>
-        <button id="sheet-codex">管理本机 Codex 账号</button>
-        <button class="weui-btn_reset" data-url="https://khsci.com/khlink/support">联系支持</button>
-        <label class="sheet-toggle"><span>开机自动运行</span><span class="switch"><input id="sheet-autostart-toggle" type="checkbox"><span></span></span></label>
+        <button type="button" id="account-settings-shortcut">设置</button>
       </div>
       <button id="logout-button" class="danger-button weui-btn weui-btn_warn">退出桌面账户</button>
       <p id="logout-note" class="subtle"></p>
+    </section>
+  </div>
+
+  <div id="phone-shell-sheet" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="phone-shell-title">
+    <section class="sheet phone-shell-sheet">
+      <button class="close-button" data-close="phone-shell-sheet" aria-label="关闭">×</button>
+      <h3 id="phone-shell-title">手机命令行</h3>
+      <p class="subtle">开启后，你允许的手机可以在这台电脑上运行命令：电脑回复里的命令块旁会出现「在电脑上运行」，每条都要在手机上确认。命令以当前 Windows 用户运行，不提权，并记入运行记录。</p>
+      <label class="sheet-toggle"><span>允许手机运行命令</span><span class="switch"><input id="phone-shell-toggle" type="checkbox"><span></span></span></label>
+      <label class="phone-shell-row"><span>单条命令最长运行</span><select id="phone-shell-timeout"></select></label>
+      <h4>已允许的手机</h4>
+      <div id="phone-shell-devices" class="phone-shell-list"></div>
+      <h4>请求授权的手机</h4>
+      <p class="subtle">手机打开这项功能后会出现在这里，核对是你自己的手机再允许。</p>
+      <div id="phone-shell-requests" class="phone-shell-list"></div>
+      <h4>运行记录</h4>
+      <div id="phone-shell-audit" class="phone-shell-audit"></div>
+      <button id="phone-shell-stop" class="danger-button weui-btn weui-btn_warn">立即关闭并停止所有命令</button>
     </section>
   </div>
 
@@ -214,7 +527,7 @@
     <section class="sheet diagnostics-dialog">
       <button class="close-button" data-close="diagnostics-dialog" aria-label="关闭">×</button>
       <p class="eyebrow">OBSERVABILITY</p><h3 id="diagnostics-title">连接诊断与用量</h3>
-      <div class="diagnostic-summary"><div><strong id="diagnostic-current">读取中</strong><small id="diagnostic-version">连接器状态</small></div><span id="diagnostic-threads" class="quiet-badge weui-badge">0 个活动任务</span></div>
+      <div class="diagnostic-summary"><div><strong id="diagnostic-current">读取中</strong><small id="diagnostic-version">内置引擎状态</small></div><span id="diagnostic-threads" class="quiet-badge weui-badge">0 个活动任务</span></div>
       <div id="diagnostic-checks" class="diagnostic-checks"></div>
       <div class="usage-card"><div><p class="eyebrow">Codex 用量</p><strong id="usage-total">0</strong><small>本机累计 token（估算）</small></div><div class="usage-grid"><span>输入 <b id="usage-input">0</b></span><span>输出 <b id="usage-output">0</b></span><span>推理 <b id="usage-reasoning">0</b></span><span>缓存 <b id="usage-cache">0</b></span><span id="usage-sessions">0 个会话</span></div></div>
       <p class="subtle usage-note">用量来自本机 Codex 会话记录，不包含消息内容、密钥，也不等同于账单。</p>
@@ -266,8 +579,23 @@
   <div id="profile-action-dialog" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="profile-action-title" aria-describedby="profile-action-hint">
     <section class="name-dialog"><button id="profile-action-close" type="button" class="close-button" aria-label="关闭账号管理确认">×</button><p class="eyebrow">账号管理</p><h2 id="profile-action-title">移除账号</h2><p id="profile-action-target" class="profile-action-target"></p><p id="profile-action-hint" class="subtle"></p><div class="dialog-actions"><button id="profile-action-cancel" type="button" class="secondary">取消</button><button id="profile-action-confirm" type="button" class="primary">确认</button></div></section>
   </div>
+  <script src="app-driver-settings.js"></script>
   <script src="profile-management.js"></script>
+  <script src="token-dashboard.js"></script>
+  <script src="vendor/markdown-it-15.0.3.min.js"></script>
+  <script src="workbench-md.js"></script>
+  <script src="pane-layout.js"></script>
+  <script src="desktop-transcript.js"></script>
+  <script src="desktop-conversation.js"></script>
+  <script src="workbench.js"></script>
+  <script src="collab-manager.js"></script>
   <script src="profiles.js"></script>
+  <script src="desktop-settings.js"></script>
   <script src="codex-profiles.js"></script>
+  <script src="phone-shell.js"></script>
+  <script src="vendor/xterm-5.5.0.js"></script>
+  <script src="vendor/xterm-addon-fit-0.10.0.js"></script>
+  <script src="workbench-terminal.js"></script>
+  <script src="workspace-chrome.js"></script>
 </body>
 </html>

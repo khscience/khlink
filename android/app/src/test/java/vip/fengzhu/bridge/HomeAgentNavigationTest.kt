@@ -58,6 +58,13 @@ class HomeAgentNavigationTest {
         assertTrue(homeTabHasUnread(unseen, "completed", now))
         assertFalse(homeTabHasUnread(unseen.copy(phoneReadAt = now), "completed", now))
         assertFalse(homeTabHasUnread(unseen.copy(unread = true), "waiting_input", now))
+        // Running conversations do not light the tab, even with new unread steps.
+        for (running in listOf("desktop_running", "mobile_running", "running", "in_progress", "background_running")) assertFalse(running, homeTabHasUnread(unseen.copy(unread = true), running, now))
+        assertFalse(homeTabHasUnread(unseen.copy(unread = true, archived = true), "completed", now))
+        assertTrue(homeTabHasUnread(unseen.copy(unread = true, phoneReadAt = now), "idle", now))
+        // An unread mark from long ago does not keep the tab lit.
+        val day = 86_400_000L
+        assertFalse(homeTabHasUnread(unseen.copy(unread = true, updatedAt = now - day), "completed", now))
     }
 
     @Test fun agentAvailabilityUsesItsOwnComputerAndExpiresStalePresence() {

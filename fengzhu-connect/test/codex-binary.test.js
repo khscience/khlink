@@ -117,3 +117,33 @@ test('connector starts the other agents without Codex and picks it up once insta
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+test('Windows discovers the registered desktop app when WindowsApps cannot be listed', { skip: process.platform !== 'win32' }, async () => {
+  const { execFileSync } = require('node:child_process');
+  const { root, newer } = fakeInstalls();
+  try {
+    const store = path.join(root, 'WindowsApps');
+    fs.mkdirSync(store);
+    const location = path.join(root, 'registered package');
+    const exe = path.join(location, 'app', 'resources', 'codex.exe');
+    fs.mkdirSync(path.dirname(exe), { recursive: true });
+    fs.writeFileSync(exe, '');
+    const probe = `
+      const fs = require('node:fs');
+      const list = fs.readdirSync;
+      fs.readdirSync = (p, ...args) => {
+        if (p === process.env.STORE) throw Object.assign(new Error('Access denied'), { code: 'EACCES' });
+        return list(p, ...args);
+      };
+      let lookups = 0;
+      require('node:child_process').spawnSync = () => ({ status: 0 });
+      require('node:child_process').execFileSync = () => { lookups++; return process.env.LOCATION; };
+      const { findCodexBinary } = require(process.env.CLIENT);
+      console.log(JSON.stringify([findCodexBinary(), findCodexBinary(process.env.PIN), lookups]));
+    `;
+    const result = execFileSync(process.execPath, ['-e', probe], { encoding: 'utf8', env: {
+      ...process.env, ProgramFiles: root, LOCALAPPDATA: root, STORE: store,
+      LOCATION: location, PIN: newer, CLIENT: require.resolve('../src/codex-client'),
+    } });
+    assert.deepEqual(JSON.parse(result), [exe, newer, 1]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

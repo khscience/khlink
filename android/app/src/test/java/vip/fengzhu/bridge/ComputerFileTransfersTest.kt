@@ -141,4 +141,57 @@ class ComputerFileTransfersTest {
         assertEquals(listOf(Long.MAX_VALUE - 1), computerChunkOffsets(Long.MAX_VALUE - 1, Long.MAX_VALUE, 512, 8))
         assertTrue(computerChunkOffsets(0, Long.MAX_VALUE, 512 * 1024, 8).size <= 8)
     }
+
+    private val record = PartialFetchRecord("D:/v/a.mp4", "scope", "a.mp4", total = 10_000, modifiedAt = 1_700, received = 4_096)
+
+    @Test fun aPartialDownloadContinuesOnlyForTheSameUnchangedFile() {
+        assertEquals(4_096L, partialResumeOffset(record, record.path, "scope", "a.mp4", 4_096, 10_000, 1_700))
+        assertEquals(4_096L, partialResumeOffset(record, record.path, "scope", "a.mp4", 8_192, 10_000, 1_700))
+        assertEquals(0L, partialResumeOffset(null, record.path, "scope", "a.mp4", 4_096, 10_000, 1_700))
+        assertEquals("edited on the computer", 0L, partialResumeOffset(record, record.path, "scope", "a.mp4", 4_096, 10_000, 1_701))
+        assertEquals("size changed", 0L, partialResumeOffset(record, record.path, "scope", "a.mp4", 4_096, 10_001, 1_700))
+        assertEquals("other computer", 0L, partialResumeOffset(record, record.path, "other", "a.mp4", 4_096, 10_000, 1_700))
+        assertEquals("other file", 0L, partialResumeOffset(record, "D:/v/b.mp4", "scope", "a.mp4", 4_096, 10_000, 1_700))
+        assertEquals("part shorter than recorded", 0L, partialResumeOffset(record, record.path, "scope", "a.mp4", 4_095, 10_000, 1_700))
+        assertEquals("older connector without a time", 0L, partialResumeOffset(record.copy(modifiedAt = 0), record.path, "scope", "a.mp4", 4_096, 10_000, 0))
+        assertEquals(0L, partialResumeOffset(record.copy(received = 0), record.path, "scope", "a.mp4", 4_096, 10_000, 1_700))
+        assertEquals(0L, partialResumeOffset(record.copy(received = 10_001), record.path, "scope", "a.mp4", 20_000, 10_000, 1_700))
+    }
+
+    @Test fun partialRecordSurvivesARoundTripAndRejectsGarbage() {
+        val saved = record.copy(updatedAt = 42)
+        assertEquals(saved, parsePartialFetchRecord(partialFetchRecordJson(saved)))
+        assertNull(parsePartialFetchRecord("not json"))
+        assertNull(parsePartialFetchRecord("{\"path\":\"x\"}"))
+    }
+
+    @Test fun aSlowChunkIsRetriedButAChangedFileOrCancelIsNot() {
+        val timeout = CommandTimeoutException(120_000)
+        assertTrue(shouldRetryComputerChunk(timeout, 1))
+        assertTrue(shouldRetryComputerChunk(IllegalStateException("device offline"), 2))
+        assertFalse("gives up after the last attempt", shouldRetryComputerChunk(timeout, COMPUTER_CHUNK_ATTEMPTS))
+        assertFalse(shouldRetryComputerChunk(ComputerFileChangedException("changed"), 1))
+        assertFalse(shouldRetryComputerChunk(CancellationException("left"), 1))
+        assertTrue(computerChunkRetryDelayMs(1) < computerChunkRetryDelayMs(2))
+    }
+
+    @Test fun videoPreviewRepliesFallBackToTheOriginalWhenUnclear() {
+        assertEquals(VideoPreviewReply.Ready("C:/t/x-720p预览.mp4", 100, 1000),
+            parseVideoPreviewReply(org.json.JSONObject("""{"status":"ready","path":"C:/t/x-720p预览.mp4","total":100,"sourceTotal":1000}""")))
+        assertEquals(VideoPreviewReply.Pending(0.25f), parseVideoPreviewReply(org.json.JSONObject("""{"status":"pending","progress":0.25}""")))
+        assertEquals(VideoPreviewReply.Pending(1f), parseVideoPreviewReply(org.json.JSONObject("""{"status":"pending","progress":7}""")))
+        assertEquals(VideoPreviewReply.Pending(0f), parseVideoPreviewReply(org.json.JSONObject("""{"status":"pending"}""")))
+        assertEquals(VideoPreviewReply.Original, parseVideoPreviewReply(org.json.JSONObject("""{"status":"original","reason":"small"}""")))
+        assertEquals(VideoPreviewReply.Original, parseVideoPreviewReply(org.json.JSONObject("""{"status":"ready"}""")))
+        assertEquals(VideoPreviewReply.Original, parseVideoPreviewReply(org.json.JSONObject("{}")))
+        assertTrue(isComputerVideoPreview("AI将平等地撞飞每一个人-第一趴-1080p-720p预览.mp4"))
+        assertFalse(isComputerVideoPreview("AI将平等地撞飞每一个人-第一趴-1080p.mp4"))
+    }
+
+    @Test fun aSlowPreviewAnswerIsAskedAgainNotTakenAsFetchTheOriginal() {
+        assertFalse(videoPreviewFailureMeansOriginal(CommandTimeoutException(20_000)))
+        assertFalse(videoPreviewFailureMeansOriginal(java.io.IOException("连接已中断")))
+        assertFalse(videoPreviewFailureMeansOriginal(CancellationException("left")))
+        assertTrue("an older connector refuses the action", videoPreviewFailureMeansOriginal(IllegalStateException("Unsupported action: file.videoPreview")))
+    }
 }

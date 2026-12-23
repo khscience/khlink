@@ -7,6 +7,8 @@ const { publicAttachments, sanitizeUploadReferences } = require('./attachment-pr
 
 const UNCERTAIN = '发送结果尚未确认，请检查对话；系统不会自动重发。';
 const VISIBLE = new Set(['dispatching', 'uncertain', 'failed']);
+const REGRESSABLE = new Set(['dispatching', 'desktop_queued', 'uncertain', 'failed']);
+const DELIVERED = new Set(['started', 'steered']);
 
 class SendReceipts {
   constructor(file = null) {
@@ -18,8 +20,21 @@ class SendReceipts {
       this.rows = new Map(rows.map((row) => [row.id, row]));
     }
     let changed = false;
-    for (const row of this.rows.values()) if (row.state === 'dispatching') {
-      Object.assign(row, { state: 'uncertain', reason: UNCERTAIN, stateVersion: Date.now() }); changed = true;
+    for (const row of this.rows.values()) {
+      if (row.historyId && REGRESSABLE.has(row.state)) {
+        // Self-heal historical receipts where a late timeout overwrote a
+        // transcript-confirmed delivery back to 'uncertain'/'failed'.
+        Object.assign(row, {
+          state: 'started',
+          reason: null,
+          blocking: false,
+          stateVersion: Math.max(Date.now(), (row.stateVersion || 0) + 1),
+        });
+        changed = true;
+      } else if (row.state === 'dispatching') {
+        Object.assign(row, { state: 'uncertain', reason: UNCERTAIN, blocking: true, stateVersion: Date.now() });
+        changed = true;
+      }
     }
     if (changed) this.save();
   }
@@ -77,7 +92,19 @@ class SendReceipts {
 
   update(id, changes) {
     const row = this.rows.get(id); if (!row) return null;
-    Object.assign(row, changes, { stateVersion: Math.max(Date.now(), row.stateVersion + 1) });
+    const alreadyDelivered = Boolean(row.historyId) || DELIVERED.has(row.state);
+    const next = { ...changes };
+    // Never downgrade a receipt already proven delivered (matched in history
+    // or marked started/steered) back into dispatching/queued/uncertain/failed.
+    if (alreadyDelivered && next.state && REGRESSABLE.has(next.state)) {
+      next.state = DELIVERED.has(row.state) ? row.state : 'started';
+      next.reason = null;
+    }
+    Object.assign(row, next, { stateVersion: Math.max(Date.now(), row.stateVersion + 1) });
+    if (row.historyId && REGRESSABLE.has(row.state)) {
+      row.state = 'started';
+      row.reason = null;
+    }
     row.blocking = ['desktop_queued', 'uncertain', 'failed'].includes(row.state);
     this.save(); return row;
   }
@@ -93,7 +120,7 @@ class SendReceipts {
   }
 
   item(row) {
-    const { fingerprint, result, ...item } = row;
+    const { fingerprint, result, answerHistoryCursor, resolvedQuestionIds, ...item } = row;
     return { ...item, text: sanitizeUploadReferences(item.text), attachments: publicAttachments(item.attachments) };
   }
 
@@ -131,6 +158,12 @@ class SendReceipts {
           return fresh && value.type === 'userMessage' && !used.has(item.id) &&
             item.receiptRequestId === row.requestId && item.receiptImageCount === expectedImages.length &&
             (!text || textMatches);
+        }
+        // Claude Desktop's invisible transport marker is stronger evidence
+        // than matching text: identical sends may be queued independently.
+        if (backend === 'claude' && item.requestId) {
+          return fresh && value.type === 'userMessage' && !used.has(item.id) &&
+            item.requestId === row.requestId && textMatches && imagesMatch(expectedHashes, value.images);
         }
         return fresh && value.type === 'userMessage' && !used.has(item.id) && textMatches &&
           imagesMatch(expectedHashes, value.images);

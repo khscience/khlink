@@ -69,12 +69,14 @@ internal object DirectSignaling {
         }.distinct()
     }
 
-    suspend fun submit(offer: JSONObject, answer: String, crypto: CryptoStore, cancelled: () -> Boolean) {
+    suspend fun submit(offer: JSONObject, answer: String, crypto: CryptoStore, previewOnly: Boolean = false, cancelled: () -> Boolean) {
         val targets = endpoints(offer).map { InetAddress.getByName(it.host) to it.port }
         val id = offer.getString("id"); val packetId = UUID.randomUUID().toString()
         val key = CryptoStore.unb64(offer.getString("key"))
-        val encrypted = crypto.encryptWithKey(key, "direct.answer", null, id, JSONObject().put("payload", answer))
-        val raw = JSONObject().put("id", id).put("kind", "direct.answer")
+        // Older connectors must never interpret a temporary preview as a normal pairing.
+        val kind = if (previewOnly) "direct.skyAnswer" else "direct.answer"
+        val encrypted = crypto.encryptWithKey(key, kind, null, id, JSONObject().put("payload", answer))
+        val raw = JSONObject().put("id", id).put("kind", kind)
             .put("nonce", encrypted.first).put("ciphertext", encrypted.second).toString().toByteArray(Charsets.UTF_8)
         require(raw.size in 1..16 * 1024) { "握手信息过大" }
         val total = (raw.size + 799) / 800

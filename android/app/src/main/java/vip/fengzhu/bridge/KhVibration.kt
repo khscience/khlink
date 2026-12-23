@@ -49,9 +49,14 @@ object KhVibration {
             // Silence is preferable to surprising the user with a strong pulse.
             if (Build.VERSION.SDK_INT < 26 || !device.hasAmplitudeControl()) return
             val now = SystemClock.elapsedRealtime()
-            if (now - lastPlayedAt < 120L) return
+            val minGapMs = if (cue == GentleCue.DragSwap) 42L else 120L
+            if (now - lastPlayedAt < minGapMs) return
             lastPlayedAt = now
-            val effect = VibrationEffect.createOneShot(cue.durationMs, cue.amplitude)
+            val effect = if (cue == GentleCue.MenuPop) {
+                VibrationEffect.createWaveform(longArrayOf(0L, 12L, 38L, 18L), intArrayOf(0, 30, 0, 40), -1)
+            } else {
+                VibrationEffect.createOneShot(cue.durationMs, cue.amplitude)
+            }
             if (Build.VERSION.SDK_INT >= 33) device.vibrate(effect, VibrationAttributes.Builder()
                 .setUsage(if (notification) VibrationAttributes.USAGE_NOTIFICATION else VibrationAttributes.USAGE_TOUCH).build())
             else device.vibrate(effect, AudioAttributes.Builder()

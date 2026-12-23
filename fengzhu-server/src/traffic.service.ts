@@ -104,8 +104,9 @@ ${deviceId}`
    * or read). Like addDevice, only a split of what add() counted.
    */
   addCategory(accountId: string, category: string, up: number, down: number, now = Date.now(), requests = 1): void {
-    if (!accountId || !category || !(up > 0 || down > 0 || requests > 0)) return
-    const key = `${accountId}\n${trafficDay(now)}\n${category.slice(0, 80)}`
+    const clean = String(category || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80)
+    if (!accountId || !clean || !(up > 0 || down > 0 || requests > 0)) return
+    const key = `${accountId}\n${trafficDay(now)}\n${clean}`
     const entry = this.pendingCategories.get(key) || { up: 0, down: 0, requests: 0 }
     entry.up += Math.max(0, Math.round(up) || 0); entry.down += Math.max(0, Math.round(down) || 0); entry.requests += Math.max(0, requests)
     this.pendingCategories.set(key, entry)
@@ -126,19 +127,37 @@ ${deviceId}`
 
   flush(): void {
     if (this.pending.size) {
-      const rows = [...this.pending].map(([key, bytes]) => { const [accountId, month, day] = key.split('\n'); return { accountId, month, day, bytes } })
+      const snapshot = new Map(this.pending)
+      const rows = [...snapshot].map(([key, bytes]) => { const [accountId, month, day] = key.split('\n'); return { accountId, month, day, bytes } })
       this.pending.clear()
-      this.database.addAccountTraffic(rows)
+      try { this.database.addAccountTraffic(rows) } catch (error) {
+        for (const [key, bytes] of snapshot) this.pending.set(key, (this.pending.get(key) || 0) + bytes)
+        console.warn('[traffic] failed to flush account traffic:', error instanceof Error ? error.message : String(error))
+      }
     }
     if (this.pendingDevices.size) {
-      const rows = [...this.pendingDevices].map(([key, { up, down }]) => { const [accountId, day, deviceId] = key.split('\n'); return { accountId, day, deviceId, up, down } })
+      const snapshot = new Map(this.pendingDevices)
+      const rows = [...snapshot].map(([key, { up, down }]) => { const [accountId, day, deviceId] = key.split('\n'); return { accountId, day, deviceId, up, down } })
       this.pendingDevices.clear()
-      this.database.addDeviceTraffic(rows)
+      try { this.database.addDeviceTraffic(rows) } catch (error) {
+        for (const [key, val] of snapshot) {
+          const cur = this.pendingDevices.get(key) || { up: 0, down: 0 }
+          this.pendingDevices.set(key, { up: cur.up + val.up, down: cur.down + val.down })
+        }
+        console.warn('[traffic] failed to flush device traffic:', error instanceof Error ? error.message : String(error))
+      }
     }
     if (this.pendingCategories.size) {
-      const rows = [...this.pendingCategories].map(([key, value]) => { const [accountId, day, category] = key.split('\n'); return { accountId, day, category, ...value } })
+      const snapshot = new Map(this.pendingCategories)
+      const rows = [...snapshot].map(([key, value]) => { const [accountId, day, category] = key.split('\n'); return { accountId, day, category, ...value } })
       this.pendingCategories.clear()
-      this.database.addCategoryTraffic(rows)
+      try { this.database.addCategoryTraffic(rows) } catch (error) {
+        for (const [key, val] of snapshot) {
+          const cur = this.pendingCategories.get(key) || { up: 0, down: 0, requests: 0 }
+          this.pendingCategories.set(key, { up: cur.up + val.up, down: cur.down + val.down, requests: cur.requests + val.requests })
+        }
+        console.warn('[traffic] failed to flush category traffic:', error instanceof Error ? error.message : String(error))
+      }
     }
   }
 

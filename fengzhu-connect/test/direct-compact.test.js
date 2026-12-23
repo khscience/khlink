@@ -15,12 +15,15 @@ test('base32 roundtrips arbitrary bytes', () => {
 
 test('the compact QR keeps every field the phone needs and fits QR alphanumeric mode', () => {
   const offer = { v: 2, id: crypto.randomUUID(), expiresAt: Math.floor(Date.now() / 1000) * 1000 + 300_000,
-    pcId: `${crypto.randomUUID()}.connector`, pcName: 'DESKTOP-L97PUH4 后台连接器', key: crypto.randomBytes(32).toString('base64'), stun: true,
+    pcId: `${crypto.randomUUID()}.connector`, pcName: 'DESKTOP-ABC1234 后台连接器', key: crypto.randomBytes(32).toString('base64'), stun: true,
     signaling: { v: 1, transport: 'udp', endpoints: [{ host: '192.168.8.178', port: 61048 }, { host: '61.13.236.178', port: 60201 }] }, sdp };
   const payload = encodeCompactOffer(offer);
   assert.match(payload, /^[0-9A-Z $%*+\-./:]+$/, 'only QR alphanumeric characters');
   assert.ok(payload.length < 320, `compact payload is ${payload.length} characters`);
   const back = decodeCompactOffer(payload);
+  assert.equal(back.skyPreview, undefined);
+  const sky = decodeCompactOffer(encodeCompactOffer({ ...offer, skyPreview: true }));
+  assert.deepEqual(sky, { ...back, skyPreview: true });
   for (const name of ['id', 'expiresAt', 'pcId', 'key', 'stun']) assert.equal(back[name], offer[name], name);
   assert.deepEqual(back.signaling, offer.signaling);
   assert.ok(Buffer.byteLength(offer.pcName) > 24 ? offer.pcName.startsWith(back.pcName.replace(/�$/, '')) : back.pcName === offer.pcName);

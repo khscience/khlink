@@ -18,6 +18,20 @@ function fixture(t, accept = async () => {}) {
   return { session, signaling, acks, packets, remote };
 }
 
+test('only a preview answer can request a temporary channel and retries do not reapply it', async t => {
+  await ready();
+  const calls = [];
+  const f = fixture(t, (...args) => calls.push(args));
+  const kind = 'direct.skyAnswer';
+  const { id, key } = f.session;
+  const packets = signalPackets(id, crypto.randomUUID(), JSON.stringify({
+    id, kind, ...encryptJson(key, kind, null, id, { payload: 'temporary' }),
+  }));
+  for (const packet of [...packets, ...packets]) await f.signaling.receive(packet, f.remote);
+  assert.deepEqual(calls, [['temporary', true]]);
+  assert.equal(f.acks.length, 2);
+});
+
 test('automatic return endpoints exclude loopback, virtual interfaces, invalid numeric hosts and DNS names', () => {
   for (const host of ['192.168.1.20', '10.1.2.3', '203.0.113.7', '172.16.5.8']) assert.equal(validSignalHost(host), true);
   for (const host of ['localhost', 'example.com', '127.0.0.1', '169.254.1.2', '198.18.0.1', '198.19.1.2',

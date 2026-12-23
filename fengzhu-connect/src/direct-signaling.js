@@ -147,14 +147,14 @@ class DirectSignaling {
     this.assemblies.delete(key);
     const raw = Buffer.concat(Array.from({ length: row.total }, (_, index) => row.parts.get(index)));
     const frame = JSON.parse(raw.toString());
-    if (frame.id !== this.session.id || frame.kind !== 'direct.answer' || frame.threadId) return;
+    if (frame.id !== this.session.id || !['direct.answer', 'direct.skyAnswer'].includes(frame.kind) || frame.threadId) return;
     const payload = decryptJson(this.session.key, frame).payload;
     if (typeof payload !== 'string') return;
     const digest = crypto.createHash('sha256').update(raw).digest('hex');
     // UDP acknowledgement can be lost. Retry the identical encrypted request
     // without applying an answer twice or accepting another phone's answer.
     if (this.pending && this.pending.digest !== digest) return;
-    if (!this.pending) this.pending = { digest, promise: Promise.resolve().then(() => this.accept(payload)) };
+    if (!this.pending) this.pending = { digest, promise: Promise.resolve().then(() => this.accept(payload, frame.kind === 'direct.skyAnswer')) };
     let result;
     try { await this.pending.promise; result = { accepted: true, packet: value.packet }; }
     catch (error) { this.pending = null; result = { accepted: false, packet: value.packet, error: String(error.message).slice(0, 180) }; }

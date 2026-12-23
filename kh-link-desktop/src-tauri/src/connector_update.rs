@@ -24,7 +24,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{DEFAULT_SERVER, connector_status, now_ms, wininet_proxy_url};
+use crate::{DEFAULT_SERVER, connector_status, embedded_engine, now_ms, wininet_proxy_url};
 
 /// `releases/update-signing-public.pem` (SPKI DER, the key is the last 32 bytes).
 const UPDATE_PUBLIC_KEY: &str = "MCowBQYDK2VwAyEAooVsYkdIQc9U6n0kBXlFxxMUaFnrb1VbVs5zeHf6Lr0=";
@@ -79,31 +79,7 @@ fn newest_manifest(manifests: Vec<Value>) -> Option<Value> {
 /// The bundled connector, when this console was installed by the combined
 /// package. A source checkout or the separate connector install is not ours.
 pub fn bundled_dir() -> Option<PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.join("connector");
-    let complete = ["node.exe", "src\\cli.js", "package.json", "connector-task.ps1"]
-        .iter()
-        .all(|name| dir.join(name).is_file());
-    complete.then_some(dir)
-}
-
-/// The scheduled task must start this copy; a developer machine may keep the
-/// task on a source checkout while the console is installed.
-fn task_runs(dir: &Path) -> bool {
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-Command",
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-ScheduledTask -TaskName FengzhuAgentBridge -ErrorAction Stop).Actions | ForEach-Object { $_.Arguments }",
-    ]);
-    #[cfg(windows)]
-    command.creation_flags(NO_WINDOW);
-    let Ok(output) = command.output() else {
-        return false;
-    };
-    let cli = dir.join("src").join("cli.js").to_string_lossy().to_lowercase();
-    String::from_utf8_lossy(&output.stdout)
-        .to_lowercase()
-        .contains(&cli)
+    embedded_engine::bundled_dir()
 }
 
 fn client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
@@ -121,7 +97,19 @@ fn client_with(connect: Duration, timeout: Duration) -> Result<reqwest::blocking
     builder.build().map_err(|error| error.to_string())
 }
 
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+
 fn fetch(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+    fetch_bounded(client, url, MAX_ARCHIVE_BYTES)
+}
+
+fn fetch_bounded(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let response = client
         .get(url)
         .send()
@@ -129,10 +117,18 @@ fn fetch(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, Strin
     if !response.status().is_success() {
         return Err(format!("更新服务返回 {}", response.status().as_u16()));
     }
+    if response.content_length().is_some_and(|len| len > max_bytes) {
+        return Err("更新文件体积超出允许上限".into());
+    }
+    let mut buf = Vec::new();
     response
-        .bytes()
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| format!("下载中断：{error}"))
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("下载中断：{error}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err("更新文件体积超出允许上限".into());
+    }
+    Ok(buf)
 }
 
 /// Production serves the detached signature as raw 64 bytes; mirrors may serve
@@ -159,8 +155,8 @@ fn fetch_manifest_from(base: &str) -> Result<Value, String> {
     } else {
         client(Duration::from_secs(20))?
     };
-    let manifest = fetch(&client, &format!("{base}/update-manifest.json"))?;
-    let signature = fetch(&client, &format!("{base}/update-manifest.sig"))?;
+    let manifest = fetch_bounded(&client, &format!("{base}/update-manifest.json"), MAX_MANIFEST_BYTES)?;
+    let signature = fetch_bounded(&client, &format!("{base}/update-manifest.sig"), MAX_MANIFEST_BYTES)?;
     verify_manifest(&manifest, &signature)
 }
 
@@ -235,37 +231,173 @@ fn save_desktop_installer(dir: &Path, version: &str, bytes: &[u8]) -> Result<Pat
     Err("下载文件夹中已有太多同名安装包，请先整理后重试".into())
 }
 
-/// Download only from a verified manifest, trying the next source after a
-/// timeout or hash mismatch. Never execute the downloaded installer.
-pub fn download_desktop() -> Result<Value, String> {
-    let (manifest, _) = fetch_manifest()?;
+const MAX_DESKTOP_INSTALLER_BYTES: u64 = 200 * 1024 * 1024;
+
+/// NSIS flags supported natively by Tauri's Windows installer template:
+/// - `/P`: passive progress bar only (no Welcome/Directory/Finish clicks)
+/// - `/UPDATE`: direct in-place overwrite without running the uninstaller
+/// - `/R`: automatically relaunch `kh-link-desktop.exe` once install succeeds
+pub fn desktop_installer_args() -> &'static [&'static str] {
+    &["/P", "/UPDATE", "/R"]
+}
+
+fn desktop_update_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .map(|dir| dir.join("khLink").join("updates"))
+        .unwrap_or_else(|| std::env::temp_dir().join("khLink-updates"))
+}
+
+fn cleanup_old_desktop_installers(dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let managed = name.starts_with("khLink-Setup-")
+            && (name.ends_with(".exe") || name.ends_with(".part"));
+        if managed {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_desktop_installer_entry(manifest: &Value) -> Result<(String, Vec<String>, String, Option<u64>), String> {
     let entry = &manifest["windowsDesktop"];
     let (version, urls, sha256) = (text(entry, "version"), download_urls(entry), text(entry, "sha256"));
     desktop_installer_name(&version)?;
     if urls.is_empty() || sha256.len() != 64 || !sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("更新清单里没有有效的桌面安装包信息".into());
     }
-    const MAX_INSTALLER: u64 = 200 * 1024 * 1024;
     let expected = entry.get("sizeBytes").and_then(Value::as_u64);
-    if expected.is_some_and(|size| size == 0 || size > MAX_INSTALLER) { return Err("桌面安装包大小无效".into()); }
-    let limit = expected.unwrap_or(MAX_INSTALLER);
-    let bytes = fetch_verified_with(&urls, &sha256, "桌面安装包", |url| {
-        let http = if is_mirror(url) { client_with(Duration::from_secs(6), Duration::from_secs(60))? }
-            else { client(Duration::from_secs(300))? };
-        let response = http.get(url).send().map_err(|error| format!("无法连接更新服务：{error}"))?;
-        if !response.status().is_success() { return Err(format!("更新服务返回 {}", response.status().as_u16())); }
-        if response.content_length().is_some_and(|length| length > limit) { return Err("桌面安装包超出预期大小".into()); }
-        let mut data = Vec::new();
-        response.take(limit + 1).read_to_end(&mut data).map_err(|error| format!("下载中断：{error}"))?;
-        if data.len() as u64 > limit || expected.is_some_and(|size| data.len() as u64 != size) {
+    if expected.is_some_and(|size| size == 0 || size > MAX_DESKTOP_INSTALLER_BYTES) {
+        return Err("桌面安装包大小无效".into());
+    }
+    Ok((version, urls, sha256, expected))
+}
+
+fn download_verified_desktop_bytes<F>(
+    urls: &[String],
+    sha256: &str,
+    expected_size: Option<u64>,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let limit = expected_size.unwrap_or(MAX_DESKTOP_INSTALLER_BYTES);
+    fetch_verified_with(urls, sha256, "桌面安装包", |url| {
+        let http = if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+            reqwest::blocking::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.to_string())?
+        } else if is_mirror(url) {
+            client_with(Duration::from_secs(6), Duration::from_secs(90))?
+        } else {
+            client(Duration::from_secs(300))?
+        };
+        let mut response = http
+            .get(url)
+            .send()
+            .map_err(|error| format!("无法连接更新服务：{error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("更新服务返回 {}", response.status().as_u16()));
+        }
+        let total = expected_size.or_else(|| response.content_length());
+        if response.content_length().is_some_and(|length| length > limit) {
+            return Err("桌面安装包超出预期大小".into());
+        }
+        let mut data = Vec::with_capacity(total.unwrap_or(0).min(limit) as usize);
+        let mut buf = [0u8; 64 * 1024];
+        let mut last_reported: u64 = 0;
+        on_progress(0, total);
+        loop {
+            let read = response
+                .read(&mut buf)
+                .map_err(|error| format!("下载中断：{error}"))?;
+            if read == 0 {
+                break;
+            }
+            if (data.len() as u64).saturating_add(read as u64) > limit {
+                return Err("桌面安装包超出预期大小".into());
+            }
+            data.extend_from_slice(&buf[..read]);
+            let current = data.len() as u64;
+            if current.saturating_sub(last_reported) >= 256 * 1024
+                || total.is_some_and(|t| current >= t)
+            {
+                last_reported = current;
+                on_progress(current, total);
+            }
+        }
+        if expected_size.is_some_and(|size| data.len() as u64 != size) {
             return Err("桌面安装包大小不一致".into());
         }
         Ok(data)
-    })?;
+    })
+}
+
+/// Download only from a verified manifest, trying the next source after a
+/// timeout or hash mismatch. Never execute the downloaded installer.
+pub fn download_desktop() -> Result<Value, String> {
+    let (manifest, _) = fetch_manifest()?;
+    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest)?;
+    let bytes = download_verified_desktop_bytes(&urls, &sha256, expected, |_, _| {})?;
     let downloads = dirs::download_dir().ok_or("无法找到系统下载文件夹")?;
     let saved = save_desktop_installer(&downloads, &version, &bytes)?;
     let _ = open::that(&downloads);
     Ok(json!({ "version": version, "fileName": saved.file_name().and_then(|name| name.to_str()).unwrap_or("khLink 安装包") }))
+}
+
+/// Download a verified desktop installer from the signed update manifest and
+/// launch it in passive in-place overwrite mode (`/P /UPDATE /R`), skipping the
+/// manual wizard and uninstall prompt and automatically relaunching khLink.
+pub fn apply_desktop_with_progress<F>(mut on_progress: F) -> Result<Value, String>
+where
+    F: FnMut(&str, Option<u8>),
+{
+    if bundled_dir().is_some() {
+        if let Some(reason) = restart_blocker(&connector_status()) {
+            return Err(reason.replace("更新连接器", "更新桌面端"));
+        }
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let (manifest, _) = fetch_manifest()?;
+    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest)?;
+    if !newer(&version, current) {
+        return Ok(json!({ "started": false, "updated": false, "version": current }));
+    }
+    on_progress("downloading", Some(0));
+    let mut last_percent: Option<u8> = Some(0);
+    let bytes = download_verified_desktop_bytes(&urls, &sha256, expected, |downloaded, total| {
+        let pct = total
+            .filter(|t| *t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+        if pct != last_percent {
+            last_percent = pct;
+            on_progress("downloading", pct);
+        }
+    })?;
+    on_progress("launching", Some(100));
+    let dir = desktop_update_dir();
+    fs::create_dir_all(&dir).map_err(|error| format!("无法创建更新目录：{error}"))?;
+    let saved = save_desktop_installer(&dir, &version, &bytes)?;
+    cleanup_old_desktop_installers(&dir, &saved);
+    Command::new(&saved)
+        .args(desktop_installer_args())
+        .spawn()
+        .map_err(|error| format!("无法启动自动更新安装程序：{error}"))?;
+    Ok(json!({
+        "started": true,
+        "version": version,
+        "fileName": saved.file_name().and_then(|name| name.to_str()).unwrap_or("khLink 安装包"),
+    }))
 }
 
 /// `0.2.92` > `0.2.9`; missing parts count as zero.
@@ -354,7 +486,7 @@ pub fn check() -> Result<Value, String> {
         "url": desktop_url,
         "notes": notes_since(&manifest["windowsDesktop"], desktop),
     });
-    let Some(dir) = bundled_dir().filter(|dir| task_runs(dir)) else {
+    let Some(dir) = bundled_dir().filter(|dir| embedded_engine::owns_bundled_dir(dir)) else {
         return Ok(json!({ "bundled": false, "latest": text(connector, "version"), "notes": notes_since(connector, ""), "desktop": desktop_view }));
     };
     let installed = text(&read_package(&dir)?, "version");
@@ -367,27 +499,6 @@ pub fn check() -> Result<Value, String> {
         "notes": notes_since(connector, &installed),
         "desktop": desktop_view,
     }))
-}
-
-fn powershell_task(dir: &Path, action: &str) -> Result<(), String> {
-    let mut command = Command::new("powershell.exe");
-    command
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(dir.join("connector-task.ps1"))
-        .args(["-Action", action]);
-    #[cfg(windows)]
-    command.creation_flags(NO_WINDOW);
-    let output = command
-        .output()
-        .map_err(|error| format!("无法运行连接器任务脚本：{error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "连接器任务脚本失败（{action}）：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
 }
 
 /// The connector says when a restart would cut a running phone request.
@@ -521,13 +632,21 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
 
 pub fn apply() -> Result<Value, String> {
     let dir = bundled_dir()
-        .filter(|dir| task_runs(dir))
-        .ok_or("这台电脑的后台连接器不是 khLink 安装包里的这一份，不能在这里更新")?;
+        .filter(|dir| embedded_engine::owns_bundled_dir(dir))
+        .ok_or("这台电脑的后台引擎不是 khLink 安装包里的这一份，不能在这里热更新")?;
+    let _update_guard = embedded_engine::begin_update();
     let (manifest, _) = fetch_manifest()?;
     let entry = &manifest["windowsConnector"];
     let (version, urls, sha256) = (text(entry, "version"), download_urls(entry), text(entry, "sha256"));
     if version.is_empty() || urls.is_empty() || sha256.is_empty() {
         return Err("更新清单里没有连接器版本".into());
+    }
+    if version.contains("..")
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("更新清单里的连接器版本号格式无效".into());
     }
     let installed_package = read_package(&dir)?;
     let installed = text(&installed_package, "version");
@@ -566,37 +685,44 @@ pub fn apply() -> Result<Value, String> {
     let names = replaceable(&staged)?;
     let previous = work.join("previous");
     let _ = fs::remove_dir_all(&previous);
-    powershell_task(&dir, "stop")?;
-    if let Err(error) = swap(&dir, &staged, &previous, &names) {
+    {
+        let _engine_lock = embedded_engine::lock_engine();
+        embedded_engine::stop_bundled_engine(&dir)?;
+        if let Err(error) = swap(&dir, &staged, &previous, &names) {
+            let _ = fs::remove_dir_all(&staged);
+            let _ = embedded_engine::start_bundled_engine(&dir);
+            return Err(format!("替换后台引擎失败，已保持原版本：{error}"));
+        }
         let _ = fs::remove_dir_all(&staged);
-        let _ = powershell_task(&dir, "start");
-        return Err(format!("替换连接器失败，已保持原版本：{error}"));
-    }
-    let _ = fs::remove_dir_all(&staged);
-    if let Err(start_error) = powershell_task(&dir, "start") {
-        let _ = powershell_task(&dir, "stop");
-        restore(&dir, &previous, &names);
-        let _ = powershell_task(&dir, "start");
-        let recovered = wait_for_version(&installed, Duration::from_secs(60));
-        return Err(if recovered {
-            format!("连接器 {version} 启动失败，已恢复到 {installed}：{start_error}")
-        } else {
-            format!("连接器 {version} 启动失败，已放回 {installed}，但它也还没上线，请点“重新连接”：{start_error}")
-        });
+        if let Err(start_error) = embedded_engine::start_bundled_engine(&dir) {
+            let _ = embedded_engine::stop_bundled_engine(&dir);
+            restore(&dir, &previous, &names);
+            let _ = embedded_engine::start_bundled_engine(&dir);
+            drop(_engine_lock);
+            let recovered = wait_for_version(&installed, Duration::from_secs(60));
+            return Err(if recovered {
+                format!("后台引擎 {version} 启动失败，已恢复到 {installed}：{start_error}")
+            } else {
+                format!("后台引擎 {version} 启动失败，已放回 {installed}，但它也还没上线，请点“重新连接”：{start_error}")
+            });
+        }
     }
     if wait_for_version(&version, Duration::from_secs(60)) {
         return Ok(json!({ "updated": true, "installed": version, "previous": installed }));
     }
 
     // The new code did not come up: put the old one back and start it.
-    let _ = powershell_task(&dir, "stop");
-    restore(&dir, &previous, &names);
-    let _ = powershell_task(&dir, "start");
+    {
+        let _engine_lock = embedded_engine::lock_engine();
+        let _ = embedded_engine::stop_bundled_engine(&dir);
+        restore(&dir, &previous, &names);
+        let _ = embedded_engine::start_bundled_engine(&dir);
+    }
     let recovered = wait_for_version(&installed, Duration::from_secs(60));
     Err(if recovered {
-        format!("连接器 {version} 没有正常启动，已恢复到 {installed}")
+        format!("后台引擎 {version} 没有正常启动，已恢复到 {installed}")
     } else {
-        format!("连接器 {version} 没有正常启动，已放回 {installed}，但它也还没上线，请点“重新连接”")
+        format!("后台引擎 {version} 没有正常启动，已放回 {installed}，但它也还没上线，请点“重新连接”")
     })
 }
 
@@ -683,6 +809,64 @@ mod tests {
         fs::remove_file(saved).unwrap();
         fs::remove_file(original).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_auto_update_uses_passive_inplace_relaunch_args_and_cleans_old_installers() {
+        assert_eq!(desktop_installer_args(), &["/P", "/UPDATE", "/R"]);
+
+        let dir = std::env::temp_dir().join(format!("khlink-cleanup-test-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let old_exe = dir.join("khLink-Setup-0.2.9.exe");
+        let stale_part = dir.join("khLink-Setup-0.3.0.part");
+        let current_exe = dir.join("khLink-Setup-0.3.1.exe");
+        let unrelated = dir.join("notes.txt");
+        for path in [&old_exe, &stale_part, &current_exe, &unrelated] {
+            fs::write(path, b"x").unwrap();
+        }
+
+        cleanup_old_desktop_installers(&dir, &current_exe);
+        assert!(!old_exe.exists());
+        assert!(!stale_part.exists());
+        assert!(current_exe.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_verified_stream_download_reports_progress_and_checks_exact_size() {
+        use std::net::TcpListener;
+        let payload = b"verified desktop nsis payload bytes";
+        let sha = hex(&Sha256::digest(payload));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            stream.write_all(payload).unwrap();
+        });
+        let urls = vec![format!("http://127.0.0.1:{port}/khLink-Setup.exe")];
+        let mut marks = Vec::new();
+        let downloaded = download_verified_desktop_bytes(
+            &urls,
+            &sha,
+            Some(payload.len() as u64),
+            |seen, total| marks.push((seen, total)),
+        )
+        .unwrap();
+        assert_eq!(downloaded, payload);
+        assert!(marks.contains(&(0, Some(payload.len() as u64))));
+        assert!(marks.contains(&(payload.len() as u64, Some(payload.len() as u64))));
+        server.join().unwrap();
     }
 
     #[test]

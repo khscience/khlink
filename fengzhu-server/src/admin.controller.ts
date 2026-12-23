@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Post, UseGuards } from '@nestjs/common'
+import { BadRequestException, Body, Controller, OnModuleDestroy, Post, UseGuards } from '@nestjs/common'
 import { AdminGuard } from './admin.guard'
 import { DatabaseService } from './database.service'
 import { RelayGateway } from './relay.gateway'
@@ -9,11 +9,15 @@ import { StorageStatsCache } from './storage-stats'
 
 @Controller('v2/admin')
 @UseGuards(AdminGuard)
-export class AdminController {
+export class AdminController implements OnModuleDestroy {
   private storage?: StorageStatsCache
 
   constructor(private readonly database: DatabaseService, private readonly relay: RelayGateway, private readonly entitlement: EntitlementService,
     private readonly traffic: TrafficService) {}
+
+  onModuleDestroy(): void {
+    this.storage?.dispose()
+  }
 
   @Post('query')
   query(@Body() body: { subject?: string; query?: string; offset?: number; limit?: number; module?: string }): object {
@@ -51,9 +55,15 @@ export class AdminController {
     const account = this.database.accountBySubject(body.subject)
     if (!account && body.operation !== 'release-policy') throw new BadRequestException('Account has not used KH Link')
     if (body.operation === 'revoke-device' && (!body.deviceId || !this.database.adminDevices(account!.id).some(d => d.id === body.deviceId))) throw new BadRequestException('Device is not owned by this account')
+    const targetDevice = account && body.operation === 'revoke-device' && body.deviceId
+      ? this.database.getAccountDevice(account.id, body.deviceId)
+      : undefined
     const result = this.database.applyAdminAction(body, account?.id)
     if (account && ['ban', 'revoke-all'].includes(body.operation)) this.relay.disconnectAccount(account.id)
-    if (account && body.operation === 'revoke-device') this.relay.disconnectAccount(account.id, body.deviceId)
+    if (account && body.operation === 'revoke-device') {
+      this.relay.disconnectAccount(account.id, body.deviceId)
+      if (targetDevice?.type === 'desktop') this.relay.disconnectAccount(account.id, `${body.deviceId}.connector`)
+    }
     return result
   }
 

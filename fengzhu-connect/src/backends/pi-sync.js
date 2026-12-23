@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { writeFileAtomic } = require('../atomic-file');
 const { SendReceipts } = require('../send-receipts');
-const { publicAttachments } = require('../attachment-privacy');
+const { publicAttachments, publicQueueText } = require('../attachment-privacy');
 const { encryptJson } = require('../crypto');
 const { clip } = require('../history');
 const { PiWebClient, messageItems, readPiSessionMessages } = require('./pi-web');
@@ -106,6 +106,8 @@ const methods = {
 
   async uploadPiItems(id, items) {
     let batch = []; let bytes = 0;
+    const meta = this.piThreads?.get?.(id);
+    let prevAt = Number(meta?.createdAt) || 0;
     const flush = async () => {
       if (!batch.length) return;
       await this.putHistoryItems(id, batch);
@@ -113,7 +115,10 @@ const methods = {
     };
     for (const item of items) {
       const value = { ...item.value, ...clip(item.value.text || '', 32 * 1024) };
-      const row = { id: item.id, order: item.order, createdAt: item.at || Date.now(), ...await this.historyItemFrame(id, item.id, value) };
+      const rawAt = Number(item.at) || Number(value.createdAt) || 0;
+      const createdAt = rawAt > 0 ? rawAt : (prevAt > 0 ? prevAt + 1 : Math.max(1, Number(item.order) || 1));
+      prevAt = Math.max(prevAt, createdAt);
+      const row = { id: item.id, order: item.order, createdAt, ...await this.historyItemFrame(id, item.id, value) };
       const size = row.ciphertext.length + 200;
       if (batch.length >= UPLOAD_BATCH || (batch.length && bytes + size > UPLOAD_BATCH_BYTES)) await flush();
       batch.push(row); bytes += size;
@@ -230,6 +235,7 @@ const methods = {
     if (!contentChanged && !labelChanged && !waitingChanged && !sourceChanged && !force) return false;
     meta.waiting = waiting;
     Object.assign(meta, { cwd: session.cwd || workspace.cwd, name: session.name || '', firstMessage: session.firstMessage || '',
+      createdAt: Number(meta.createdAt) || Date.parse(session.created) || 0,
       ...(session.path ? { sessionFile: session.path } : {}),
       updatedAt: modifiedAt || Date.now(), unread, running, projectId: workspace.projectId,
       ...(status?.model ? { model: `${status.model.provider}/${status.model.id}` } : {}) });
@@ -241,7 +247,12 @@ const methods = {
       let messages = null; let start = 0;
       if (session.path) { try { messages = readPiSessionMessages(session.path); } catch (error) { if (error.code !== 'ENOENT') this.log(error); } }
       if (messages) {
-        start = meta.syncedCount ? Math.max(0, meta.syncedCount - 1) : Math.max(0, messages.length - FIRST_SYNC_MESSAGES);
+        if (meta.syncedCount && messages.length < meta.syncedCount) {
+          // Branch switch or compaction shortened the active branch; resync from the recent tail.
+          start = Math.max(0, messages.length - FIRST_SYNC_MESSAGES);
+        } else {
+          start = meta.syncedCount ? Math.max(0, meta.syncedCount - 1) : Math.max(0, messages.length - FIRST_SYNC_MESSAGES);
+        }
         messages = messages.slice(start);
       } else if (count > (meta.syncedCount || 0)) {
         const fresh = meta.syncedCount ? count - meta.syncedCount + 1 : Math.min(count, FIRST_SYNC_MESSAGES);
@@ -363,7 +374,7 @@ const methods = {
   // "排队" or typed in PI WEB). The phone lists them as waiting like Codex's and
   // Claude's; before, a queued Pi message vanished from the phone.
   piQueueItem(threadId, entry) {
-    return { id: entry.id, requestId: entry.id, threadId, text: entry.text, createdAt: entry.createdAt, state: 'desktop_queued',
+    return { id: entry.id, requestId: entry.id, threadId, text: publicQueueText(entry), createdAt: entry.createdAt, state: 'desktop_queued',
       attachments: publicAttachments(entry.attachments), origin: entry.origin || 'desktop', blocking: true, backend: 'pi' };
   },
 
@@ -638,7 +649,7 @@ const methods = {
         await this.pi.prompt(id, cwd, text, behavior, images);
         this.watchPiTurn(id);
         if (behavior === 'followUp') {
-          const entry = { id: payload.requestId || args.requestId || `pi-q-${crypto.randomUUID()}`, text: String(text || '').trim() || '图片', attachments: args.attachments || [], createdAt: Date.now(), origin: 'mobile' };
+          const entry = { id: payload.requestId || args.requestId || `pi-q-${crypto.randomUUID()}`, text: String(text || '').trim() || '图片', displayText: String(args.text || '').trim(), attachments: args.attachments || [], createdAt: Date.now(), origin: 'mobile' };
           meta.queue = [...(meta.queue || []).filter((item) => item.id !== entry.id), entry];
           this.savePiThreads();
           const item = this.piQueueItem(id, entry);

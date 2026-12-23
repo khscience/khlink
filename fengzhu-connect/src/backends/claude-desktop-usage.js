@@ -62,10 +62,10 @@ function selectUsage(history,callback,response,now=Date.now()){
 // Both Desktop and the connector call this selector with the same registered
 // profile. File paths are supplied by the guarded profile resolver; no auth file
 // is ever opened, and this reader cannot make requests or launch Claude.
-function readOfficialUsage({ historyFile, callbackFile, cacheDir, hintFile, observationsDir, org, alias }, now = Date.now()) {
+function readOfficialUsage({ historyFile, callbackFile, cacheDir, hintFile, observationsDir, org, alias }, now = Date.now(), readCache = require('./claude-usage-cache.js').readUsage) {
   const history = fromHistory(readJson(historyFile), org, now);
   const callback = fromStatusline(readJson(callbackFile), alias, now);
-  const cached = require('./claude-usage-cache.js').readUsage(cacheDir, org, hintFile, now);
+  const cached = readCache(cacheDir, org, hintFile, now);
   const response = cached ? fromStatusline({ ...cached, profile: alias, source: 'official-statusline' }, alias, now) : null;
   if (response) {
     response.source = 'official-desktop-cached-response';

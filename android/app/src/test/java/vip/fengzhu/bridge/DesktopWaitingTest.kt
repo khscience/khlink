@@ -35,6 +35,17 @@ class DesktopWaitingTest {
     }
 
     @Test
+    fun onlyClaudePresetSingleChoicesSubmitOnTap() {
+        val question = WaitingQuestion("哪个？", options = listOf(WaitingOption("A"), WaitingOption("B")))
+        val waiting = DesktopWaiting("question", "AskUserQuestion", "ask", questions = listOf(question))
+        assertTrue(waiting.submitOnOptionTap("claude", false))
+        assertFalse(waiting.submitOnOptionTap("claude", true))
+        assertFalse(waiting.submitOnOptionTap("antigravity", false))
+        assertFalse(waiting.copy(questions = listOf(question, question.copy(multiSelect = true))).submitOnOptionTap("claude", false))
+        assertFalse(waiting.copy(requestId = "").submitOnOptionTap("claude", false))
+    }
+
+    @Test
     fun aSingleChoiceTakesExactlyOneAnswerAndAMultiSelectAtLeastOne() {
         val single = WaitingQuestion("哪个？", options = listOf(WaitingOption("A"), WaitingOption("B")))
         val multi = single.copy(multiSelect = true)

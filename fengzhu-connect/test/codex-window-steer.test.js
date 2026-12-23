@@ -21,6 +21,7 @@ function fixture(steerResult) {
   self.calls = [];
   self.codex = { request: async (method, params) => {
     self.calls.push(method);
+    if (method === 'thread/queue/delete') return { deleted: true };
     if (method === 'thread/queue/add') return { queuedSubmission: { id: 'q-2', clientUserMessageId: params.clientUserMessageId } };
     return {};
   } };
@@ -39,6 +40,35 @@ test('a steer leaves the protocol queue and goes into the running turn through t
   assert.match(self.steered[0].text, /^再短一点/);
   assert.equal(self.followups.get('m1').state, 'started');
   assert.ok(self.events.some((e) => e.kind === 'steer.accepted'));
+});
+
+test('switching to background during ticket withdrawal keeps the same message without touching the window', async () => {
+  const self = fixture();
+  let mode = 'foreground';
+  self.workbenchApi = { effectiveDriverMode: () => mode };
+  self.codex.request = async method => {
+    assert.equal(method, 'thread/queue/delete');
+    mode = 'background';
+    return { deleted: true };
+  };
+  const result = await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+  assert.equal(result.deferred, true);
+  assert.deepEqual(self.steered, []);
+  assert.equal(self.followups.items.length, 1);
+  const item = self.followups.get('m1');
+  assert.deepEqual([item.requestId, item.threadId, item.state, item.queueTransport, item.driverMode],
+    ['m1', 'thread-05', 'pending', null, 'background']);
+});
+
+test('a negative or missing queue withdrawal receipt never resubmits the message', async () => {
+  for (const reply of [{ deleted: false }, {}, null]) {
+    const self = fixture();
+    self.codex.request = async method => { assert.equal(method, 'thread/queue/delete'); return reply; };
+    const result = await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+    assert.equal(result.uncertain, true);
+    assert.equal(self.followups.get('m1').state, 'uncertain');
+    assert.deepEqual(self.steered, []);
+  }
 });
 
 test('a window that cannot take it puts the message back in the protocol queue, never sending it twice', async () => {
@@ -424,4 +454,67 @@ test('Windows reads the delivery receipt again immediately before the submit cli
     assert.equal(checks, 2);
     assert.equal(result.code, expected);
   }
+});
+
+// Mac: the window finds a task by its sidebar title, so a task whose title
+// another active task shares never goes through it (2026-11-28: a reply went
+// into an older "你好"). It starts by thread id in the background instead.
+test('Mac: a task sharing its title with another starts by thread id, not through the window', async () => {
+  const { MacCodexDesktopSteer } = require('../src/mac-codex-desktop-steer');
+  const self = fixture({ code: 'sent', delivery: 'confirmed' });
+  const steer = new MacCodexDesktopSteer(() => ({ call: async () => assert.fail('the window is not used') }));
+  self.codexDesktopSteer = steer;
+  self.codexTitleShared = () => true;
+  const started = [];
+  self.executeQueuedBackgroundTurn = async (item) => { started.push(item); };
+  const result = await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+  assert.equal(result.accepted, true);
+  assert.deepEqual(self.calls, ['thread/queue/delete']);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].threadId, 'thread-05');
+  assert.equal(self.followups.get('m1').state, 'started');
+  assert.ok(self.events.some((e) => e.kind === 'followup.started'));
+});
+
+test('Mac: a same-title task still running goes back to the queue and is tried again', async () => {
+  const { MacCodexDesktopSteer } = require('../src/mac-codex-desktop-steer');
+  const self = fixture({ code: 'sent', delivery: 'confirmed' });
+  self.codexDesktopSteer = new MacCodexDesktopSteer(() => ({ call: async () => assert.fail('the window is not used') }));
+  self.codexTitleShared = () => true;
+  self.executeQueuedBackgroundTurn = async () => { const e = new Error('Codex Desktop holds this thread'); e.delivery = 'not_sent'; throw e; };
+  const result = await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+  assert.equal(result.deferred, true);
+  assert.deepEqual(self.calls, ['thread/queue/delete', 'thread/queue/add']);
+  const item = self.followups.get('m1');
+  assert.equal(item.state, 'desktop_queued');
+  assert.equal(item.codexQueueId, 'q-2');
+  assert.ok(item.steerRetryAt > Date.now());
+  assert.match(item.reason, /同名任务/);
+});
+
+// Windows: the window can open a task by id, so a shared title still goes
+// through the window, which is told to open it by id instead of trusting the title.
+test('Windows: a task sharing its title still goes through the window, opened by id', async () => {
+  const self = fixture({ code: 'steer_accepted', delivery: 'confirmed' });
+  self.codexTitleShared = () => true;
+  const result = await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+  assert.equal(result.accepted, true);
+  assert.equal(self.steered[0].sharedTitle, true);
+});
+
+test('a unique title does not ask the window to reopen the task', async () => {
+  const self = fixture({ code: 'steer_accepted', delivery: 'confirmed' });
+  self.codexTitleShared = () => false;
+  await self.steerFollowup('m1', 'phone', 'thread-05', { retainReceipt: true });
+  assert.equal(self.steered[0].sharedTitle, false);
+});
+
+test('the Windows script is told about a shared title', async () => {
+  const { CodexDesktopSteer } = require('../src/codex-desktop-steer');
+  const calls = [];
+  const steer = new CodexDesktopSteer({ execFileFn: (cmd, args, opts, cb) => { calls.push(args); cb(null, '{"ok":true,"code":"sent","delivery":"confirmed"}\n'); return {}; } });
+  await steer.steer({ threadId: '01a220e5-90d1-7a93-8cbe-d15e209072be', title: '你好', text: 'hi', mode: 'queue', sharedTitle: true });
+  await steer.steer({ threadId: '01a220e5-90d1-7a93-8cbe-d15e209072be', title: '你好', text: 'hi', mode: 'queue' });
+  assert.ok(calls[0].includes('-SharedTitle'));
+  assert.ok(!calls[1].includes('-SharedTitle'));
 });

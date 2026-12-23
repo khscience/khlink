@@ -257,6 +257,46 @@ test('claude.exe is looked up again before each start (the desktop app updates i
 
 test('the command line saying it is not logged in reaches the phone as what to do, in Chinese', () => {
   const { cliErrorText } = require('../src/backends/claude-backend');
-  assert.match(cliErrorText('Not logged in · Please run /login'), /打开 Claude 桌面版/);
+  const message = cliErrorText('Not logged in · Please run /login');
+  assert.match(message, /命令行尚未登录/);
+  assert.match(message, /打开 Claude 桌面版/);
+  assert.doesNotMatch(message, /桌面版没有打开/);
   assert.equal(cliErrorText('API Error: 529 overloaded'), 'API Error: 529 overloaded');
+});
+
+
+test('workbench checks the selected CLI in its working folder and only rejects a confirmed signed-out first-party session', async () => {
+  const signedOut = JSON.stringify({ loggedIn: false, apiProvider: 'firstParty', authMethod: 'none' });
+  const replies = [
+    [{ code: 1 }, signedOut],
+    [null, JSON.stringify({ loggedIn: true })],
+    [{ code: 1 }, JSON.stringify({ loggedIn: false, apiProvider: 'bedrock', authMethod: 'none' })],
+    [{ code: 1 }, 'unknown option'],
+    [{ code: 'ETIMEDOUT' }, signedOut],
+  ];
+  let probes = 0;
+  const { be } = backend({ execFileFn: (bin, argv, opts, done) => {
+    assert.equal(bin, 'bundle/claude');
+    assert.deepEqual(argv, ['auth', 'status', '--json']);
+    assert.equal(opts.cwd, 'fixture/work');
+    assert.equal(Object.keys(opts.env).some(k => /^(claude|anthropic)/i.test(k)), false);
+    done(...replies[probes++]);
+  } });
+  be.resolveBin = () => ({ bin: 'bundle/claude' });
+  await assert.rejects(be.checkWorkbenchLogin(null, 'fixture/work'), { code: 'CLAUDE_CLI_SIGNED_OUT', delivery: 'not_sent' });
+  for (let i = 1; i < replies.length; i++) await be.checkWorkbenchLogin(null, 'fixture/work');
+  be.sessions.set('live', { alive: () => true, status: 'running' });
+  await be.checkWorkbenchLogin('live', 'fixture/work');
+  assert.equal(probes, replies.length);
+});
+
+test('a signed-out workbench creation fails before creating any Claude thread', async () => {
+  const { Connector } = require('../src/connector');
+  const signedOut = Object.assign(new Error('sign in'), { delivery: 'not_sent' });
+  const host = { config: { workspace: 'fixture/work' }, claude: {
+    checkWorkbenchLogin: async (id, cwd) => { assert.equal(cwd, 'fixture/work'); throw signedOut; },
+    newThread: () => assert.fail('unexpected creation'),
+  } };
+  await assert.rejects(Connector.prototype.executeClaudeCommand.call(host, 'thread.newWithTurn',
+    { _workbench: true, driverMode: 'background', text: 'test' }), err => err === signedOut);
 });

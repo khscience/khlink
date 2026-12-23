@@ -29,6 +29,9 @@ param(
   # would read as a parameter name). Send writes nothing until the header shows it.
   [string]$TitleB64 = '',
   [ValidateSet('send', 'interrupt', 'open', 'permission')][string]$Mode = 'send',
+  # The phone user confirmed clearing a draft left in this session's composer.
+  [switch]$ReplaceDraft,
+  [switch]$MinimizeAfter,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -38,6 +41,8 @@ if (-not (Initialize-KhClaudeDesktopNative)) {
   exit 0
 }
 . (Join-Path $PSScriptRoot 'claude-desktop-navigation.ps1')
+$logPathHelper = Join-Path $PSScriptRoot 'claude-desktop-log-path.ps1'
+if (Test-Path -LiteralPath $logPathHelper -PathType Leaf) { . $logPathHelper }
 function Out-Result($ok, $reason) { [Console]::Out.WriteLine((@{ ok = $ok; reason = $reason } | ConvertTo-Json -Compress)); exit 0 }
 function Trace-Navigation($stage) {
   try { Add-Content -LiteralPath (Join-Path $env:TEMP 'khlink-claude-navigation.log') -Encoding UTF8 -Value ('{0:yyyy-MM-dd HH:mm:ss} stage={1}' -f (Get-Date), $stage) } catch { }
@@ -100,18 +105,44 @@ function Invoke-Button($name) {
   if (-not $b -or -not $b.Current.IsEnabled) { return $false }
   try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return $true } catch { return $false }
 }
-# The title of the session the window shows: its header has a button named
-# "<title>, rename session". Null while that button is not on screen.
+function Invoke-AnyButton($names) {
+  foreach ($name in $names) {
+    if (Invoke-Button $name) { return $true }
+  }
+  return $false
+}
+# The title of the session the window shows (legacy rename button or new joint
+# header trigger). Null while neither header button is on screen.
 function Get-SessionIdentity {
   $proc = Get-ClaudeWindow
   if (-not $proc) { return $null }
   $win = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
-  $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-  foreach ($b in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
-    $n = [string]$b.Current.Name
-    if ($n.EndsWith(', rename session')) { return $n.Substring(0, $n.Length - ', rename session'.Length) }
-  }
-  return $null
+  return (Get-KhHeaderSessionTitle $win)
+}
+# Fast identity check: verifies Claude Desktop's authoritative main.log focused
+# session ID first (exact 128-bit UUID, unaffected by stale Chromium SPA
+# RootWebArea URLs), then RootWebArea URL, falling back to the header title.
+function Test-TargetSessionShown([string]$expectedTitle) {
+  $proc = Get-ClaudeWindow
+  if (-not $proc) { return $false }
+  $win = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+  $logId = Get-KhMainLogFocusedSession
+  if ($logId -and $logId -cne $SessionId) { return $false }
+  $url = if ($logId -ceq $SessionId) { '' } else { [string](Get-KhVisibleCodeUrl $win) }
+  $urlId = Get-KhSessionIdFromUrl $url
+  if (-not $logId -and $urlId -and $urlId -cne $SessionId) { return $false }
+  $title = if ($logId -ceq $SessionId -or $urlId -ceq $SessionId) { $null } else { Get-KhHeaderSessionTitle $win }
+  return (Test-KhSessionIdentity $url $SessionId $title $expectedTitle $logId)
+}
+function Get-SessionMarker {
+  $logId = Get-KhMainLogFocusedSession
+  if ($logId) { return $logId }
+  $proc = Get-ClaudeWindow
+  if (-not $proc) { return $null }
+  $win = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+  $urlId = Get-KhSessionIdFromUrl ([string](Get-KhVisibleCodeUrl $win))
+  if ($urlId) { return $urlId }
+  return (Get-KhHeaderSessionTitle $win)
 }
 # Right after a session opens, the composer can drop the first SetValue
 # entirely (seen on a long session, 2026-11-11: the composer stayed empty for
@@ -156,7 +187,10 @@ function Finish($ok, $reason) {
     if ($RestoreId -and $RestoreId -ne $SessionId) { Start-Sleep -Milliseconds 400; Start-Process "claude://claude.ai/epitaxy/$RestoreId" }
     # The switch-back deep link re-activates the window asynchronously; minimise
     # only after it has landed (and once more in case it lands late).
-    if ($wasMinimized) { foreach ($wait in 1500, 1200) { Start-Sleep -Milliseconds $wait; $p = Get-ClaudeWindow; if ($p -and -not [KhClaudeNative]::IsIconic($p.MainWindowHandle)) { [KhClaudeNative]::ShowWindow($p.MainWindowHandle, 6) | Out-Null } } }  # SW_MINIMIZE
+    if ($wasMinimized -or $MinimizeAfter) {
+      $waits = if ($RestoreId -and $RestoreId -ne $SessionId) { @(1200, 900) } else { @(250, 600) }
+      foreach ($wait in $waits) { Start-Sleep -Milliseconds $wait; $p = Get-ClaudeWindow; if ($p -and -not [KhClaudeNative]::IsIconic($p.MainWindowHandle)) { [KhClaudeNative]::ShowWindow($p.MainWindowHandle, 6) | Out-Null } }
+    }  # SW_MINIMIZE
   }
   Out-Result $ok $reason
 }
@@ -164,7 +198,7 @@ function Finish($ok, $reason) {
 # Open the target session in the desktop window. A permission change first notes
 # the session shown now: the window must have moved on from it before its mode
 # menu is read.
-$shownBefore = if ($Mode -eq 'permission') { Get-SessionIdentity } else { $null }
+$shownBefore = if ($Mode -eq 'permission') { Get-SessionMarker } else { $null }
 Start-Process "claude://claude.ai/epitaxy/$SessionId"
 $composer = $null
 for ($i = 0; $i -lt 40 -and -not $composer; $i++) { Start-Sleep -Milliseconds 250; $composer = Get-Composer }
@@ -184,26 +218,34 @@ if ($Mode -eq 'send') {
   $norm = { param($t) ([string]$t -replace '\s+', ' ').Trim() }
   $want = ''
   if ($TitleB64) { try { $want = & $norm ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TitleB64))) } catch { $want = '' } }
-  $shown = $null
-  # Without a title nothing proves which page is up: a deep link to a session
-  # the app cannot open lands on whichever page it likes, some of them another
-  # session's.
-  for ($i = 0; $want -and $i -lt 24 -and -not $shown; $i++) {
-    $now = Get-SessionIdentity
-    if ($now -and (& $norm $now) -eq $want) { $shown = $now } else { Start-Sleep -Milliseconds 250 }
+  $shown = $false
+  # Verify either the rendered document's exact session UUID or (when the URL is
+  # unavailable) the session header title before typing anything.
+  for ($i = 0; $i -lt 24 -and -not $shown; $i++) {
+    if (Test-TargetSessionShown $want) { $shown = $true } else { Start-Sleep -Milliseconds 250 }
   }
   # The desktop can get into a state where links opened with Start-Process no
   # longer move the page while the same link opened by Explorer still does
   # (seen 2026-11-11, for every session, until a link came through Explorer).
   # Send the link once more that way before falling back to the sidebar.
-  if (-not $shown -and $want) {
-    Trace-Navigation 'explorer-link'
+  if (-not $shown) {
+    $diagLog = 'none'
+    $diagUrl = 'none'
+    try {
+      $lid = Get-KhMainLogFocusedSession
+      if ($lid) { $diagLog = if ($lid -ceq $SessionId) { 'match' } else { 'other' } }
+      $dp = Get-ClaudeWindow
+      if ($dp) {
+        $uid = Get-KhSessionIdFromUrl ([string](Get-KhVisibleCodeUrl ([System.Windows.Automation.AutomationElement]::FromHandle($dp.MainWindowHandle))))
+        if ($uid) { $diagUrl = if ($uid -ceq $SessionId) { 'match' } else { 'other' } }
+      }
+    } catch { }
+    Trace-Navigation ("explorer-link-log-$diagLog-url-$diagUrl")
     try { Start-Process -FilePath 'explorer.exe' -ArgumentList "claude://claude.ai/epitaxy/$SessionId" } catch { }
     # 4 s: the whole script must stay well inside the connector's 45 s limit.
     for ($i = 0; $i -lt 16 -and -not $shown; $i++) {
       Start-Sleep -Milliseconds 250
-      $now = Get-SessionIdentity
-      if ($now -and (& $norm $now) -eq $want) { $shown = $now }
+      if (Test-TargetSessionShown $want) { $shown = $true }
     }
     if ($shown) { Trace-Navigation 'explorer-link-shown' }
   }
@@ -220,16 +262,17 @@ if ($Mode -eq 'send') {
       if ($win -and (Invoke-KhUniqueSidebarSession $win $want)) {
         Trace-Navigation 'sidebar-invoked'
         $stage = 'verify'
-        $seenUrl = $false
+        $seenId = $false
         for ($i = 0; $i -lt 32 -and -not $shown; $i++) {
           Start-Sleep -Milliseconds 250
-          $now = Get-SessionIdentity
-          $url = Get-KhVisibleCodeUrl $win
-          if ($url) { $seenUrl = $true }
-          if (Test-KhSidebarIdentity $url $SessionId $now $want) { $shown = $now }
+          $logId = Get-KhMainLogFocusedSession
+          $url = if ($logId -ceq $SessionId) { '' } else { [string](Get-KhVisibleCodeUrl $win) }
+          if ($logId -or $url) { $seenId = $true }
+          $now = if ($logId -ceq $SessionId -or (Get-KhSessionIdFromUrl $url) -ceq $SessionId) { $null } else { Get-SessionIdentity }
+          if (Test-KhSidebarIdentity $url $SessionId $now $want $logId) { $shown = $true }
         }
         if ($shown) { Trace-Navigation 'identity-verified' }
-        elseif ($seenUrl) { Trace-Navigation 'identity-mismatch' }
+        elseif ($seenId) { Trace-Navigation 'identity-mismatch' }
         else { Trace-Navigation 'document-url-unavailable' }
       }
     } catch {
@@ -256,7 +299,7 @@ if ($Mode -eq 'permission') {
   while (-not $settled -and ((Get-Date) - $since).TotalSeconds -lt 8) {
     Start-Sleep -Milliseconds 300
     if (-not (Get-Composer)) { continue }
-    $shownNow = Get-SessionIdentity
+    $shownNow = Get-SessionMarker
     if ($shownNow -and $shownNow -ne $shownBefore) { $settled = $true }
     elseif (((Get-Date) - $since).TotalMilliseconds -ge 3000) { $settled = $true }
   }
@@ -341,7 +384,7 @@ if ($Mode -eq 'permission') {
 
 if ($Mode -eq 'interrupt') {
   if ($DryRun) { Finish $true 'dry_run' }
-  if (Invoke-Button 'Stop') { Start-Sleep -Milliseconds 400; Finish $true $null }
+  if (Invoke-AnyButton @('Stop response', 'Stop')) { Start-Sleep -Milliseconds 400; Finish $true $null }
   if (-not (Focus-Composer $composer)) { Finish $false 'window_not_foreground' }
   [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
   Start-Sleep -Milliseconds 400
@@ -349,6 +392,14 @@ if ($Mode -eq 'interrupt') {
 }
 
 $draft = (Get-ComposerText $composer).Trim()
+if ($draft -and $ReplaceDraft -and -not $DryRun) {
+  # Clear through UI Automation, then make sure nothing of it is left.
+  Set-ComposerText '' | Out-Null
+  $left = $null
+  for ($i = 0; $i -lt 5; $i++) { $c = Get-Composer; if ($c) { $left = (Get-ComposerText $c).Trim() }; if (-not $left) { break }; Start-Sleep -Milliseconds 200 }
+  if ($left) { Finish $false 'desktop_draft_present' }
+  $draft = ''
+}
 if ($draft) { Finish $false 'desktop_draft_present' }
 if ($DryRun) { Finish $true 'dry_run' }
 
@@ -380,12 +431,31 @@ if ($images.Count -gt 0) {
   }
 }
 Start-Sleep -Milliseconds 200
-if (-not (Invoke-Button 'Send')) {
+if (-not (Invoke-AnyButton @('Send message', 'Send'))) {
   # No Send button found: fall back to Enter, only with the composer focused.
   if (-not (Focus-Composer (Get-Composer))) { if (-not $images.Count) { Set-ComposerText '' | Out-Null }; Finish $false 'window_not_foreground' }
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 }
 Start-Sleep -Milliseconds 700
 $left = (Get-ComposerText (Get-Composer)).Trim()
-if ($left) { Finish $false 'not_sent' }
+# A session idle for 30 minutes is asleep: the desktop ignores the first Send
+# until opening it has woken the session (2026-12-20, every first message to an
+# overnight session stayed in the composer as "not_sent"). Click again while the
+# composer still holds exactly this message, never anything typed meanwhile.
+$normSent = { param($t) ([string]$t -replace "`r", '' -replace '\s+', ' ').Trim() }
+$ours = { param($t) $images.Count -eq 0 -and $text.Trim() -and (& $normSent $t) -eq (& $normSent $text) }
+for ($wake = 0; $left -and $wake -lt 4 -and (& $ours $left); $wake++) {
+  Start-Sleep -Milliseconds 1200
+  $left = (Get-ComposerText (Get-Composer)).Trim()
+  if (-not $left) { break }
+  if (-not (Invoke-AnyButton @('Send message', 'Send'))) { break }
+  Start-Sleep -Milliseconds 700
+  $left = (Get-ComposerText (Get-Composer)).Trim()
+}
+if ($left) {
+  # Not sent: take this message back out, so it is not read as a desktop draft
+  # that blocks every later message to the session ("desktop_draft_present").
+  if (& $ours $left) { Set-ComposerText '' | Out-Null }
+  Finish $false 'not_sent'
+}
 Finish $true $null

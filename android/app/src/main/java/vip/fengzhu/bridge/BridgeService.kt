@@ -26,13 +26,15 @@ class BridgeService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(NotificationChannel(CHANNEL_CONNECTION, "连接状态", NotificationManager.IMPORTANCE_LOW))
-            KhVibration.createEventChannel(this, manager)
         }
         // The ongoing notification a foreground service must show: one steady
         // line, changed only to say the computer is offline and back (silently).
         // Promote first: initializing the repository, database and keystore can
         // otherwise exceed Android's foreground-service startup deadline.
         promoteForeground(if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0)
+        // Migrating task alert preferences needs additional system calls.
+        // Only the connection channel is required for the foreground notice.
+        KhVibration.createEventChannel(this, manager)
         ensureForeground()
         var shownConnection = "khLink" to CONNECTED_NOTICE
         repository.notificationSink = sink@{ title, text, approval ->
@@ -89,13 +91,34 @@ class BridgeService : Service() {
         repository.resumeConnection()
         serviceScope.launch {
             while (isActive) {
+                delay(30_000)
+                runCatching { repository.recoverBackgroundConnection() }
+                    .onFailure { android.util.Log.w("FengzhuBridge", "background reconnect deferred", it) }
+            }
+        }
+        serviceScope.launch {
+            var lastNotifiedUpdate: Pair<Int, Boolean>? = null
+            while (isActive) {
                 runCatching { if (repository.directMode()) null else repository.checkForUpdate() }.getOrNull()?.let { update ->
-                    // Downloaded ahead when 后台下载更新 is on: the
-                    // notification then only asks to install it. A stopped
-                    // service cancels here instead of posting a notice.
-                    val ready = repository.prepareUpdateInBackground(update)
-                    manager.notify(1201, if (ready) notification("新版本 ${update.versionName} 已下载", "点按打开 khLink 安装", false, CHANNEL_EVENTS)
-                        else notification("发现新版本 ${update.versionName}", update.notes.firstOrNull() ?: "点按打开 khLink 下载更新", false, CHANNEL_EVENTS))
+                    if (repository.autoDownloadUpdates.value) {
+                        // Auto-download enabled: download silently in the background
+                        // and notify only once the verified APK is ready to install.
+                        val ready = repository.prepareUpdateInBackground(update)
+                        val key = update.versionCode to true
+                        if (ready && lastNotifiedUpdate != key) {
+                            lastNotifiedUpdate = key
+                            val summary = update.noteGroups.firstOrNull()?.notes?.firstOrNull()
+                                ?: update.notes.firstOrNull()
+                                ?: "点按查看更新内容并安装"
+                            manager.notify(1201, notification("新版本 ${update.versionName} 已就绪，可安装", summary, false, CHANNEL_EVENTS))
+                        }
+                    } else {
+                        val key = update.versionCode to false
+                        if (lastNotifiedUpdate != key) {
+                            lastNotifiedUpdate = key
+                            manager.notify(1201, notification("发现新版本 ${update.versionName}", update.notes.firstOrNull() ?: "点按打开 khLink 下载更新", false, CHANNEL_EVENTS))
+                        }
+                    }
                 }
                 delay(6 * 60 * 60 * 1000L)
             }
@@ -108,7 +131,10 @@ class BridgeService : Service() {
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
+        repository.notificationSink = null
         repository.computerLockNotificationSink = null
+        repository.threadNotificationSink = null
+        repository.codexQuestionNotificationSink = null
         serviceScope.cancel()
         super.onDestroy()
     }

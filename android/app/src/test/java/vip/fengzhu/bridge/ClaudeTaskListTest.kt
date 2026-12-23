@@ -11,8 +11,23 @@ class ClaudeTaskListTest {
         val list = parseClaudeTaskList(JSONObject("""{"steps":[{"content":"看公园","status":"completed"},{"content":"定路线","status":"in_progress"},{"content":"","status":"pending"},{"content":"查天气","status":"odd"}]}"""))!!
         assertEquals(listOf("看公园", "定路线", "查天气"), list.steps.map { it.content })
         assertEquals("pending", list.steps.last().status)
-        assertEquals(1, list.done); assertEquals("定路线", list.current?.content); assertFalse(list.finished)
+        assertEquals(1, list.done); assertEquals("定路线", list.current?.content); assertEquals(2, list.currentNumber); assertFalse(list.finished); assertFalse(list.hasFailed)
         assertNull(parseClaudeTaskList(JSONObject("""{"steps":[]}""")))
+    }
+
+    @Test fun antigravityStatusesDoneSkippedAndFailedAreRecognized() {
+        val running = parseClaudeTaskList(JSONObject("""{"steps":[{"title":"检查环境","status":"done"},{"content":"修改代码","status":"in_progress"},{"content":"跳过旧步骤","status":"skipped"},{"content":"跑测试","status":"failed"}]}"""))!!
+        assertEquals(listOf("completed", "in_progress", "skipped", "failed"), running.steps.map { it.status })
+        assertEquals(1, running.done)
+        assertEquals(2, running.currentNumber)
+        assertEquals("修改代码", running.current?.content)
+        assertTrue(running.hasFailed)
+        assertFalse(running.finished)
+
+        val doneWithSkipped = parseClaudeTaskList(JSONObject("""{"steps":[{"content":"一步","status":"done"},{"content":"二步","status":"skipped"}]}"""))!!
+        assertTrue(doneWithSkipped.finished)
+        assertFalse(doneWithSkipped.hasFailed)
+        assertNull(doneWithSkipped.currentNumber)
     }
 
     @Test fun theCardMovesToTheEndOfItsTurnAboveTheNextStepBox() {

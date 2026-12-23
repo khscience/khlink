@@ -21,8 +21,8 @@ android {
         applicationId = "vip.fengzhu.bridge"
         minSdk = 24
         targetSdk = 36
-        versionCode = 365
-        versionName = "0.1.364"
+        versionCode = 501
+        versionName = "0.4.31"
         // The production phone is arm64-v8a.  WebRTC ships four native
         // architectures in its universal AAR; keeping only the device ABI
         // avoids putting unused x86/32-bit libraries in the release APK.
@@ -69,6 +69,16 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     packaging { resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/LICENSE*") }
 }
+
+// Both clients ship the same workbench renderer, forms and interaction logic.
+val sharedWorkbench = tasks.register<Sync>("bundleWorkbenchAssets") {
+    from(rootProject.file("../kh-link-desktop/src")) {
+        include("workbench.js", "workbench-md.js", "workbench.css", "collab-manager.js", "collab-manager.css", "styles.css", "vendor/markdown-it*", "brand/agent_*.png")
+    }
+    into(layout.buildDirectory.dir("generated/workbenchAssets/workbench"))
+}
+android.sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/workbenchAssets").get().asFile)
+tasks.named("preBuild").configure { dependsOn(sharedWorkbench) }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2026.05.01")

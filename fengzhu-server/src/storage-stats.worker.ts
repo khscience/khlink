@@ -6,6 +6,7 @@ import Database from 'better-sqlite3'
 import { measureStorage } from './storage-stats'
 
 const db = new Database(workerData.path as string, { readonly: true, fileMustExist: true })
+db.pragma('busy_timeout = 15000')
 try {
   parentPort!.postMessage({ ok: true, value: measureStorage(db) })
 } catch (error) {

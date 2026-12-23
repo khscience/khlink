@@ -57,3 +57,30 @@ test('the supervisor starts only the Codex host script for the connector, and th
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('stopping the supervisor stops its connector; one that ignores the stop is killed', async () => {
+  const { EventEmitter } = require('node:events');
+  for (const ignore of [false, true]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-supervisor-stop-'));
+    const signals = new EventEmitter();
+    let exitCode = null; const logs = [];
+    const prev = process.env.IGNORE_TERM;
+    if (ignore) process.env.IGNORE_TERM = '1'; else delete process.env.IGNORE_TERM;
+    const sup = runSupervised({ dataDir: dir, argv: [WORKER, dir], log: (l) => logs.push(l), pollMs: 30, stopMs: 600, signals, exit: (code) => { exitCode = code; } });
+    if (prev === undefined) delete process.env.IGNORE_TERM; else process.env.IGNORE_TERM = prev;
+    assert.ok(await until(() => lines(path.join(dir, 'pids.txt')).length === 1));
+    if (ignore) await new Promise((r) => setTimeout(r, 300)); // let it install its handler
+    const child = sup.worker;
+    signals.emit('SIGTERM');
+    signals.emit('SIGTERM'); // a second signal changes nothing
+    assert.ok(await until(() => exitCode !== null, 5000), 'the supervisor left');
+    assert.equal(exitCode, 0);
+    assert.ok(child.exitCode !== null || child.signalCode !== null, 'no connector left behind');
+    if (ignore && process.platform !== 'win32') assert.ok(logs.some((l) => /did not stop in time/.test(l)), logs.join('\n'));
+    // Asked over IPC, a connector stops by itself (no kill, whatever it runs).
+    if (!ignore) assert.ok(!logs.some((l) => /did not stop in time/.test(l)), logs.join('\n'));
+    sup.stop();
+    assert.equal(signals.listenerCount('SIGTERM'), 0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -49,6 +49,7 @@ data class KhPalette(
     val selectedGreen: Color,
     val selectedGreenInk: Color,
     // Running turn
+    val runningDot: Color,
     val runningContainer: Color,
     val runningBorder: Color,
     val runningInk: Color,
@@ -115,7 +116,6 @@ data class KhLinkSkin(
     /** No cards: flat list rows and a document-like conversation, without the Codex rail. */
     val flatLayout: Boolean = false,
     /** Warm, spacious workspace inspired by the approved phone mockups. */
-    val studioLayout: Boolean = false,
 ) {
     val colors: ColorScheme = lightColorScheme(
         primary = palette.accent,
@@ -138,7 +138,7 @@ data class KhLinkSkin(
 }
 
 object KhLinkSkinCatalog {
-    private val shapes = Shapes(
+    private val codexShapes = Shapes(
         extraSmall = RoundedCornerShape(6.dp),
         small = RoundedCornerShape(10.dp),
         medium = RoundedCornerShape(14.dp),
@@ -169,6 +169,7 @@ object KhLinkSkinCatalog {
         selectedMuted = Color(0xFFEAE4ED),
         selectedGreen = Color(0xFFDCEFE5),
         selectedGreenInk = Color(0xFF2E7654),
+        runningDot = Color(0xFFD97706),
         runningContainer = Color(0xFFFEF9EE),
         runningBorder = Color(0xFFFDE68A),
         runningInk = Color(0xFFB45309),
@@ -264,6 +265,7 @@ object KhLinkSkinCatalog {
         ink = Color(0xFF191919),
         accent = Color(0xFF07C160),
         warm = Color(0xFFFA9D3B),
+        runningDot = Color(0xFFFA9D3B),
         info = Color(0xFF576B95),
         paper = Color(0xFFEDEDED),
         surface = Color(0xFFFFFFFF),
@@ -327,6 +329,7 @@ object KhLinkSkinCatalog {
         ink = Color(0xFF1C2025),
         accent = Color(0xFF326A9B),
         warm = Color(0xFFF59E0B),
+        runningDot = Color(0xFFF59E0B),
         info = Color(0xFF326A9B),
         paper = Color(0xFFFCFCFB),
         surface = Color(0xFFFCFCFB),
@@ -364,84 +367,61 @@ object KhLinkSkinCatalog {
         labelSmall = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 11.sp, lineHeight = 16.sp),
     )
 
-    val sand = KhLinkSkin(
-        id = "sand",
-        name = "默认主题",
-        description = "暖白底色，蓝灰与琥珀点缀",
-        palette = sandPalette,
-        shapes = shapes,
+    val minimal = KhLinkSkin(
+        id = "minimal",
+        name = "极简主题",
+        description = "黑白灰，平铺的列表和文档式对话",
+        palette = minimalPalette,
+        shapes = Shapes(extraSmall = RoundedCornerShape(2.dp), small = RoundedCornerShape(4.dp),
+            medium = RoundedCornerShape(8.dp), large = RoundedCornerShape(10.dp), extraLarge = RoundedCornerShape(12.dp)),
         typography = Typography(),
         messageRadius = 16.dp,
         contentHorizontalPadding = 16.dp,
-    )
-
-    val minimal = sand.copy(
-        id = "minimal",
-        name = "极简主题",
-        description = "黑白灰，没有卡片：平铺的列表和文档式对话",
-        palette = minimalPalette,
         flatLayout = true,
     )
 
-    val wechat = sand.copy(
+    val wechat = minimal.copy(
         id = "wechat",
         name = "聊天软件主题",
         description = "像常用的聊天软件：底部导航、头像列表、绿色气泡",
         palette = wechatPalette,
+        shapes = Shapes(extraSmall = RoundedCornerShape(2.dp), small = RoundedCornerShape(4.dp),
+            medium = RoundedCornerShape(4.dp), large = RoundedCornerShape(8.dp), extraLarge = RoundedCornerShape(8.dp)),
         messageRadius = 4.dp,
+        flatLayout = false,
         chatLayout = true,
     )
 
-    val codex = sand.copy(
+    val codex = minimal.copy(
         id = "codex",
         name = "Codex 风格主题",
         description = "浅色工作区、蓝色消息和紧凑的操作过程",
         palette = codexPalette,
+        shapes = codexShapes,
         typography = codexTypography,
         messageRadius = 18.dp,
         contentHorizontalPadding = 16.dp,
+        flatLayout = false,
         codexLayout = true,
     )
 
-    private val studioPalette = sandPalette.copy(
-        ink = Color(0xFF28231F), accent = Color(0xFFB95735), warm = Color(0xFFC66340),
-        info = Color(0xFF83614F), paper = Color(0xFFFAF5F0), surface = Color(0xFFFCF8F4),
-        surfaceAlt = Color(0xFFF2EAE3), surfaceHigh = Color(0xFFF6EFE9),
-        divider = Color(0xFFE6DBD2), muted = Color(0xFF756D67),
-        brand = Color(0xFFC66340), brandLight = Color(0xFFE6A88F),
-        claudeInk = Color(0xFF965038), claudeContainer = Color(0xFFF5E5DB), claudeBorder = Color(0xFFD59E86),
-        selected = Color(0xFFF5E4DA), selectedMuted = Color(0xFFF2EAE3),
-        userBubble = Color(0xFFF1E9E2), userBorder = Color(0xFFF1E9E2),
-        thinking = Color(0xFFFAF5F0), collapsible = Color(0xFFF2EAE3), codeBlock = Color(0xFFF1E9E2),
-        activity = Color(0xFFF6EFE9), detail = Color(0xFFF6EFE9), chipAlt = Color(0xFFF0E5DD),
-        composerRunning = Color(0xFFFCF8F4), composerRunningBorder = Color(0xFFE6DBD2),
-        runningContainer = Color(0xFFFCF8F4), runningBorder = Color(0xFFE6DBD2),
-        runningInk = Color(0xFF9B5A32), runningChip = Color(0xFFF8EADD),
-    )
+    val all = listOf(minimal, codex, wechat)
 
-    val studio = sand.copy(
-        id = "warm_code", name = "Claude Code 风格主题",
-        description = "暖米色、陶土橙与简洁对话",
-        palette = studioPalette, typography = codexTypography,
-        messageRadius = 18.dp, studioLayout = true,
-    )
-
-    val all = listOf(sand, codex, studio, minimal, wechat)
-
-    /** The WeChat theme is the default since 0.1.263; a theme someone picked stays picked. */
-    /** The demo build (screenshots, recordings) starts on the default theme instead. */
-    fun byId(id: String?) = all.firstOrNull { it.id == id } ?: if (BuildConfig.DEMO) sand else wechat
+    fun byId(id: String?) = all.firstOrNull { it.id == id } ?: minimal
 }
 
 /** The chosen theme, remembered across launches. Reads are Compose state. */
 object KhThemeState {
     private const val PREFS = "ui-preferences"
     private const val KEY = "theme"
-    var current by mutableStateOf(KhLinkSkinCatalog.sand)
+    var current by mutableStateOf(KhLinkSkinCatalog.minimal)
         private set
 
     fun load(context: Context) {
-        current = KhLinkSkinCatalog.byId(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null))
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY, null)
+        current = KhLinkSkinCatalog.byId(saved)
+        if (saved != null && saved != current.id) prefs.edit().putString(KEY, current.id).apply()
     }
 
     fun select(context: Context, skin: KhLinkSkin) {
@@ -450,7 +430,7 @@ object KhThemeState {
     }
 }
 
-val LocalKhLinkSkin = staticCompositionLocalOf { KhLinkSkinCatalog.sand }
+val LocalKhLinkSkin = staticCompositionLocalOf { KhLinkSkinCatalog.minimal }
 
 @Composable
 fun KhLinkTheme(

@@ -70,7 +70,8 @@ internal enum class MarkdownReaderTheme(val title: String, val description: Stri
     FOLLOW_APP("跟随应用", "使用 khLink 当前的界面颜色"),
     PAPER("素白", "干净明亮，适合阅读技术文档"),
     WARM("暖纸", "暖色纸面，适合长文阅读"),
-    NIGHT("夜间", "深色背景，适合暗光环境");
+    NIGHT("夜间", "深色背景，适合暗光环境"),
+    WECHAT("科技蓝", "清爽蓝白文章排版，适合深度阅读与长文预览");
 
     companion object {
         fun fromId(value: String?): MarkdownReaderTheme = entries.firstOrNull { it.name == value } ?: FOLLOW_APP
@@ -95,6 +96,8 @@ internal data class MarkdownReaderConfig(
     val vm: BridgeViewModel,
     val style: MarkdownReaderStyle,
     val images: MarkdownDocumentImageTransformer,
+    val topInsetDp: Int = 0,
+    val onScrollDelta: (scrollYDp: Float, dyDp: Float) -> Unit = { _, _ -> },
 )
 
 @Composable
@@ -105,6 +108,7 @@ internal fun markdownReaderStyle(theme: MarkdownReaderTheme): MarkdownReaderStyl
     MarkdownReaderTheme.PAPER -> MarkdownReaderStyle(Color(0xFFFFFFFF), Color(0xFF202733), Color(0xFF677282), Color(0xFF285DA8), Color(0xFFF2F4F7), Color(0xFFF4F6F8), Color(0xFFDCE1E7), FontFamily.SansSerif)
     MarkdownReaderTheme.WARM -> MarkdownReaderStyle(Color(0xFFF8F2E5), Color(0xFF342E26), Color(0xFF746A59), Color(0xFF875629), Color(0xFFEDE4D3), Color(0xFFF0E7D7), Color(0xFFD8CEBD), FontFamily.Serif)
     MarkdownReaderTheme.NIGHT -> MarkdownReaderStyle(Color(0xFF181C23), Color(0xFFE6EAF0), Color(0xFFA8B2BF), Color(0xFF92BEFF), Color(0xFF292F39), Color(0xFF252C36), Color(0xFF46505E), FontFamily.SansSerif)
+    MarkdownReaderTheme.WECHAT -> MarkdownReaderStyle(Color(0xFFFFFFFF), Color(0xFF3A3F47), Color(0xFF6B7280), Color(0xFF0078D4), Color(0xFFFAFBFC), Color(0xFFF7F9FB), Color(0xFFEBEDF0), FontFamily.SansSerif)
 }
 
 private sealed interface MarkdownImageLoad {
@@ -172,6 +176,8 @@ private object MarkdownImageLoader {
     }
 }
 
+internal fun sharedMarkdownImageLoader(context: Context): ImageLoader = MarkdownImageLoader.get(context)
+
 /** Image source is scoped to the computer which supplied this document. */
 internal class MarkdownDocumentImageTransformer(
     context: Context,
@@ -190,7 +196,7 @@ internal class MarkdownDocumentImageTransformer(
         val result by produceState<MarkdownImageLoad>(MarkdownImageLoad.Loading, link, retry, view.file, view.threadId) {
             value = try {
                 when (val source = markdownImageSource(link, view.path)) {
-                    is MarkdownImageSource.Computer -> MarkdownImageLoad.Ready(localSlots.withPermit { vm.loadMarkdownImage(view.file, source.path, view.threadId) })
+                    is MarkdownImageSource.Computer -> MarkdownImageLoad.Ready(localSlots.withPermit { vm.loadDocumentResource(view.file, source.path, view.threadId) })
                     is MarkdownImageSource.Web -> MarkdownImageLoad.Ready(source.url)
                     null -> MarkdownImageLoad.Failed("图片地址不可用")
                 }

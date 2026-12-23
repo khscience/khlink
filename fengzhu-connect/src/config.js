@@ -47,9 +47,19 @@ function loadConfig() {
 }
 
 function saveConfig(input) {
+  const { writeFileAtomic } = require('./atomic-file');
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const protocolVersion = Number(input.protocolVersion) === 2 ? 2 : 1;
+  let existingPublic = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      const { protected: _p, accountKey: _k, refreshToken: _r, configFile: _c, ...rest } = raw;
+      existingPublic = rest;
+    }
+  } catch {}
   const publicPart = {
+    ...existingPublic,
     protocolVersion,
     serverUrl: input.serverUrl.replace(/\/$/, ''),
     deviceId: input.deviceId || crypto.randomUUID(),
@@ -59,8 +69,9 @@ function saveConfig(input) {
     directOnly: input.directOnly === true,
   };
   if (protocolVersion === 2) publicPart.accountId = input.accountId;
+  else delete publicPart.accountId;
   const secretPart = { accountKey: input.accountKey, refreshToken: input.refreshToken || null };
-  fs.writeFileSync(file, JSON.stringify({ ...publicPart, protected: protect(JSON.stringify(secretPart)) }, null, 2), { mode: 0o600 });
+  writeFileAtomic(file, JSON.stringify({ ...publicPart, protected: protect(JSON.stringify(secretPart)) }, null, 2), { mode: 0o600 });
   return { ...publicPart, ...secretPart, configFile: file };
 }
 
