@@ -525,10 +525,24 @@ internal fun shouldAutoCloseMissingThread(
     targetFound: Boolean,
 ): Boolean = threadsLoaded && !targetFound && selectedId == shownId
 
+/**
+ * Newest first by the clock minute the list shows; within a minute by title,
+ * so rows updating together do not keep trading places (2026-12-25, at the
+ * owner's request).
+ */
+internal fun newestMinuteFirst(timeOf: (ThreadSummary) -> Long = { it.updatedAt }): Comparator<ThreadSummary> {
+    val collator = Collator.getInstance(Locale.CHINA).apply { strength = Collator.PRIMARY }
+    return Comparator { left, right ->
+        (timeOf(right) / 60_000L).compareTo(timeOf(left) / 60_000L).takeIf { it != 0 }
+            ?: naturalTitleCompare(left.title, right.title, collator).takeIf { it != 0 }
+            ?: left.id.compareTo(right.id)
+    }
+}
+
 fun sortThreadSummaries(items: List<ThreadSummary>): List<ThreadSummary> = items.sortedWith(
     compareBy<ThreadSummary> { if (it.pinned) 0 else 1 }
         .thenBy { if (it.pinned && it.pinOrder >= 0) it.pinOrder else Int.MAX_VALUE }
-        .thenByDescending { it.updatedAt },
+        .then(newestMinuteFirst()),
 )
 
 fun sortPinnedThreadSummaries(items: List<ThreadSummary>): List<ThreadSummary> = items
@@ -645,7 +659,7 @@ fun recentThreadHighlights(
 ): List<ThreadSummary> {
     val failed = items.filter { it.id in failedAt }.sortedByDescending { failedAt[it.id] }
     val sending = items.filter { it.id in sendingAt }.sortedByDescending { sendingAt[it.id] }
-    val newestFirst = compareByDescending<ThreadSummary> { it.updatedAt }
+    val newestFirst = newestMinuteFirst()
     val titleCollator = Collator.getInstance(Locale.CHINA).apply { strength = Collator.PRIMARY }
     val waiting = items.filter { it.id !in mutedIds && isWaitingThreadStatus(statusOf(it)) }.sortedWith(newestFirst)
     val unreadCompleted = items.filter { item -> isFinishedHighlight(item, statusOf(item), now, muted = item.id in mutedIds) }.sortedWith(newestFirst)
@@ -845,7 +859,7 @@ fun isStoredImageRef(ref: String): Boolean = ref.length == 64 && ref.all { it in
 fun sha256Hex(bytes: ByteArray): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-/** Referenced images shown as soon as their row is on screen; tool screenshots wait for a tap. */
+/** Referenced images shown in every mode; tool screenshots wait for a tap in light mode. */
 fun autoLoadsImageRefs(item: HistoryItem): Boolean = item.type !in setOf("imageView", "mcpToolCall", "toolImages")
 
 val HistoryItem.hasMessagePictures: Boolean
@@ -1357,6 +1371,8 @@ data class QueuedInstruction(
      * device, or read back after a restart). */
     val sentAt: Long = 0L,
     val connectorReportedFailure: Boolean = false,
+    val queuedInOriginalCodex: Boolean = false,
+    val waitingForCodexWriter: Boolean = false,
 )
 
 /** How long a message just sent may sit in the computer's queue before it counts as waiting. */
@@ -2603,7 +2619,7 @@ fun wechatListOrder(threads: List<ThreadSummary>, highlights: List<ThreadSummary
     // (pinOrder), then the rest by latest activity.
     val ids = threads.mapTo(HashSet()) { it.id }
     val top = highlights.filter { it.id in ids }
-    val rest = threads.filterNot { thread -> top.any { it.id == thread.id } }.sortedByDescending(::threadActivityTime)
+    val rest = threads.filterNot { thread -> top.any { it.id == thread.id } }.sortedWith(newestMinuteFirst(::threadActivityTime))
     val pinned = rest.filter { it.pinned }.sortedBy { if (it.pinOrder >= 0) it.pinOrder else Int.MAX_VALUE }
     return (top + pinned + rest.filterNot { it.pinned }).distinctBy { it.id }
 }
@@ -2617,7 +2633,7 @@ fun wechatListOrderByCompletion(
     val topIds = top.mapTo(HashSet()) { it.id }
     val remaining = threads.filterNot { it.id in topIds }
     val pins = sortPinsByCompletion(sortPinnedThreadSummaries(remaining), completionTimes)
-    val rest = remaining.filterNot { it.pinned }.sortedByDescending(::threadActivityTime)
+    val rest = remaining.filterNot { it.pinned }.sortedWith(newestMinuteFirst(::threadActivityTime))
     return (top + pins + rest).distinctBy { it.id }
 }
 

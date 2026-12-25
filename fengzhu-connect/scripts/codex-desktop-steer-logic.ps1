@@ -1,6 +1,19 @@
 ﻿# Pure checks shared by the window driver and its regression tests.
 function Plain([string]$value) { ($value -replace '[\u200B-\u200D\u2060\u2063\uFEFF]', '').Trim() }
 
+# Codex Desktop shows at most 60 characters of a task's title: 59 and an
+# ellipsis (2026-12-25). A cut title only narrows the task down; the caller
+# must open such a task by its id.
+function Test-CodexTitleCanBeCut([string]$title) { $title.Trim().Length -gt 50 }
+function Test-CodexTitle([string]$shown, [string]$title) {
+  $have = ($shown -replace '\s+', ' ').Trim(); $want = ($title -replace '\s+', ' ').Trim()
+  if (-not $want) { return $false }
+  if ($have -ceq $want) { return $true }
+  if (-not $have.EndsWith([string][char]0x2026)) { return $false }
+  $head = $have.Substring(0, $have.Length - 1).TrimEnd()
+  return $head.Length -ge 50 -and $want.Length -gt $head.Length -and $want.StartsWith($head, [StringComparison]::Ordinal)
+}
+
 # UIA can report Windows line endings even when the submitted text used LF.
 # Do not collapse other whitespace: the complete question envelope matters.
 function Test-CodexComposerWritten([string]$value, [string]$expected, [string[]]$children = @()) {

@@ -440,14 +440,26 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             .onSuccess { sent -> if (sent) onDispatched() }
             .onFailure { reportFailure(it, "重新发送失败") }
     }
-    fun steerQueued(threadId: String, instructionId: String) {
-        runCatching { repository.steerQueuedInstruction(threadId, instructionId) }
-            .onFailure { error(it.message ?: "立即发送失败") }
+    private val _steeringQueuedIds = MutableStateFlow<Set<String>>(emptySet())
+    val steeringQueuedIds: StateFlow<Set<String>> = _steeringQueuedIds
+
+    fun steerQueued(threadId: String, ids: List<String>, viaCodexWindow: Boolean = false) {
+        val selected = ids.distinct()
+        if (selected.isEmpty() || selected.any { it in _steeringQueuedIds.value }) return
+        _steeringQueuedIds.value += selected
+        viewModelScope.launch {
+            try {
+                showToast(repository.steerQueuedInstructions(threadId, selected, viaCodexWindow))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showToast(userFacingUiError(error, "未收到发送确认，请查看原对话"))
+            } finally {
+                _steeringQueuedIds.value -= selected.toSet()
+            }
+        }
     }
-    fun steerQueuedAll(threadId: String, instructionIds: List<String>) {
-        runCatching { repository.steerQueuedInstructions(threadId, instructionIds) }
-            .onFailure { error(it.message ?: "全部立即发送失败") }
-    }
+
     fun steer(threadId: String, title: String, text: String, attachments: List<AttachmentUpload> = emptyList()): Boolean = runCatching {
         repository.steerInstruction(threadId, title, text, attachments)
     }.onFailure { error(it.message ?: "调整方向失败") }.isSuccess

@@ -92,6 +92,21 @@ test('Claude background semantic answers preserve all selected and custom replie
   assert.equal(events[0][0],'approval.resolved');assert.equal(events[0][2].rpcId,'q');
 });
 
+test('a Codex question in history keeps what was asked, so the phone can show its answer', async t => {
+  await ready();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-wb-question-'));
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const key = crypto.randomBytes(32), config = {accountKey:key,deviceId:'local'};
+  const history = new DirectHistory(path.join(dir,'hist'),config);
+  const wb = new WorkbenchApi({config,directHistory:history,threadBackendId:() => 'codex'},{configDir:dir});
+  const questions = [{id:JSON.stringify(['request_user_input_async','call-1',0]),question:'封面用哪张？',options:['横版','竖版']}];
+  await history.put('/api/v2/history/threads/a/items',{items:[['q',{type:'codexQuestion',text:'封面用哪张？',questions}],['m',{type:'agentMessage',text:'好'}]]
+    .map(([id,val],i)=>({id,order:i+1,createdAt:i+1,...encryptJson(key,'history.item','a',id,val)}))});
+  const {items} = await wb.readLocalItems('a');
+  assert.deepEqual(items[0].questions,questions);
+  assert.equal('questions' in items[1],false);
+});
+
 test('Claude next-step cards survive short pages and can only reply to the current exact choice', async t => {
   await ready();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-wb-next-step-'));

@@ -125,7 +125,7 @@ fun buildFlatOrderedBands(
     }
     val baseUnpinned = remaining
         .filterNot { it.pinned }
-        .sortedByDescending(::threadActivityTime)
+        .sortedWith(newestMinuteFirst(::threadActivityTime))
 
     if (completionSortEnabled || custom == null || custom.ids.isEmpty()) {
         return FlatOrderedBands(baseTop, basePinned, baseUnpinned)

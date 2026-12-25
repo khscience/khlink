@@ -112,8 +112,10 @@ with sync_playwright() as playwright:
     assert rows.count() == 3
     assert [row.get_attribute("data-status") for row in rows.all()] == ["partial", "failed", "running"]
     assert page.locator("#wb-stream .m-thought-text").inner_text() == "检查另一个目标"
-    assert page.locator("#wb-stream .m-task").count() == 0
-    assert page.locator(".wb-task-dock .m-task").count() == 1
+    # A finished checklist of an idle conversation stays in the transcript, folded.
+    assert page.locator("#wb-stream .m-task").count() == 1
+    assert page.locator(".wb-task-dock .m-task").count() == 0
+    assert page.locator("#wb-stream .m-task").get_attribute("open") is None
     assert page.get_by_text("还在检查。", exact=True).count() == 1
     print('PASS mobile history activity groups, inline Claude text and current checklist', flush=True)
     browser.close()

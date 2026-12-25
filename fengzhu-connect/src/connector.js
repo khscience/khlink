@@ -1471,7 +1471,7 @@ class Connector {
     if (payload.action === 'followup.list') return { items: this.phoneQueueItems(threadId || null) };
     if (payload.action === 'followup.cancel') return this.cancelFollowup(payload.args?.id, sourceDeviceId, threadId);
     if (payload.action === 'followup.steer') {
-      if (payload.args?.sendViaWindowOnce === true) return this.sendWriterBlockedItemViaWindow(payload.args.id, sourceDeviceId, threadId, payload.args.driverMode);
+      if (payload.args?.sendViaWindowOnce === true) return this.steerQueuedItemViaWindowOnce(payload.args.id, sourceDeviceId, threadId);
       return this.steerFollowup(payload.args?.id, sourceDeviceId, threadId);
     }
     if (payload.action === 'followup.steer_all') return this.steerAllFollowups(threadId, payload.args?.ids, sourceDeviceId);
@@ -2121,8 +2121,11 @@ class Connector {
     // goes into the window's own queue anyway; the setting stays pending and
     // applies once the window lets go. Holding the message for the setting
     // stranded it for hours (user 2026-12-16, "手机端的 codex 信息发不出去").
+    // Promoting an explicitly queued message is best effort. A different
+    // writer cannot accept turn/steer, but it can drain its own queue. Keep
+    // the original request ID and never divert question replies there.
     const foreignWriter = () => question ? answerInWindow() :
-      item.steerRequested
+      item.steerRequested && !item.queueRequested
       ? wait('原 Codex 窗口持有对话，释放后会引导当前任务。', true) : this.queueForCodexOwner(item);
     const live = isLiveThreadStatus(status) || this.desktopTurnIsActive(threadId);
     const owned = !question && (this.isBridgeOwnedThread(threadId) || ((live || item.steerRequested) && await this.confirmCodexHostThread(threadId)));
@@ -2138,6 +2141,13 @@ class Connector {
         if (result?.thread?.id !== threadId || result.thread.status?.type !== 'idle') return wait(reason, true);
       } catch (error) {
         if (!this.followups.get(id)) return null;
+        // This particular resume probe carries no input, so its timeout
+        // cannot mean a message was sent. A long rollout can keep missing
+        // the probe deadline. File an explicit queue request once instead
+        // of waiting another 30s. Never do this for a timed-out queue write.
+        if (item.queueRequested && error.code === 'rpc_timeout' && error.method === 'thread/resume') {
+          return this.queueForCodexOwner(item);
+        }
         return isDesktopWriterBusyError(error) ? foreignWriter() : wait(reason, true);
       }
       if (this.followups.get(id)?.state !== 'pending') return this.followups.get(id) || null;
@@ -2802,10 +2812,15 @@ class Connector {
     if (item.state === 'dispatching') return { accepted: false, deferred: true, dispatching: true, item: publicItem(item) };
     if (this.codexBackgroundOnly(item.threadId, item.driverMode)) {
       if (item.queueTransport === 'codex' && item.state === 'desktop_queued') return { accepted: false, deferred: true, reason: '消息已在原 Codex 对话排队', item: publicItem(item) };
+      if (item.state === 'desktop_queued') return { accepted: false, deferred: true, reason: '已在电脑 Codex 窗口排队，当前任务结束后自动发送', item: publicItem(item) };
       if (item.state !== 'pending') return { accepted: false, unavailable: true, uncertain: item.state === 'uncertain', item: publicItem(item) };
-      this.followups.update(id, { steerRequested: true, nextRetryAt: 0 });
+      this.followups.update(id, { steerRequested: true, nextRetryAt: 0,
+        ...(item.queueRequested && !item.steerRequested ? { writerProbeAfter: 0 } : {}) });
       const updated = await this.dispatchFollowup(item);
       if (!updated || updated.state === 'started') return { accepted: true, requestId: item.requestId };
+      if (updated.state === 'desktop_queued' && updated.queueTransport === 'codex') {
+        return { accepted: false, deferred: true, reason: '已在原 Codex 对话排队，当前任务结束后自动发送', item: publicItem(updated) };
+      }
       return { accepted: false, deferred: updated.state === 'pending', uncertain: updated.state === 'uncertain', item: publicItem(updated) };
     }
     if (item.state === 'pending' && item.mode === 'queue') {
@@ -3031,24 +3046,35 @@ class Connector {
    * goes through the window's own Queue and Steer controls instead. If the
    * window cannot take it, it goes back into the protocol queue unchanged.
    */
-  async sendWriterBlockedItemViaWindow(id, sourceDeviceId, threadId, requestedMode) {
+  async steerQueuedItemViaWindowOnce(id, sourceDeviceId, threadId) {
     if (!threadId || !id) throw new Error('缺少对话或消息标识');
-    return this.withThreadTurnLock(threadId, () => this.withCodexDesktopWindowLock(async () => {
+    const row = this.followups.get(id);
+    if (row) assertCommandThread(threadId, row.threadId);
+    // The person tapped "send through the computer's window" on this one
+    // message. That is the permission, also in background mode: nothing else
+    // uses the window and the conversation's preference stays as it is.
+    // Registered like any steer: a second tap shares this receipt, and a
+    // cancellation waits until the window has answered.
+    this.followupSteerRequests ||= new Map();
+    if (this.followupSteerRequests.has(id)) return this.followupSteerRequests.get(id);
+    const operation = this.withThreadTurnLock(threadId, () => this.withCodexDesktopWindowLock(async () => {
       const item = this.followups.get(id);
       if (!item) return { missing: true };
-      assertCommandThread(threadId, item.threadId);
-      if (this.codexBackgroundOnly(threadId, requestedMode)) {
-        throw new Error('当前为后台模式，消息保留在原对话队列。要使用原窗口，请先将这条对话切换到前台模式。');
-      }
-      if (!waitingForCodexWriter(item) || item.attachments?.length || !this.codexDesktopSteer) {
+      if (['started', 'steered'].includes(item.state)) return { accepted: true, alreadyStarted: true, item: publicItem(item) };
+      const inCodex = item.state === 'desktop_queued' && item.queueTransport === 'codex';
+      if (!inCodex && !waitingForCodexWriter(item) || !this.codexDesktopSteer) {
         return { unavailable: true, reason: '消息状态已变化，请查看当前队列' };
       }
+      if (item.attachments?.length) return { unavailable: true, reason: '带附件的消息不能经电脑窗口发送，当前任务结束后会自动发送' };
       const title = item.title || this.desktopTitles?.get(threadId);
       if (!title || this.codexTitleShared(threadId, title) && this.codexDesktopSteer instanceof MacCodexDesktopSteer) {
         return { unavailable: true, reason: '无法确认对应的电脑窗口，消息保留在后台队列' };
       }
-      return this.steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt: true, queueOnly: !item.steerRequested, localPending: true });
+      return this.steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt: true, localPending: !inCodex, once: true });
     }));
+    this.followupSteerRequests.set(id, operation);
+    try { return await operation; }
+    finally { if (this.followupSteerRequests.get(id) === operation) this.followupSteerRequests.delete(id); }
   }
 
   retainBackgroundQueue(item, deviceId, inCodex = false) {
@@ -3060,10 +3086,10 @@ class Connector {
     return { accepted: false, deferred: true, reason, item: saved ? publicItem(saved) : null };
   }
 
-  async steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt = false, queueOnly = false, localPending = false } = {}) {
+  async steerCodexQueueThroughWindow(item, sourceDeviceId, { retainReceipt = false, queueOnly = false, localPending = false, once = false } = {}) {
     const started = Date.now();
     const deviceId = sourceDeviceId || item.sourceDeviceId;
-    const inBackground = () => this.codexBackgroundOnly(item.threadId);
+    const inBackground = () => !once && this.codexBackgroundOnly(item.threadId);
     if (inBackground()) return this.retainBackgroundQueue(item, deviceId, !localPending);
     const title = item.title || this.desktopTitles?.get(item.threadId) || null;
     if (!title) return this.deferCodexSteer(item, deviceId, '电脑端还不知道这个任务的标题，消息仍在等待', { queueOnly });
@@ -3114,7 +3140,7 @@ class Connector {
     if (inBackground()) return this.retainBackgroundQueue(item, deviceId);
     const canSubmit = () => !inBackground() && ownsTransfer();
     if (!queueOnly && isCodexQuestionReply(item.displayText || item.text)) {
-      return this.answerNativeAsyncFollowup(item, deviceId, { retainReceipt });
+      return this.answerNativeAsyncFollowup(item, deviceId, { retainReceipt, ...(once ? { allowWindow: true } : {}) });
     }
     const text = withRequestMarker(withAttachmentContext(item.displayText ?? item.text, normalizeAttachments(item.attachments).filter((a) => !isImageAttachment(a))), item.requestId);
     let result;
@@ -3166,11 +3192,15 @@ class Connector {
       const queued = await this.enqueueCodexThreadQueue(item);
       this.followups.update(item.id, { codexQueueId: queued?.queuedSubmission?.id || null });
     } catch (error) {
+      if (once && error.delivery === 'not_sent') {
+        // Neither the window nor the queue has it: the background sender keeps it.
+        return { ...this.retainBackgroundQueue(item, deviceId), reason: steerFailureText(result) };
+      }
       const uncertain = this.followups.update(item.id, { state: 'uncertain', codexQueueId: null, reason: `消息没能放回电脑队列：${error.message || error}` });
       if (uncertain) this.emit('followup.failed', item.threadId, { ...publicItem(uncertain), needsConfirmation: true }, deviceId);
       return { accepted: false, uncertain: true };
     }
-    return this.deferCodexSteer(item, deviceId, steerFailureText(result), { retry: result.code !== 'queue_paused', queueOnly });
+    return this.deferCodexSteer(item, deviceId, steerFailureText(result), { retry: !once && result.code !== 'queue_paused', queueOnly });
   }
 
   /**
@@ -4762,8 +4792,13 @@ class Connector {
         // Desktop displays the custom name if one exists. An archived copy is
         // absent from the active sidebar, but may still be open in the window.
         const expr = hasName ? `coalesce(nullif(trim(name), ''), trim(title))` : `trim(title)`;
-        const matches = db.prepare(`select id, archived from threads
-          where ${expr} = ?`).all(title);
+        // The window cuts long titles, so conversations that only differ
+        // after the cut look the same there and count as namesakes.
+        const shown = shownCodexTitle(title);
+        const matches = (shown.length < CODEX_TITLE_CUT
+          ? db.prepare(`select id, archived from threads where ${expr} = ?`).all(title)
+          : db.prepare(`select id, archived, ${expr} as shown from threads where length(${expr}) >= ?`).all(CODEX_TITLE_CUT / 2)
+            .filter(candidate => shownCodexTitle(candidate.shown) === shown));
         const active = matches.filter(candidate => !candidate.archived);
         if (active.length !== 1 || active[0].id !== threadId) {
           logDiagnostic(`codexQuestionThreadInfo ${String(threadId).slice(0, 8)} ambiguous (active=${active.length} total=${matches.length}) db=${dbFile}`);
@@ -8461,6 +8496,12 @@ function codexInput(text, attachments, requestId = null) {
   const input = [{ type: 'text', text: withRequestMarker(withAttachmentContext(text, remaining), requestId) }];
   for (const image of images) input.push({ type: 'localImage', path: image.path });
   return input;
+}
+
+// Codex Desktop shows 59 characters of a longer title and an ellipsis.
+const CODEX_TITLE_CUT = 59;
+function shownCodexTitle(title) {
+  return String(title || '').replace(/\s+/g, ' ').trim().slice(0, CODEX_TITLE_CUT);
 }
 
 // Why the Codex window could not take a message right now, in the phone's words.

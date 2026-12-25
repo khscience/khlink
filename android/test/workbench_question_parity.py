@@ -50,6 +50,9 @@ def verify(page, skin):
     expect(rpc.get_by_role('button',name='其他',exact=True)).to_have_count(0)
     rpc.get_by_role('button',name='公园',exact=True).click()
     rpc.get_by_role('button',name='博物馆',exact=True).click()
+    if skin!='desktop':
+        expect(rpc.locator('.wb-question-custom')).to_be_hidden()
+        rpc.get_by_role('button',name='其他回答…').click()
     rpc.locator('.wb-question-custom').fill('书店')
     rpc.get_by_role('button',name='提交选择').click()
     wait_until(page,'()=>questionPackets.length===3')

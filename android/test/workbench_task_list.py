@@ -90,6 +90,10 @@ def exercise(page, skin):
     stream = page.locator('#wb-stream')
     rail.locator('[data-action=select-thread][data-id=editor]').first.click()
     expect(dock.locator('summary')).to_contain_text('1/2')
+    if mobile:
+        # The phone keeps a running list folded until it is tapped.
+        expect(dock).not_to_have_attribute('open', '')
+        dock.locator('summary').click()
     expect(dock.locator('.m-task-steps')).to_be_visible()
     historical = page.locator(old)
     expect(historical).to_have_count(1)

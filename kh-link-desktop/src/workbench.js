@@ -27,6 +27,7 @@
     queueError: '<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="M12 7.5v5.5M12 16.5h.01" stroke="var(--surface)" stroke-width="2"/>',
     queueSend: '<path d="M3 4v6l9 2-9 2v6l13-8Z"/><circle cx="17.5" cy="17.5" r="4.5" fill="var(--surface-strong)"/><path d="M17.5 15v2.7l1.6 1"/>',
     refresh: '<path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 12-2L20 12M4 12l2.5 5a7 7 0 0 0 12-2"/>',
+    help: '<circle cx="12" cy="12" r="9.5"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 2.5-2.9 4"/><path d="M12 17.3h.01"/>',
     message: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
     stop: '<rect width="12" height="12" x="6" y="6" rx="2"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
@@ -3204,7 +3205,8 @@
       const busy = Boolean(subject && isBusyStatus(subject.status));
       const up = !isNearBottom(reader);
       const canFollow = shouldAutoFollowReader(reader);
-      const mode = question ? 'question' : busy ? 'running' : up ? 'latest' : '';
+      // The phone's single conversation keeps the question card in view above the input.
+      const mode = question && single && isMobileWorkbench() && !up ? '' : question ? 'question' : busy ? 'running' : up ? 'latest' : '';
       const enteringRun = mode === 'running' && (button.hidden || button.dataset.mode !== mode);
       button.hidden = !mode || Boolean(group && unseenReplies.size);
       if (button.hidden) continue;
@@ -3635,11 +3637,18 @@
       return 200;                                                    // >= 7 天前
     };
     const compareEntryTime = (a, b) => {
-      if (isMobileWorkbench()) return b.at - a.at;
-      const ra = desktopTimeBucketRank(a.at);
-      const rb = desktopTimeBucketRank(b.at);
-      if (ra !== rb) return ra - rb;
-      if (ra >= 200 && b.at !== a.at) return b.at - a.at;
+      if (isMobileWorkbench()) {
+        // The phone's rows show the clock minute: rows of the same minute, and
+        // everything still working, keep their title order instead of trading
+        // places with each update (2026-12-25, at the owner's request).
+        const minute = e => e.active ? Number.MAX_SAFE_INTEGER : Math.floor(e.at / 60_000);
+        if (minute(a) !== minute(b)) return minute(b) - minute(a);
+      } else {
+        const ra = desktopTimeBucketRank(a.at);
+        const rb = desktopTimeBucketRank(b.at);
+        if (ra !== rb) return ra - rb;
+        if (ra >= 200 && b.at !== a.at) return b.at - a.at;
+      }
       const ta = entryTitle(a), tb = entryTitle(b);
       const cmp = titleCollator ? titleCollator.compare(ta, tb) : ta.localeCompare(tb, 'zh-CN');
       if (cmp !== 0) return cmp;
@@ -4390,7 +4399,7 @@
     const mark = isWechat() ? wxTimeMarks() : null;
     for (const it of items) {
       if (it.type === 'queuedInstruction') continue;
-      let step = isStepItem(it);
+      let step = isStepItem(it) && !(mobile && it.type === 'codexQuestion');
       if (it.type === 'agentMessage' && !it.text?.trim() && !it.images?.length && !it.imageRefs?.length) continue;
       if (it.type === 'reasoning' || it.type === 'plan') {
         const structured = it.type === 'plan' && extractTaskListSteps(it).length > 0;
@@ -4416,7 +4425,7 @@
 
   // The phone's task list, drawn as the native ClaudeTaskListCard: a progress
   // ring (a check when done), 「任务清单 3/5」, the current step, a chevron;
-  // open while the turn runs, folded afterwards.
+  // on the computer open while the turn runs, folded afterwards.
   const TASK_ICONS = {
     done: '<svg class="m-task-svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-1.4 14.2-4.3-4.3 1.4-1.4 2.9 2.9 6.1-6.1 1.4 1.4-7.5 7.5Z"/></svg>',
     error: '<svg class="m-task-svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2v2Zm0-4h-2V7h2v6Z"/></svg>',
@@ -4435,7 +4444,8 @@
     const curIndex = steps.findIndex((s) => s.status === 'in_progress');
     const cur = curIndex >= 0 ? steps[curIndex] : null;
     const key = 'task:' + JSON.stringify([threadId, item.id, running]);
-    const open = running ? !state.openSteps.has('closed:' + key) : state.openSteps.has(key);
+    // The phone keeps the list folded until it is tapped (2026-12-25).
+    const open = running && !isMobileWorkbench() ? !state.openSteps.has('closed:' + key) : state.openSteps.has(key);
     const result = failed && !running ? '有步骤失败' : finished ? '全部完成' : '';
     const summary = cur ? `第${curIndex + 1}步 · ${cur.content}` : result;
     const openSummary = running && cur ? `正在执行第 ${curIndex + 1} 步` : result;
@@ -4527,7 +4537,11 @@
       const legacy = !singleId && legacyMemberTasks.get(id);
       const item = source.taskList !== undefined ? source.taskList : singleId ? row :
         row?.item || (legacy && legacy.turn === (turn?.user || '') ? legacy.task : null);
-      if (item) docked.set(id, item);
+      // The phone's single conversation keeps a finished list in the
+      // transcript, as its native screen does.
+      if (item && singleId && row && isMobileWorkbench() && !taskOwnerRunning(source) &&
+          extractTaskListSteps(item).every(step => ['completed', 'skipped'].includes(step.status))) finish(turn);
+      else if (item) docked.set(id, item);
       else finish(turn);
     }
     const rows = [];
@@ -4538,10 +4552,11 @@
     return { rows, docked };
   }
 
+  const taskOwnerRunning = t => isBusyStatus(t.status) || isWaitingStatus(t.status) || /background/i.test(t.status || '');
   function taskDockContent(members, docked, showRoles = false) {
     return members.map(member => {
       const item = docked.get(member.threadId || member.id);
-      const running = isBusyStatus(member.status) || isWaitingStatus(member.status) || /background/i.test(member.status || '');
+      const running = taskOwnerRunning(member);
       return item ? taskCard(item, member, running, showRoles) : '';
     }).join('');
   }
@@ -4609,7 +4624,7 @@
     const sourceId = group && e.id?.startsWith(e.threadId + ':') ? e.id.slice(e.threadId.length + 1) : e.id;
     const usage = !stream && !user && sourceId ? mobileFooters[e.threadId]?.[sourceId] : '';
     const wx = isWechat();
-    const content = shown ? (thinking ? esc(shown.trimEnd()) : user ? esc(shown) : stream || cursor ? Md.renderMarkdown(shown) : settledMarkdown(shown)) : '';
+    const content = shown ? (thinking ? esc(shown.trimEnd()) : user ? esc(shownUserText(shown)) : stream || cursor ? Md.renderMarkdown(shown) : settledMarkdown(shown)) : '';
     const gallery = stream ? '' : renderImageGallery(e, e.threadId, user ? 'is-user-imgs' : 'is-agent-imgs');
     if (!content && !gallery && !stream && !cursor) return '';
     const name = user ? `发给 ${memberLabel(e)}` : memberLabel(e);
@@ -4647,7 +4662,53 @@
       `<div>开始　${esc(format(startedAt))}</div><div>完成　${esc(format(completedAt))}</div></details>`;
   }
 
+  // An answer to a Codex question travels as a tagged user message; both the
+  // plain envelope and the one Codex Desktop's editor escapes are read here.
+  function questionReplies(text) {
+    let value = String(text || '').trim();
+    if (value.startsWith('\\<send_user_message_question_reply>')) value = value.replace(/\\([\\<\r\n])/g, '$1');
+    const body = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/.exec(value)?.[1];
+    if (!body) return [];
+    try {
+      const rows = JSON.parse(body);
+      return Array.isArray(rows) ? rows.filter(row => typeof row?.questionItemId === 'string' && typeof row.answer === 'string' && row.answer.trim()) : [];
+    } catch { return []; }
+  }
+  function shownUserText(text) {
+    const replies = questionReplies(text);
+    return replies.length ? replies.map(row => '回答：' + row.answer.trim()).join('\n') : text;
+  }
+
+  /** The phone's record of a Codex question, as CodexQuestionCard keeps it. A question still open shows in the tray. */
+  function questionRecord(item, t) {
+    const waiting = state.threadData.question;
+    const open = !waiting || waiting.cleared ? [] : waiting.prompt?.questions || waiting.questions || [];
+    // Connectors before 0.4.37 send only the wording, one question a line.
+    const asked = item.questions || item.raw?.questions || String(item.text || '').split('\n').map(line => ({ question: line.trim() }));
+    const rows = asked.filter(q => q?.question && !open.some(o => q.id ? o.id === q.id : o.question === q.question));
+    if (!rows.length) return '';
+    const answers = new Map();
+    const preview = threadHistoryPreview?.threadId === t.id ? threadHistoryPreview.items : [];
+    for (const entry of [...preview, ...(state.threadData.items || [])]) {
+      if (entry.type === 'userMessage') for (const row of questionReplies(entry.text)) {
+        answers.set(row.questionItemId, row.answer.trim());
+        if (entry.order > item.order) answers.set('text:' + row.question, row.answer.trim());
+      }
+    }
+    return `<div class="wb-interact-card is-question is-record">${questionCardHead('Codex 在问你', '不影响任务继续执行')}` +
+      rows.map(q => {
+        const answer = answers.get(q.id || 'text:' + q.question);
+        return `<div class="wb-q-block"><div class="wb-q-heading"><span class="wb-q-text">${esc(q.question)}</span></div><div class="wb-q-result">` +
+          (answer ? `${TASK_ICONS.done}<span>已回答：${esc(answer)}</span>` : '<span>没有回答</span>') + '</div></div>';
+      }).join('') + '</div>';
+  }
+  function questionCardHead(title, note = '') {
+    return `<div class="wb-interact-title"><span>${icon('help')}${esc(title)}</span>${note ? `<small>${esc(note)}</small>` : ''}</div>`;
+  }
+
   function renderItemHtml(item, t) {
+    if (item.type === 'codexQuestion' && isMobileWorkbench()) return questionRecord(item, t);
+    if (item.type === 'userMessage') item = { ...item, text: shownUserText(item.text) };
     if (item.type === 'turnTiming' && !isMobileWorkbench()) return turnTiming(item, t.id);
     if (item.type === 'hidden') return '';
     if (item.type === 'claudeWrapUp') return nextStepCard(item, t);
@@ -4812,11 +4873,14 @@
     const key = JSON.stringify([threadId, mode, requestId, skipScope, canSkip, questions.map(q => [q.id, q.question || q.title || q.message, q.options])]);
     const draft = state.questionForms.get(key);
     const locked = Boolean(draft?.sending || draft?.submitted);
+    const mobile = isMobileWorkbench();
+    const skip = canSkip ? `<button type="button" class="wb-btn-mini" data-action="answer-question-skip" data-scope="${esc(skipScope)}" data-thread-id="${tid}" data-request-id="${esc(requestId)}">${skipScope === 'workbench' && !mobile ? '在工作台跳过' : '跳过'}</button>` : '';
     const blocks = questions.map((q, qi) => {
       const opts = (Array.isArray(q.options) ? q.options : []).filter(opt => !opt?.custom);
       const qTitle = q.question || q.title || q.message || summary || '请选择或输入回答';
       const multiple = Boolean(q.multiSelect || q.multiple);
       const allowOther = (q.allowOther ?? q.allowCustomInput) !== false;
+      const folded = mobile && allowOther && opts.length > 0 && !draft?.values?.[qi] && !draft?.writing?.[qi];
       const optHtml = opts.map((opt) => {
         const label = typeof opt === 'string' ? opt : (opt.label || opt.title || String(opt));
         const value = typeof opt === 'string' ? opt : String(opt.value ?? label);
@@ -4839,12 +4903,16 @@
           `</div>` +
           (optHtml ? `<div class="wb-q-opts">${optHtml}</div>` : '') +
           (allowOther
-            ? `<div class="wb-q-custom-row">` +
+            ? `<div class="wb-q-custom-row"${folded ? ' hidden' : ''}>` +
                 `<input class="wb-question-custom" value="${esc(draft?.values?.[qi] || '')}" data-q-idx="${qi}" data-thread-id="${tid}" type="${q.secret ? 'password' : 'text'}" placeholder="${opts.length ? '或输入其他自定义回答…' : '输入回答…'}">` +
                 (!multiStep
                   ? `<button type="button" class="wb-btn-mini primary" data-action="answer-question-submit" data-thread-id="${tid}" data-mode="${mode}" data-request-id="${esc(requestId)}" data-rpc-id="${esc(rpcId)}">提交</button>`
                   : '') +
               `</div>`
+            : '') +
+          // As in the single conversation: writing an answer of one's own is a tap away, next to 跳过.
+          (mobile && (folded || (!multiStep && skip))
+            ? `<div class="wb-q-more">${folded ? `<button type="button" class="wb-btn-mini" data-action="write-question-answer">其他回答…</button>` : ''}${multiStep ? '' : skip}</div>`
             : '') +
         `</div>`
       );
@@ -4854,14 +4922,13 @@
     if (multiStep) {
       footBtns.push(`<button type="button" class="wb-btn-mini primary" data-action="answer-question-submit" data-thread-id="${tid}" data-mode="${mode}" data-request-id="${esc(requestId)}" data-rpc-id="${esc(rpcId)}">提交选择</button>`);
     }
-    if (canSkip) {
-      footBtns.push(`<button type="button" class="wb-btn-mini" data-action="answer-question-skip" data-scope="${esc(skipScope)}" data-thread-id="${tid}" data-request-id="${esc(requestId)}">${skipScope === 'workbench' ? '在工作台跳过' : '跳过'}</button>`);
-    }
+    if (skip && !(mobile && !multiStep)) footBtns.push(skip);
     const note = answerable === false ? `<div class="subtle" style="font-size:11.5px;">该问题包含多项或有同名会话，提交受限时请在原窗口处理。</div>` : '';
 
     return (
       `<div class="wb-interact-card is-question" data-q-card="1" data-form-key="${esc(key)}" data-thread-id="${tid}" data-mode="${mode}" data-request-id="${esc(requestId)}" data-rpc-id="${esc(rpcId)}">` +
-        `<div class="wb-interact-title"><span>${icon('message')}${who ? `${esc(who)} · ` : ''}${esc(title || '智能体正在等待你选择')}</span></div>` +
+        (mobile ? questionCardHead(`${who ? who + ' · ' : ''}${title || '智能体正在等待你选择'}`, asyncQuestion ? '不影响任务继续执行' : '')
+          : `<div class="wb-interact-title"><span>${icon('message')}${who ? `${esc(who)} · ` : ''}${esc(title || '智能体正在等待你选择')}</span></div>`) +
         `<fieldset class="wb-answer-fields" ${locked ? 'disabled' : ''}>` + blocks + note +
         (footBtns.length ? `<div class="wb-interact-actions">${footBtns.join('')}</div>` : '') +
         `</fieldset><div class="wb-answer-status" role="status">${esc(draft?.message || '')}</div>` +
@@ -5114,8 +5181,12 @@
     const media = { id: 'queue-' + queueId(item), images, imageRefs: refs };
     return { text, names, media };
   }
+  // The computer's own Codex holds the conversation: only its window can send this now.
+  function codexHeld(item) {
+    return Boolean(item?.waitingForCodexWriter || item?.queuedInOriginalCodex);
+  }
   function queueSteerable({thread, item, remote}) {
-    if (item.waitingForCodexWriter || item.queuedInOriginalCodex) return false;
+    if (codexHeld(item)) return false;
     if (!remote || !queueId(item) || !['pending', 'desktop_queued'].includes(item.state)) return false;
     return thread.backend === 'antigravity' || (item.origin !== 'desktop' &&
       (item.state === 'desktop_queued' || (thread.backend === 'codex' && isBusyStatus(thread.status))));
@@ -5173,7 +5244,7 @@
       const buttons = [];
       if (mobile) buttons.push(action('copy', '复制待发送', 'copy'));
       if (remote && id) {
-        if (item.waitingForCodexWriter && thread.backend === 'codex' && !item.attachments?.length) buttons.push(action('window-once', '用原窗口发送', 'arrowUp'));
+        if (codexHeld(item) && thread.backend === 'codex' && !item.attachments?.length) buttons.push(action('window-once', '用原窗口发送', 'arrowUp'));
         if (mobile && queueRetryable(row)) buttons.push(action('retry', '重新发送', 'refresh'));
         if (steer) buttons.push(action('steer', thread.backend === 'antigravity' ? '立即发送' : '立即引导', 'arrowUp'));
         if (!mobile && steer && steerable.find(r => r.thread.id === thread.id) === row && steerable.filter(r => r.thread.id === thread.id).length > 1) {
@@ -7442,7 +7513,7 @@
                     const gallery = renderImageGallery(e, e.threadId, e.kind === 'user' ? 'is-user-imgs' : 'is-agent-imgs');
                     if (!e.text?.trim() && !gallery) return '';
                     return `<article ${e.kind === 'agent' && members.length > 1 ? 'data-desktop-reply tabindex="0"' : ''} title="${esc(Md.relativeTime(e.at))}" class="wb-msg ${e.kind === 'user' ? 'is-user' : 'is-agent'}">` +
-                      (e.text ? `<div class="wb-msg-bubble">${e.kind === 'user' ? esc(e.text) : settledMarkdown(e.text)}</div>` : '') +
+                      (e.text ? `<div class="wb-msg-bubble">${e.kind === 'user' ? esc(shownUserText(e.text)) : settledMarkdown(e.text)}</div>` : '') +
                       gallery +
                       (e.kind === 'agent' && members.length > 1
                         ? `<div class="wb-reply-options" hidden>` +
@@ -7488,7 +7559,7 @@
         if (!e.text?.trim() && !gallery) return '';
         return (
           `<article ${e.kind === 'agent' && members.length > 1 ? 'data-desktop-reply tabindex="0"' : ''} title="${esc(stableHoverTime(e.at))}" class="wb-msg ${e.kind === 'user' ? 'is-user' : 'is-agent'}" data-source-thread="${esc(member.threadId)}" data-source-cwd="${esc(member.cwd || '')}">` +
-            (e.text ? `<div class="wb-msg-bubble">${e.kind === 'user' ? esc(e.text) : settledMarkdown(e.text)}</div>` : '') +
+            (e.text ? `<div class="wb-msg-bubble">${e.kind === 'user' ? esc(shownUserText(e.text)) : settledMarkdown(e.text)}</div>` : '') +
             gallery +
             (e.kind === 'agent' && members.length > 1
               ? `<div class="wb-reply-options" hidden>` +
@@ -10868,6 +10939,16 @@
         }).catch((err) => toast(String(err)));
         return;
       }
+      if (action === 'write-question-answer') {
+        const block = btn.closest('.wb-q-block');
+        const form = questionForm(btn.closest('[data-q-card]'));
+        (form.writing ||= {})[block.dataset.qIdx] = true;
+        const row = block.querySelector('.wb-q-custom-row');
+        row.hidden = false;
+        btn.remove();
+        row.querySelector('input').focus();
+        return;
+      }
       if (action === 'toggle-question-opt') {
         const block = btn.closest('.wb-q-block');
         if (!block) return;
@@ -10972,8 +11053,8 @@
           if (!waiting(identify()?.item)) return;
         }
         if (action === 'queue-window-once') {
-          if (!await confirmAction('仅这条消息通过 Codex 原窗口发送，可能会切换电脑当前窗口。', '用原窗口发送')) return;
-          if (!identify()?.item.waitingForCodexWriter) return;
+          if (!await confirmAction('仅这条消息通过 Codex 原窗口立即发送，窗口会切换到这个对话。', '用原窗口发送')) return;
+          if (!codexHeld(identify()?.item)) return;
         }
         await actOnQueueItem(t, id, action === 'queue-cancel', action === 'queue-window-once');
         return;

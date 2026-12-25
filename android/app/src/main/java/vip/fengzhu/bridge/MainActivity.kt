@@ -1740,7 +1740,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
         val baseRecentChats = scoped.filterNot { it.pinned }
         val persistedRecentChats = applyCustomThreadOrder(baseRecentChats, customOrder, freshActivityIds)
         val displayedRecentChats = applyLiveOrder("chats", persistedRecentChats)
-        val archivedHere = threads.filter { it.archived && backendTab(it.backend) == tab }.sortedByDescending(::threadActivityTime)
+        val archivedHere = threads.filter { it.archived && backendTab(it.backend) == tab }.sortedWith(newestMinuteFirst(::threadActivityTime))
         val listState = remember(connectorId, tab) { listScrollStore.stateFor(connectorId to tab) }
         if (tab == homeBackend && selectedId == null && !accountSheet && !devices && !create) {
             val previewRows by rememberUpdatedState(remember(threads, tab, connectorId) {
@@ -3984,7 +3984,6 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     val retryingQueuedIds by vm.retryingQueuedIds.collectAsState()
     val queueClock = rememberQueueClock(allOutgoing)
     val queued = allOutgoing.filter { showInstructionInQueue(it, queueClock, thread.backend, taskStatus) }
-    val steerableQueued = queued.filter { canSteerQueuedInstruction(thread.backend, it.state, it.origin, isTurnBusyStatus(taskStatus)) }
     val modes by vm.threadModes.collectAsState(); val activeMode = modes[thread.id] ?: currentSettings.permissionMode
     val switchingIds by vm.switchingSettings.collectAsState(); val switching = thread.id in switchingIds
     var text by remember(thread.id) { mutableStateOf("") }; var draftLoaded by remember(thread.id) { mutableStateOf(false) }
@@ -4636,6 +4635,20 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 }
             }
             queued.firstOrNull()?.let { first ->
+                val steering by vm.steeringQueuedIds.collectAsState()
+                val steerableQueued = queued.filter { it.canSteer(thread.backend, turnBusy) }
+                val steeringHere = queued.any { it.id in steering }
+                val steer: (List<QueuedInstruction>) -> Unit = { items ->
+                    haptics.tick()
+                    vm.steerQueued(thread.id, items.map { it.id })
+                }
+                val compatibility by vm.connectorCompatibility.collectAsState()
+                val selectedComputer by vm.selectedConnectorId.collectAsState()
+                val connectorVersion = (thread.connectorId?.takeIf(String::isNotBlank) ?: selectedComputer)?.let { compatibility[it]?.version }
+                val sendViaWindow: (QueuedInstruction) -> Unit = { item ->
+                    haptics.tick()
+                    vm.steerQueued(thread.id, listOf(item.id), viaCodexWindow = true)
+                }
                 var queuedExpanded by rememberSaveable(thread.id) { mutableStateOf(false) }
                 val retryFailedInstruction: (QueuedInstruction) -> Unit = { item ->
                     haptics.tick()
@@ -4652,6 +4665,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 val label = when {
                     first.state == "uncertain" -> "需确认"
                     failure -> "发送失败"
+                    steeringHere -> "正在发送…"
+                    first.codexQueueStatus() != null -> first.codexQueueStatus().orEmpty()
                     first.origin == "desktop" -> "电脑待发"
                     else -> "待发送"
                 }
@@ -4671,17 +4686,18 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                                 Spacer(Modifier.width(6.dp))
                                 Text(label + if (queued.size > 1) " · ${queued.size} 条" else "", style = MaterialTheme.typography.labelMedium, color = if (failure) Danger else Muted)
                             }
-                            if (steerableQueued.size > 1 || !queuedExpanded && steerableQueued.isNotEmpty()) {
+                            if (steeringHere) {
+                                CircularProgressIndicator(Modifier.padding(horizontal = 10.dp).size(16.dp), color = Accent, strokeWidth = 2.dp)
+                            } else if (steerableQueued.size > 1 || !queuedExpanded && first in steerableQueued) {
                                 val action = if (antigravity) "立即发送" else "立即引导"
                                 QueueActionIcon(if (antigravity) Icons.AutoMirrored.Filled.Send else Icons.Default.AltRoute,
-                                    if (steerableQueued.size > 1) "全部$action" else action) {
-                                    if (steerableQueued.size == 1) vm.steerQueued(thread.id, steerableQueued.first().id)
-                                    else vm.steerQueuedAll(thread.id, steerableQueued.map { it.id })
-                                }
+                                    if (steerableQueued.size > 1) "全部$action" else action) { steer(steerableQueued) }
+                            } else if (!queuedExpanded && first.canSendViaCodexWindow(thread.backend, connectorVersion)) {
+                                QueueActionText("直接发送") { sendViaWindow(first) }
                             }
                             // A message queued while Codex waits on a question can go as its answer.
                             val answerText = queuedInstructionBody(first).trim()
-                            if (codexOpenAnswer != null && !failure && first.attachments.isEmpty() && answerText.isNotBlank()) {
+                            if (codexOpenAnswer != null && !failure && !steeringHere && first.attachments.isEmpty() && answerText.isNotBlank()) {
                                 QueueActionIcon(Icons.AutoMirrored.Filled.Reply, "作为回答发送") {
                                     haptics.tick()
                                     if (vm.answerCodexQuestion(thread, codexOpenAnswer, answerText)) vm.removeQueued(thread.id, first.id)
@@ -4702,7 +4718,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                         LazyColumn(Modifier.fillMaxWidth().heightIn(max = maxQueueHeight)) {
                             items(if (queuedExpanded) queued.size else 1, key = { queued[it].id }) { index ->
                                 val instruction = queued[index]
-                                val reason = visibleQueuedInstructionReason(instruction.state, instruction.reason)
+                                val viaWindow = instruction.canSendViaCodexWindow(thread.backend, connectorVersion)
+                                val reason = instruction.queueHint(viaWindow)
                                 val displayText = queuedInstructionBody(instruction)
                                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 7.dp)) {
                                     if (queuedExpanded) HorizontalDivider(color = Divider.copy(alpha = 0.55f), modifier = Modifier.padding(bottom = 5.dp))
@@ -4722,17 +4739,19 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                                         QueueActionIcon(Icons.Default.ContentCopy, "复制待发送 ${index + 1}") {
                                             copyQueuedText(context, displayText.ifBlank { queuedInstructionDisplay(instruction) })
                                         }
-                                        val retrying = instruction.id in retryingQueuedIds
+                                        val retrying = instruction.id in retryingQueuedIds || instruction.id in steering
                                         if (canRetryQueuedInstruction(instruction)) {
                                             QueueActionIcon(Icons.Default.Refresh, if (retrying) "重新发送中" else "重新发送 ${index + 1}", !retrying && !accountSwitching) {
                                                 retryFailedInstruction(instruction)
                                             }
                                         }
-                                        if (canSteerQueuedInstruction(thread.backend, instruction.state, instruction.origin, turnBusy)) {
+                                        if (instruction in steerableQueued) {
                                             QueueActionIcon(if (antigravity) Icons.AutoMirrored.Filled.Send else Icons.Default.AltRoute,
-                                                if (antigravity) "立即发送 ${index + 1}" else "立即引导 ${index + 1}") {
-                                                vm.steerQueued(thread.id, instruction.id)
+                                                if (antigravity) "立即发送 ${index + 1}" else "立即引导 ${index + 1}", !steeringHere) {
+                                                steer(listOf(instruction))
                                             }
+                                        } else if (viaWindow) {
+                                            QueueActionText("直接发送", !steeringHere) { sendViaWindow(instruction) }
                                         }
                                         if (instruction.origin != "desktop" || antigravity || instruction.state in setOf("failed", "uncertain")) {
                                             QueueActionIcon(Icons.Default.Close, if (instruction.state in setOf("failed", "uncertain")) "关闭发送提示 ${index + 1}" else "取消待发送 ${index + 1}", !retrying) {
@@ -5267,6 +5286,13 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
 private fun QueueActionIcon(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     IconButton(onClick, Modifier.size(36.dp), enabled = enabled) {
         Icon(icon, label, Modifier.size(17.dp), tint = Muted.copy(alpha = if (enabled) 1f else 0.5f))
+    }
+}
+
+@Composable
+private fun QueueActionText(label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    TextButton(onClick, Modifier.height(36.dp), enabled = enabled, contentPadding = PaddingValues(horizontal = 10.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = Accent.copy(alpha = if (enabled) 1f else 0.5f))
     }
 }
 
@@ -6164,9 +6190,9 @@ private fun MessageBlock(
                         if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
                     }
                     if (showGeneratedImages && item.generatedImages.isNotEmpty()) {
-                        GeneratedImageSection(item.generatedImages, onImageClick)
+                        HistoryImageStrip(item.generatedImages, onImageClick)
                     }
-                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
+                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick)
                     if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                 } else {
                     Text(itemPreview(item), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, style = MaterialTheme.typography.bodySmall)
@@ -6254,8 +6280,8 @@ private fun CodexMessage(
         }
         if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
         if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
-        if (showGeneratedImages && item.generatedImages.isNotEmpty()) GeneratedImageSection(item.generatedImages, onImageClick)
-        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
+        if (showGeneratedImages && item.generatedImages.isNotEmpty()) HistoryImageStrip(item.generatedImages, onImageClick)
+        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick)
         if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
         item.status?.takeIf { it.contains("fail", true) || it.contains("error", true) || it.contains("cancel", true) }?.let {
             Text(itemStatusLabel(it), color = statusColor(it), style = MaterialTheme.typography.labelSmall)
@@ -6471,8 +6497,8 @@ private fun ChatBubble(item: HistoryItem, user: Boolean, showGeneratedImages: Bo
                             if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
                             if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
                         }
-                        if (showGeneratedImages && item.generatedImages.isNotEmpty()) GeneratedImageSection(item.generatedImages, onImageClick)
-                        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
+                        if (showGeneratedImages && item.generatedImages.isNotEmpty()) HistoryImageStrip(item.generatedImages, onImageClick)
+                        if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick)
                         if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                     }
                 }
@@ -7147,22 +7173,14 @@ private fun InlineComputerImage(source: ComputerFileSource, path: String, alt: S
         }
     }
     val current = shown
-    val shape = RoundedCornerShape(12.dp)
     if (current != null) {
-        Image(
-            current.second.asImageBitmap(),
-            alt.ifBlank { "对话图片" },
-            Modifier.heightIn(max = 360.dp).clip(shape).background(SurfaceAlt)
-                .clickable { source.vm.showFetchedFile(FetchedFile(current.first, path, System.currentTimeMillis())) },
-            contentScale = ContentScale.Fit,
-        )
+        val bitmap = remember(current.second) { current.second.asImageBitmap() }
+        PictureTile(bitmap, alt.ifBlank { "对话图片" }) { source.vm.showFetchedFile(FetchedFile(current.first, path, System.currentTimeMillis())) }
         return
     }
     val known = ChatPictureMemory.shape(id)
-    val room = if (known == null) Modifier.fillMaxWidth().height(140.dp) else with(LocalDensity.current) {
-        Modifier.widthIn(max = known.first.toDp()).heightIn(max = minOf(360.dp, known.second.toDp()))
-    }
-        .aspectRatio(known.first.toFloat() / known.second)
+    val shape = PictureShape
+    val room = if (known == null) Modifier.fillMaxWidth().height(140.dp) else Modifier.pictureSize(known.first, known.second)
     val problem = failed
     Row(
         room.clip(shape).background(SurfaceAlt).then(if (problem != null) Modifier.clickable { attempt++ } else Modifier).padding(horizontal = 14.dp),
@@ -7515,9 +7533,9 @@ private fun ActivityRow(
                     if (item.images.isNotEmpty()) HistoryImageStrip(item.images, onImageClick)
                     if (item.imageRefs.isNotEmpty()) ImageRefsCard(item.id, item.imageRefs, autoLoadsImageRefs(item), onImageClick)
                     if (showGeneratedImages && item.generatedImages.isNotEmpty()) {
-                        GeneratedImageSection(item.generatedImages, onImageClick)
+                        HistoryImageStrip(item.generatedImages, onImageClick)
                     }
-                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick, "生成的图片")
+                    if (showGeneratedImages && item.generatedImageRefs.isNotEmpty()) ImageRefsCard(item.id + ":generated", item.generatedImageRefs, true, onImageClick)
                     if (item.truncated) Text("内容较长，已保留摘要与首尾片段", color = Warm, style = MaterialTheme.typography.labelSmall)
                 }
             }
@@ -7526,110 +7544,11 @@ private fun ActivityRow(
 }
 
 @Composable
-private fun HistoryImageStrip(images: List<HistoryImage>, onImageClick: (HistoryImage) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        images.forEachIndexed { index, image ->
-            HistoryImageThumbnail(image, index, onImageClick)
-        }
-    }
-}
-
-@Composable
-private fun GeneratedImageSection(images: List<HistoryImage>, onImageClick: (HistoryImage) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        Text("生成的图片", color = Accent, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
-        HistoryImageStrip(images, onImageClick)
-    }
-}
-
-@Composable
-private fun HistoryImageThumbnail(image: HistoryImage, index: Int, onClick: (HistoryImage) -> Unit) {
-    data class DecodeState(val bitmap: ImageBitmap? = null, val finished: Boolean = false)
-    val state by produceState<DecodeState>(initialValue = DecodeState(), image.data) {
-        value = DecodeState(withContext(Dispatchers.Default) { decodeDataUri(image.data, 900) }, finished = true)
-    }
-    Surface(
-        Modifier.fillMaxWidth().height(190.dp).clickable(
-            enabled = state.bitmap != null,
-            onClick = { onClick(image) },
-        ).semantics { contentDescription = "电脑端图像 ${index + 1}，点击查看" },
-        color = P.chipAlt,
-        shape = RoundedCornerShape(6.dp),
-    ) {
-        if (state.bitmap != null) {
-            Image(state.bitmap!!, "电脑端图像 ${index + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        } else if (!state.finished) {
-            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = Accent)
-        } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("图像加载失败", color = Muted, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-/**
- * A full-screen image you can pinch to zoom (1× to 6×), drag around while
- * zoomed, and double-tap to zoom in or back out. Panning stops at the edges.
- */
-@Composable
-private fun ZoomableImage(bitmap: ImageBitmap, description: String) {
-    var scale by remember(bitmap) { mutableStateOf(1f) }
-    var offset by remember(bitmap) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    fun clamp(value: androidx.compose.ui.geometry.Offset, zoom: Float): androidx.compose.ui.geometry.Offset {
-        val maxX = size.width * (zoom - 1f) / 2f; val maxY = size.height * (zoom - 1f) / 2f
-        return androidx.compose.ui.geometry.Offset(value.x.coerceIn(-maxX, maxX), value.y.coerceIn(-maxY, maxY))
-    }
-    Image(
-        bitmap, description,
-        Modifier.fillMaxSize()
-            .onSizeChanged { size = it }
-            .pointerInput(bitmap) {
-                detectTapGestures(onDoubleTap = { tap ->
-                    if (scale > 1.05f) { scale = 1f; offset = androidx.compose.ui.geometry.Offset.Zero }
-                    else {
-                        // Zoom toward the tapped point.
-                        val zoom = 2.5f
-                        val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
-                        offset = clamp((center - tap) * (zoom - 1f), zoom); scale = zoom
-                    }
-                })
-            }
-            .pointerInput(bitmap) {
-                detectTransformGestures { centroid, pan, zoomChange, _ ->
-                    val zoom = (scale * zoomChange).coerceIn(1f, 6f)
-                    val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
-                    // Keep the point under the fingers where it is while zooming.
-                    val next = (offset + center - centroid) * (zoom / scale) - center + centroid + pan
-                    scale = zoom
-                    offset = if (zoom <= 1f) androidx.compose.ui.geometry.Offset.Zero else clamp(next, zoom)
-                }
-            }
-            .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
-        contentScale = ContentScale.Fit,
-    )
-}
-
-@Composable
 private fun HistoryImagePreviewDialog(image: HistoryImage, close: () -> Unit) {
     val bitmap by produceState<ImageBitmap?>(initialValue = null, image.data) {
         value = withContext(Dispatchers.Default) { decodeDataUri(image.data, 4096) }
     }
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().padding(12.dp), color = Color(0xFF111315), shape = RoundedCornerShape(8.dp)) {
-            Column {
-                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("电脑端图像", Modifier.weight(1f), color = Color.White, style = MaterialTheme.typography.titleSmall)
-                    IconButton(close) { Icon(Icons.Default.Close, "关闭图像", tint = Color.White) }
-                }
-                Box(Modifier.fillMaxSize().weight(1f), contentAlignment = Alignment.Center) {
-                    if (bitmap != null) ZoomableImage(bitmap!!, "电脑端图像")
-                    else CircularProgressIndicator(color = Accent)
-                }
-            }
-        }
-    }
+    PictureViewer(bitmap, "电脑端图像", "关闭图像", close)
 }
 
 private fun isActivityItem(item: HistoryItem) = item.type in setOf("commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageView", "imageGeneration", "collabAgentToolCall", "error", "turnError")
@@ -8022,9 +7941,8 @@ internal fun imageSizeLabel(bytes: Long): String = when {
 }
 
 /**
- * Screenshots and other images a Claude tool returned. They stay on the
- * computer until asked for, so a session full of screenshots does not load
- * them all; each loads with one tap and is then kept for this app session.
+ * Screenshots and other images a Claude tool returned. Each loads when its row
+ * comes on screen; in light mode it waits for a tap.
  */
 @Composable
 private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Unit) =
@@ -8033,13 +7951,14 @@ private fun ToolImagesCard(item: HistoryItem, onImageClick: (HistoryImage) -> Un
 /**
  * Images kept on the computer (Claude tool screenshots, Codex screenshots and
  * generated pictures from connector 0.2.187). Ones already on this phone show
- * at once; the rest load when [autoLoad] (generated pictures, images in a
- * reply) or with one tap (tool screenshots), so syncing a conversation never
- * downloads pictures nobody looks at.
+ * at once; the rest load when their row comes on screen. Light mode loads only
+ * [autoLoad] ones (generated pictures, images in a reply) and leaves tool
+ * screenshots to a tap. Syncing never downloads pictures nobody looks at.
  */
 @Composable
-private fun ImageRefsCard(key: String, refs: List<HistoryImageRef>, autoLoad: Boolean, onImageClick: (HistoryImage) -> Unit, title: String? = null) {
+private fun ImageRefsCard(key: String, refs: List<HistoryImageRef>, autoLoad: Boolean, onImageClick: (HistoryImage) -> Unit) {
     val source = LocalToolImages.current
+    val lightMode = source?.vm?.lightMode?.collectAsState()?.value ?: true
     val scope = rememberCoroutineScope()
     val loaded = remember(key) { androidx.compose.runtime.mutableStateMapOf<String, HistoryImage>() }
     val loading = remember(key) { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
@@ -8056,34 +7975,23 @@ private fun ImageRefsCard(key: String, refs: List<HistoryImageRef>, autoLoad: Bo
             }
         }
     }
-    LaunchedEffect(key, refs, source) {
+    LaunchedEffect(key, refs, source, lightMode) {
         if (source == null) return@LaunchedEffect
         refs.forEach { ref -> source.vm.diskCachedImage(source.threadId, ref)?.let { loaded[ref.ref] = it } }
-        if (autoLoad) load(refs)
+        load(refs.filter { showsImageRefAtOnce(autoLoad, lightMode, it.bytes) })
     }
-    Surface(Modifier.fillMaxWidth().padding(top = 6.dp), color = P.activity, shape = RoundedCornerShape(12.dp), border = BorderStroke(0.5.dp, Divider)) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val pending = refs.filter { it.ref !in loaded }
-            if (title != null || pending.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.AttachFile, null, Modifier.size(15.dp), tint = Muted)
-                Spacer(Modifier.width(6.dp))
-                val total = refs.sumOf { it.bytes }
-                Text(
-                    title ?: ("${refs.size} 张图片在电脑上" + imageSizeLabel(total).takeIf { it.isNotEmpty() }?.let { "（共 $it）" }.orEmpty()),
-                    Modifier.weight(1f), color = if (title != null) Accent else Muted, style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (title != null) FontWeight.SemiBold else null,
-                )
-                if (pending.isNotEmpty()) {
-                    val busy = pending.any { loading[it.ref] == true }
-                    TextButton({ load(pending) }, enabled = !busy && source != null) {
-                        Text(if (busy) "加载中…" else if (loaded.isEmpty()) "加载图片" else "加载其余", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-            val shown = refs.mapNotNull { loaded[it.ref] }
-            if (shown.isNotEmpty()) HistoryImageStrip(shown, onImageClick)
-            error?.let { Text(it, color = Danger, style = MaterialTheme.typography.labelSmall) }
+    val waiting = refs.filter { it.ref !in loaded && loading[it.ref] != true }
+    val visible = refs.filter { it.ref in loaded || loading[it.ref] == true }
+    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        PictureRow(visible) { index, ref, height ->
+            loaded[ref.ref]?.let { ChatPictureTile(it, index, height, ref.ref, onImageClick) } ?: PicturePlaceholder(ref.ref, height)
         }
+        if (waiting.isNotEmpty() && source != null) Text(
+            (error ?: "${waiting.size} 张图片" + imageSizeLabel(waiting.sumOf { it.bytes }).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()) +
+                if (error != null) "，点按重试" else " · 点按显示",
+            Modifier.clip(RoundedCornerShape(6.dp)).clickable { load(waiting) }.padding(vertical = 8.dp),
+            color = if (error != null) Muted else Accent, style = MaterialTheme.typography.labelMedium,
+        )
     }
 }
 
@@ -8513,20 +8421,7 @@ private fun AttachmentPreviewDialog(item: AttachmentUpload, close: () -> Unit) {
     val preview by produceState<ImageBitmap?>(null, item.localUri) {
         value = withContext(Dispatchers.IO) { decodePreview(context.contentResolver, item.localUri, 2560) }
     }
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().padding(12.dp), color = Color(0xFF111315), shape = RoundedCornerShape(8.dp)) {
-            Column {
-                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(item.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White, style = MaterialTheme.typography.titleSmall)
-                    IconButton(close) { Icon(Icons.Default.Close, "关闭图片", tint = Color.White) }
-                }
-                Box(Modifier.fillMaxSize().weight(1f), contentAlignment = Alignment.Center) {
-                    if (preview != null) ZoomableImage(preview!!, item.name)
-                    else CircularProgressIndicator(color = Accent)
-                }
-            }
-        }
-    }
+    PictureViewer(preview, item.name, "关闭图片", close)
 }
 
 private fun isImageAttachment(item: AttachmentUpload): Boolean {
@@ -8544,7 +8439,7 @@ private fun decodePreview(resolver: android.content.ContentResolver, rawUri: Str
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options)?.asImageBitmap() }
 }.getOrNull()
 
-private fun decodeDataUri(raw: String, maxSide: Int): ImageBitmap? = runCatching {
+internal fun decodeDataUri(raw: String, maxSide: Int): ImageBitmap? = runCatching {
     val comma = raw.indexOf(',')
     if (comma <= 0 || !raw.startsWith("data:image/", true)) return@runCatching null
     val bytes = Base64.decode(raw.substring(comma + 1), Base64.DEFAULT)

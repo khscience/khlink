@@ -162,6 +162,18 @@ class ThreadOrderingTest {
     }
 
     @Test
+    fun chatsOfOneMinuteKeepTheirTitleOrderWhileTheyUpdate() {
+        val minute = 1_800_000_000_000L
+        fun chat(title: String, at: Long) = thread(title, minute + at)
+        val rows = listOf(chat("10 笔记", 50_000), chat("安全巡检", 59_000), chat("2 看板", 1_000), chat("最后更新", 60_000))
+        val expected = listOf("最后更新", "2 看板", "10 笔记", "安全巡检")
+        assertEquals(expected, sortThreadSummaries(rows).map { it.id })
+        assertEquals(expected, wechatListOrder(rows, emptyList()).map { it.id })
+        val updated = rows.map { if (it.id == "2 看板") it.copy(updatedAt = minute + 30_000) else it }
+        assertEquals(expected, sortThreadSummaries(updated.reversed()).map { it.id })
+    }
+
+    @Test
     fun pinnedTasksWithMissingOrdinalDoNotJumpAheadOfDesktopOrderedPins() {
         val rows = listOf(
             thread("pin-missing", 100, pinned = true, pinOrder = -1),

@@ -87,7 +87,10 @@ function Get-CodexWindow {
 }
 function Get-ActiveTitle($w) {
   $doc = $w.FindFirst($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)))
-  if ($doc) { $doc.Current.Name.Trim() }
+  if (-not $doc) { return }
+  $shown = $doc.Current.Name.Trim()
+  if (Test-CodexTitle $shown $title) { return $title }
+  $shown
 }
 # What the open conversation shows: changes when the window moves to another
 # task even if both have the same title.
@@ -175,6 +178,9 @@ if ([KhLink.CodexWindowState]::IsIconic($handle)) {
   if ([KhLink.CodexWindowState]::IsIconic($handle)) { Out-Result $false 'desktop_not_ready' 'not_sent' 'Codex Desktop could not restore its editor' }
   $w = $AE::FromHandle($handle)
 }
+# Two tasks can start with the same words, so a title the window cuts is as
+# ambiguous as a shared one.
+if (Test-CodexTitleCanBeCut $title) { $SharedTitle = $true }
 if ($SharedTitle -or (Get-ActiveTitle $w) -ne $title) {
   # The task id is the identity; the title only confirms the window shows it.
   $before = if ($SharedTitle) { Get-PageFingerprint $w } else { '' }

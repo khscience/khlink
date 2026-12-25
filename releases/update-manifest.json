@@ -2,12 +2,24 @@
   "schemaVersion": 1,
   "channel": "stable",
   "android": {
-    "versionName": "0.4.32",
-    "versionCode": 502,
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.32.apk",
-    "sha256": "e7629f187b17271ef02ab841905d1901c3dc55b3e91eb3602a0bab1a602c06af",
-    "notes": "手机对 Skydive 说话更省流量，回复里的图片直接显示。\n语音压缩后再传，说话停顿时不传声音。需要电脑端也更新，电脑是旧版时按原来的方式传。\n画质旁边显示本次共享用了多少中转流量。\n智能体在回复里贴的图片直接显示在对话中，点开可看大图。图片在电脑上更新后，手机会换成新的。轻量模式下仍是链接，点了才下载。",
+    "versionName": "0.4.35",
+    "versionCode": 505,
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.35.apk",
+    "sha256": "eecf69f8ba0c4d96192a15c9f0e671bfd2bb547473bfe05e09a3daf33ccbc711",
+    "notes": "协作页的对话排版和单独对话看齐：正文字号、行距、列表缩进、文件链接、标题栏和输入框都一致。聊天软件主题下，点标题展开连接状态和模型设置。\n任务清单默认收起，点一下再展开。单独打开的对话里，全部完成的清单收进对话，不再占着输入框上方。\n对话列表里同一分钟更新的对话按标题首字排序，协作页里正在运行的对话位置固定，不再来回跳。\n协作页里 Codex 的提问卡改成和单独对话一样：和回复对齐、选项整行排列，回答过的提问留在对话里并写明选了什么。标题很长时不再盖住返回和更多按钮。",
     "history": [
+      {
+        "version": "0.4.35",
+        "notes": "协作页的对话排版和单独对话看齐：正文字号、行距、列表缩进、文件链接、标题栏和输入框都一致。聊天软件主题下，点标题展开连接状态和模型设置。\n任务清单默认收起，点一下再展开。单独打开的对话里，全部完成的清单收进对话，不再占着输入框上方。\n对话列表里同一分钟更新的对话按标题首字排序，协作页里正在运行的对话位置固定，不再来回跳。\n协作页里 Codex 的提问卡改成和单独对话一样：和回复对齐、选项整行排列，回答过的提问留在对话里并写明选了什么。标题很长时不再盖住返回和更多按钮。"
+      },
+      {
+        "version": "0.4.34",
+        "notes": "待发送里加回「直接发送」：电脑上的 Codex 正在执行任务时，点一下就能把这条消息立即加入当前任务，不用等它结束。\n「直接发送」会借用一次电脑上的 Codex 窗口，只对点的这一条生效。需要电脑连接器 0.4.36 或更高版本。\n智能体查看或截取的图片直接显示在对话里，不用再点「加载图片」。轻量模式下仍是点按才加载，省流量。\n图片去掉外框和底板，按原比例显示。打开后全屏铺满，轻点就能关闭，双指或双击可放大。"
+      },
+      {
+        "version": "0.4.33",
+        "notes": "待发送里点「立即引导」或「立即发送」后，手机会显示进度和结果。连续点按不会重复提交同一条消息。\n原 Codex 窗口已经接收的消息会显示排队原因和发送时机，不再显示无法使用的引导按钮。\n批量发送时，手机只移走电脑明确确认的消息。引导失败不会把原来的排队消息误报成发送失败。"
+      },
       {
         "version": "0.4.32",
         "notes": "手机对 Skydive 说话更省流量，回复里的图片直接显示。\n语音压缩后再传，说话停顿时不传声音。需要电脑端也更新，电脑是旧版时按原来的方式传。\n画质旁边显示本次共享用了多少中转流量。\n智能体在回复里贴的图片直接显示在对话中，点开可看大图。图片在电脑上更新后，手机会换成新的。轻量模式下仍是链接，点了才下载。"
@@ -634,19 +646,35 @@
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-android-0.4.32.apk",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.32.apk"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-android-0.4.35.apk",
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25.5/khLink-android-0.4.35.apk",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-android-0.4.35.apk",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-android-0.4.35.apk",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.35.apk"
     ]
   },
   "windowsConnector": {
-    "version": "0.4.33",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.33.tgz",
-    "sha256": "b9d5b664f7e7a6a2f42fa1815c76cbceef5cb64ac5d1d57f248b401a2dca85da",
-    "notes": "手机语音更省流量，连接器不再定时卡顿。\n支持新版手机的压缩语音，停顿时不断开。旧版手机照常能用。\n查找 Codex 版本、读取正在写入的对话文件、扫描反重力对话时，不再让整个连接器停下来等。\n反重力项目列表从约 10 秒缩短到不到 0.1 秒（本机实测）。",
+    "version": "0.4.37",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.37.tgz",
+    "sha256": "44878c64c2d64af02e08ee07714136bd7dcdc6cdd668e8e2729666eeaaa19334",
+    "notes": "修复标题较长（约 60 个字以上）的 Codex 对话里，手机上点选项回答总是提示“暂时无法安全识别”、送不到电脑的问题。\n如果有另一个对话在电脑上显示的标题完全一样，会先确认打开的是正确的那个，分不清时不会代答。",
     "history": [
+      {
+        "version": "0.4.37",
+        "notes": "修复标题较长（约 60 个字以上）的 Codex 对话里，手机上点选项回答总是提示“暂时无法安全识别”、送不到电脑的问题。\n如果有另一个对话在电脑上显示的标题完全一样，会先确认打开的是正确的那个，分不清时不会代答。"
+      },
+      {
+        "version": "0.4.36",
+        "notes": "支持手机「直接发送」：后台模式下，也可以把排队的 Codex 消息通过电脑窗口立即加入当前任务，只对点的这一条生效。\n如果电脑输入框里有草稿，或窗口暂时不能用，消息会放回原来的队列，不会丢失，也不会重复发送。"
+      },
+      {
+        "version": "0.4.35",
+        "notes": "修复 Claude 对话已经结束、手机却一直显示「等你批准」又点不动的问题。连接器重启后也不会再把旧的批准提示翻出来。"
+      },
+      {
+        "version": "0.4.34",
+        "notes": "手机点「立即引导」时，如果另一个 Codex 窗口正在执行任务，原来排队的消息仍会交给同一对话，当前轮结束后自动发送。\n长对话检查超时时，不再每隔半分钟反复等待。已提交但未确认的消息不会自动重复发送。"
+      },
       {
         "version": "0.4.33",
         "notes": "手机语音更省流量，连接器不再定时卡顿。\n支持新版手机的压缩语音，停顿时不断开。旧版手机照常能用。\n查找 Codex 版本、读取正在写入的对话文件、扫描反重力对话时，不再让整个连接器停下来等。\n反重力项目列表从约 10 秒缩短到不到 0.1 秒（本机实测）。"
@@ -750,39 +778,35 @@
       {
         "version": "0.4.7",
         "notes": "修复反重力会话在空闲时也被反复上传：查询反重力额度时会碰到会话文件，连接器误以为有新内容，每两分钟把几十个会话重传一遍。现在只在真有新内容时上传，流量和服务器写入大幅减少。"
-      },
-      {
-        "version": "0.4.6",
-        "notes": "反重力后台启动偶尔卡在登录验证超时，现在会自动换一个新进程重试。\n反重力连续对话时后台进程多保留一会儿，减少重复启动。"
-      },
-      {
-        "version": "0.4.5",
-        "notes": "Claude 桌面版改用独立安装包（不再是应用商店版）后，手机发给 Claude Code 的消息会提示找不到输入框、标签也显示未打开。现在两种安装方式都能识别，手机发送和打开会话恢复正常。"
-      },
-      {
-        "version": "0.4.4",
-        "notes": "反重力的回复可从本机直接显示。中转连接失败时，打开对话仍能看到原会话的新内容，恢复连接后继续同步。"
-      },
-      {
-        "version": "0.4.3",
-        "notes": "反重力后台任务正在启动或执行时，自动更新会等它结束。手动重载会保存中断状态及待发消息；连接器重新启动后会核对原后台进程，避免把已经退出的任务一直显示为运行中。"
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-connector-0.4.33.tgz",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.33.tgz"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-connector-0.4.37.tgz",
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25.5/khLink-connector-0.4.37.tgz",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-connector-0.4.37.tgz",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25.5-dist/khLink-connector-0.4.37.tgz",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.37.tgz"
     ]
   },
   "windowsDesktop": {
-    "version": "0.4.23",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.23_x64-setup.exe",
-    "sha256": "065b6ea1b27744a1bd3de256c0a1b43abcfeb80873d74ed6005b4d1b978efb66",
-    "sizeBytes": 44593747,
-    "notes": "内置连接器 0.4.33：手机对 Skydive 说话更省流量，后台不再定时卡顿几秒。",
+    "version": "0.4.26",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.26_x64-setup.exe",
+    "sha256": "8db600d40ae180fad9244996cb342bf3e87d0c9fdf83c0f2a7222f5831c5ca2d",
+    "sizeBytes": 44594129,
+    "notes": "内置连接器 0.4.37：修复标题较长的 Codex 对话里，手机上点选项回答送不到电脑的问题。",
     "history": [
+      {
+        "version": "0.4.26",
+        "notes": "内置连接器 0.4.37：修复标题较长的 Codex 对话里，手机上点选项回答送不到电脑的问题。"
+      },
+      {
+        "version": "0.4.25",
+        "notes": "内置连接器 0.4.36：支持手机「直接发送」，把排队的 Codex 消息立即加入当前任务。\n工作台里已在原 Codex 对话排队的消息，也可以点「用原窗口发送」。"
+      },
+      {
+        "version": "0.4.24",
+        "notes": "内置连接器 0.4.35：修复手机一直显示「等你批准」、点了没有反应的问题。\n手机点「立即引导」或排队的 Codex 消息更可靠：任务由电脑上的 Codex 窗口执行时，消息会稳妥排进原对话。"
+      },
       {
         "version": "0.4.23",
         "notes": "内置连接器 0.4.33：手机对 Skydive 说话更省流量，后台不再定时卡顿几秒。"
@@ -890,23 +914,11 @@
       {
         "version": "0.3.4",
         "notes": "新增「账号 → 手机命令行」：开启后，你允许的手机可以在这台电脑上运行回复里的命令。在这里开关、允许或移除手机、设置单条命令最长运行时间、查看运行记录，也可以一键关闭并停止所有命令。\n内置后台连接器 0.3.14。"
-      },
-      {
-        "version": "0.3.3",
-        "notes": "桌面端更新升级为一键全自动流程：点击「更新」后自动从签名清单下载并校验安装包（实时显示下载进度），直接原地覆盖安装并自动重启 khLink，不再需要手动打开安装包或先卸载旧版。\n内置最新版后台连接器 0.3.2 与 Cloudflare 签名版 cloudflared 2026.5.0。"
-      },
-      {
-        "version": "0.3.0",
-        "notes": "khLink 三端（手机端、电脑连接器、Windows 桌面端）即日起统一版本号体系，同步升级至 `0.3.0`；\n二合一 Windows 桌面安装包内置最新 `0.3.0` 连接器（含 Claude Desktop 新版顶栏发送修复、反重力计划步骤清单同步等全部最新修复）与签名 `cloudflared 2026.5.0`。"
-      },
-      {
-        "version": "0.1.54",
-        "notes": "修复 Windows OAuth 登录本地回调偶发非阻塞读取返回 HTTP 400 的问题，并校验登录授权跳转地址仅允许安全协议\n修复账户查询遇 401 时未先尝试刷新令牌或并发刷新后误清空 30 天登录会话、绑定第一台手机后无法继续绑定第二台以及最小化后点击托盘无法唤起窗口的问题\n修复直连二维码与配对弹窗跨异步轮询竞态及定时器泄漏，强化诊断日志渲染防注入与更新包下载体积及版本号校验"
       }
     ],
     "urls": [
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-windows-0.4.23-x64-setup.exe",
-      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.23_x64-setup.exe"
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25.5/khLink-windows-0.4.26-x64-setup.exe",
+      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.26_x64-setup.exe"
     ]
   },
   "minimumProtocolVersion": 1,

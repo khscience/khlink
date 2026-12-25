@@ -546,8 +546,11 @@ with sync_playwright() as pw:
         if not panel.evaluate('p => p.open'):
             panel.locator('summary').click()
         expect(panel.get_by_role('button', name='取消', exact=True)).to_be_visible()
-        assert panel.get_by_role('button', name='用原窗口发送').count() == 0
         assert panel.get_by_role('button', name='立即引导').count() == 0
+        panel.get_by_role('button', name='用原窗口发送').click()
+        p.get_by_role('dialog').get_by_role('button', name='用原窗口发送', exact=True).click()
+        p.wait_for_function("queuePackets.at(-1)?.args.id === 'ticket' && queuePackets.at(-1).args.sendViaWindowOnce === true")
+        p.evaluate("()=>{queueFixtures.codex=[];finishQueue({accepted:true})}")
         click('.wb-thread-row[data-id="claude"]')
         p.evaluate("()=>{delete window.queueFixtures;emitStatus('codex','idle')}")
         # Several workbench renders must still install only one document drop handler.

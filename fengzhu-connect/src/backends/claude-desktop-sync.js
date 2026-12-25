@@ -38,7 +38,7 @@ function claudeExecFor(owner, platform = process.platform) {
   return owner._claudeMacExec;
 }
 const { encryptJson } = require('../crypto');
-const { ClaudeDesktopStore, findDesktopClaudeBin, realDesktopPath, probeModels, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, transcriptPath, prettyModelId, START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY } = require('./claude-desktop');
+const { ClaudeDesktopStore, findDesktopClaudeBin, realDesktopPath, probeModels, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, promptRejected, transcriptPath, prettyModelId, START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY } = require('./claude-desktop');
 const { readDesktopQueue } = require('./claude-desktop');
 const { reduceQueue } = require('./claude-desktop-queue');
 const { encodeClaudeRequestMarker } = require('../request-marker');
@@ -492,6 +492,24 @@ const methods = {
     };
   },
 
+  // A prompt the log still lists although it is over.
+  claudePromptClosed(prior, session, prompt) {
+    const file = transcriptPath(session.cwd, session.cliSessionId, this.claudeDesktop?.projectsRoot);
+    const known = prior?.waitingRequestId === prompt.requestId ? prior.waitingDetail : null;
+    if (known?.toolUseId && toolUseAnswered(file, known.toolUseId)) return true;
+    // A suggested session's card and the trust dialog are not from the permission log.
+    if (prompt.tool === TRUST_TOOL || prompt.tool === START_SESSION_TOOL || !prompt.at) return false;
+    if (prior?.closedPromptId && (prior.closedPromptId === prompt.requestId || prompt.at < prior.closedPromptAt)) return true;
+    if (known?.toolUseId || !file) return false;
+    let mtimeMs = 0; try { mtimeMs = fs.statSync(file).mtimeMs; } catch { return false; }
+    this._claudeRejectChecks ||= new Map();
+    const cached = this._claudeRejectChecks.get(session.desktopId);
+    if (cached?.requestId === prompt.requestId && cached.mtimeMs === mtimeMs) return cached.rejected;
+    const rejected = promptRejected(file, prompt);
+    this._claudeRejectChecks.set(session.desktopId, { requestId: prompt.requestId, mtimeMs, rejected });
+    return rejected;
+  },
+
   // The question / command behind a desktop prompt, read once per prompt.
   claudeWaitingDetail(prior, session, prompt, snapshot = null) {
     if (!prompt) return { waitingRequestId: null, waitingDetail: null };
@@ -695,10 +713,14 @@ const methods = {
         // The permission log never closes a scheduled run's request that was
         // denied when the run ended (2026-11-29: the phone kept offering "允许一次"
         // for it). The transcript's result for the same tool call closes it.
+        // What closed is remembered: a restarted connector reads the same log
+        // again and put a closed request back up, with nothing left to answer
+        // (2026-12-25: "等你批准：Bash" for hours after it was denied).
         const logged = prompts.get(session.desktopId);
-        if (logged && prior?.waitingRequestId === logged.requestId && prior.waitingDetail?.toolUseId
-          && toolUseAnswered(transcriptPath(session.cwd, session.cliSessionId, this.claudeDesktop?.projectsRoot), prior.waitingDetail.toolUseId)) {
-          console.log(`[fengzhu-connect] desktop prompt ${logged.requestId} closed by its tool result`);
+        let closed = { closedPromptId: prior?.closedPromptId || null, closedPromptAt: prior?.closedPromptAt || 0 };
+        if (logged && this.claudePromptClosed(prior, session, logged)) {
+          closed = { closedPromptId: logged.requestId, closedPromptAt: logged.at || 0 };
+          if (prior?.closedPromptId !== logged.requestId) console.log(`[fengzhu-connect] desktop prompt ${logged.requestId} closed by its tool result`);
           this.claudeDesktop.dismissPrompt?.(logged.requestId);
           prompts.delete(session.desktopId);
         }
@@ -719,7 +741,7 @@ const methods = {
           desktopLive: liveIds.has(session.cliSessionId),
           ...claudeWaiting(session, prompts.get(session.desktopId), desktopUnread || (session.focusedAt || 0) < (session.updatedAt || 0), prior),
           ...this.claudeWaitingDetail(prior, session, prompts.get(session.desktopId), session.desktopId === focusedDesktopId ? visiblePermission : null),
-          desktopUnread,
+          desktopUnread, ...closed,
         };
         if (sameFields(prior, next, Object.keys(next))) continue;
         if (!sameFields(prior, next, ['pinned', 'pinOrder', 'archived'])) indexChanged.add(threadId);

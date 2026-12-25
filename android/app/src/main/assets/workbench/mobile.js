@@ -251,6 +251,8 @@ let revealFieldFrame = 0;
 function revealFocusedModalField() {
   revealFieldFrame = 0;
   const field = document.activeElement;
+  // The question card scrolls inside its own space, which shrinks with the keyboard.
+  if (field?.matches('.wb-interact-tray .wb-question-custom')) { field.closest('.wb-q-custom-row, .wb-interact-actions').scrollIntoView({block:'nearest'}); return; }
   if (!field?.matches('#wb-modal-root textarea, #wb-modal-root input:not([type="checkbox"]):not([type="radio"])')) return;
   const modal = field.closest('.wb-modal');
   if (!modal) return;
@@ -261,12 +263,47 @@ function revealFocusedModalField() {
   if (rect.top < top) modal.scrollTop += rect.top - top;
   else if (rect.bottom > bottom) modal.scrollTop += Math.min(rect.bottom - bottom, rect.top - top);
 }
+let revealFieldSettled = 0;
 function scheduleFocusedModalField() {
+  // Once more when the keyboard has stopped moving: the page can still be sizing on the first frame.
+  clearTimeout(revealFieldSettled);
+  revealFieldSettled = setTimeout(revealFocusedModalField, 220);
   if (!revealFieldFrame) revealFieldFrame = requestAnimationFrame(revealFocusedModalField);
 }
 document.addEventListener('focusin', scheduleFocusedModalField);
 window.addEventListener('resize', scheduleFocusedModalField);
 window.visualViewport?.addEventListener('resize', scheduleFocusedModalField);
+
+// The chat theme's title bar is the name alone. A tap on it shows the
+// connection and the model, as in the native conversation.
+let headOpenFor = '';
+const headCenter = document.querySelector('.mobile-head-center');
+const headFolds = () => document.documentElement.dataset.skin === 'wechat' &&
+  document.body.classList.contains('detail') && lastDetailMeta?.kind === 'thread';
+function syncHeadDetails() {
+  const folds = headFolds();
+  const open = folds && Boolean(lastDetailMeta.id) && headOpenFor === lastDetailMeta.id;
+  if (!open) headOpenFor = '';
+  document.body.classList.toggle('head-open', open);
+  if (folds) {
+    headCenter.setAttribute('role', 'button');
+    headCenter.setAttribute('aria-expanded', String(open));
+    headCenter.setAttribute('aria-label', `${lastDetailMeta.title || '会话'}，${open ? '收起' : '显示'}连接和模型`);
+  } else for (const name of ['role', 'aria-expanded', 'aria-label']) headCenter.removeAttribute(name);
+}
+headCenter.addEventListener('click', () => {
+  if (!headFolds()) return;
+  headOpenFor = headOpenFor ? '' : lastDetailMeta.id;
+  syncHeadDetails();
+});
+
+// Where the minimal theme's model button sits: beside the connection, on the title bar's second row.
+const headSize = new ResizeObserver(() => {
+  document.body.style.setProperty('--head-state-width', Math.ceil(headSub.offsetWidth) + 'px');
+  document.body.style.setProperty('--head-height', Math.ceil(headSub.closest('.mobile-head').offsetHeight) + 'px');
+});
+headSize.observe(headSub);
+headSize.observe(headSub.closest('.mobile-head'));
 
 function renderMobileHead() {
   scheduleQuotaRail();
@@ -288,6 +325,7 @@ function renderMobileHead() {
   const inDetail = document.body.classList.contains('detail');
   document.body.dataset.detailKind = (inDetail && lastDetailMeta?.kind) ? lastDetailMeta.kind : '';
   document.body.dataset.detailBackend = inDetail && lastDetailMeta?.kind === 'thread' ? lastDetailMeta.backend || '' : '';
+  syncHeadDetails();
   if (!inDetail || !lastDetailMeta) {
     headTitle.textContent = '协作工作台';
     headSub.hidden = true;
@@ -306,7 +344,7 @@ function renderMobileHead() {
   const stateText = ({online:'电脑在线', waiting:'等你回复', busy:'正在运行', background:'后台运行中', connecting:'连接中', offline:'电脑离线'})[light];
   if (lastDetailMeta.kind === 'thread') {
     const muted = Boolean(lastDetailMeta.id && window.KhWorkbench?.isThreadMuted?.(lastDetailMeta.id));
-    const agentLabel = lastDetailMeta.subtitle ? ` · ${escHtml(lastDetailMeta.subtitle)}` : '';
+    const agentLabel = lastDetailMeta.subtitle ? `<span class="m-sub-agent"> · ${escHtml(lastDetailMeta.subtitle)}</span>` : '';
     const muteLabel = muted ? ' · 已关闭提醒' : '';
     const stateLabel = `<span class="m-sub-dot is-${light}"></span><span class="m-sub-state is-${light}">${stateText}</span>${agentLabel}${muteLabel}`;
     headSub.innerHTML = stateLabel;

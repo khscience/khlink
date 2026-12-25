@@ -36,9 +36,14 @@ function Get-Window {
   }
   return $best
 }
+. (Join-Path $PSScriptRoot 'codex-desktop-steer-logic.ps1')
 function Get-Title($window) {
   $doc = $window.FindFirst($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)))
-  if ($doc) { return $doc.Current.Name.Trim() }
+  if (-not $doc) { return }
+  $shown = $doc.Current.Name.Trim()
+  # The window cuts long titles; the caller refuses active look-alikes.
+  if (Test-CodexTitle $shown $data.title) { return $data.title }
+  return $shown
 }
 function Elements($parent, $type) {
   return @($parent.FindAll($Scope, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type))) |
@@ -68,11 +73,11 @@ function Get-Card($window) {
   # When an archived namesake may already be open, the heading alone cannot
   # confirm navigation. Only a current, active sidebar row can identify it.
   if ($requireSelectedRow) {
-    $named = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $data.title)
-    $selected = @($window.FindAll($Scope, $named) | Where-Object {
-      $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+    $rows = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $selected = @($window.FindAll($Scope, $rows) | Where-Object {
       $_.Current.ClassName -like '*app-action-sidebar-thread-selected*' -and
-      ($_.Current.ClassName -split ' ') -ccontains 'bg-secondary-ghost-hover'
+      ($_.Current.ClassName -split ' ') -ccontains 'bg-secondary-ghost-hover' -and
+      (Test-CodexTitle $_.Current.Name $data.title)
     })
     if ($selected.Count -ne 1) { return $null }
   }

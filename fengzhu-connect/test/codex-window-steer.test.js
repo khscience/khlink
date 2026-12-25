@@ -340,6 +340,26 @@ $no = @('发送消息？', '清空队列', '发送消息')
   assert.equal(result.idleSend, 'send');
 });
 
+test('Windows recognizes the title Codex cuts at 60 characters, and nothing shorter or different', { skip: process.platform !== 'win32' }, () => {
+  const logic = path.join(__dirname, '..', 'scripts', 'codex-desktop-steer-logic.ps1').replace(/'/g, "''");
+  const script = `
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+. '${logic}'
+$full = ('甲乙丙丁戊己庚辛壬癸' * 6) + '后面还有很多字'
+$cut = $full.Substring(0, 59) + [char]0x2026
+@{ same = Test-CodexTitle '18-1 插件' '18-1 插件'
+ cut = Test-CodexTitle $cut $full
+ other = Test-CodexTitle $cut ('别' + $full)
+ short = Test-CodexTitle ('甲乙' + [char]0x2026) '甲乙丙丁'
+ noDots = Test-CodexTitle $full.Substring(0, 59) $full
+ empty = Test-CodexTitle '' ''
+ ambiguous = Test-CodexTitleCanBeCut $full
+ plain = Test-CodexTitleCanBeCut '18-1 插件' } | ConvertTo-Json -Compress
+`;
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 15000 });
+  assert.deepEqual(JSON.parse(out.trim()), { same: true, cut: true, other: false, short: false, noDots: false, empty: false, ambiguous: true, plain: false });
+});
+
 test('Windows composer waits through stale reads and preserves a complete multiline answer', { skip: process.platform !== 'win32' }, () => {
   const logic = path.join(__dirname, '..', 'scripts', 'codex-desktop-steer-logic.ps1').replace(/'/g, "''");
   const answer = '<send_user_message_question_reply>\n[{"questionItemId":"选项1","question":"想去哪？","answer":"公园"}]\n</send_user_message_question_reply>';

@@ -669,6 +669,37 @@ function toolUseAnswered(file, toolUseId, tailBytes = 1024 * 1024) {
   return text.includes(`"tool_use_id":"${toolUseId}"`);
 }
 
+// How Claude Code records a call that was denied or whose turn was stopped.
+const REJECTED_RESULT = /^(?:The user doesn't want to proceed with this tool use|\[Tool call skipped: your task was stopped)/;
+const resultText = (content) => (Array.isArray(content) ? content.map((part) => part?.text || '').join('\n') : String(content || ''));
+
+/**
+ * Whether the call a prompt was put up for has since been denied or stopped.
+ * For a prompt whose call is not known (the connector started after it closed):
+ * the last call of that tool made before the prompt, rejected after it.
+ */
+function promptRejected(file, { tool, at } = {}, tailBytes = 1024 * 1024) {
+  if (!file || !tool || !at) return false;
+  let size; try { size = fs.statSync(file).size; } catch { return false; }
+  const start = Math.max(0, size - tailBytes);
+  const fd = fs.openSync(file, 'r');
+  let text;
+  try { const buffer = Buffer.alloc(size - start); fs.readSync(fd, buffer, 0, buffer.length, start); text = buffer.toString('utf8'); } finally { fs.closeSync(fd); }
+  const lines = text.split('\n'); if (start > 0) lines.shift();
+  let call = null; const rejected = new Map();
+  for (const line of lines) {
+    if (!line.includes('tool_use') && !line.includes('tool_result')) continue;
+    let row; try { row = JSON.parse(line); } catch { continue; }
+    const time = Date.parse(row?.timestamp || ''); if (!time) continue;
+    for (const block of Array.isArray(row.message?.content) ? row.message.content : []) {
+      // The desktop log has whole seconds.
+      if (row.type === 'assistant' && block?.type === 'tool_use' && block.name === tool && time < at + 1000) call = block.id;
+      else if (row.type === 'user' && block?.type === 'tool_result' && block.is_error && time >= at && REJECTED_RESULT.test(resultText(block.content))) rejected.set(block.tool_use_id, time);
+    }
+  }
+  return !!call && rejected.has(call);
+}
+
 const clipText = (value, max) => { const s = String(value ?? ''); return s.length > max ? `${s.slice(0, max)}…` : s; };
 function describeToolUse(call) {
   const input = call.input || {};
@@ -768,6 +799,9 @@ function probeModels(bin, { spawnFn = spawn, env = process.env, timeoutMs = 30_0
 const PERMISSION_EMITTED = /^(\S+ \S+) \[\w+\] Emitted tool permission request (\S+) for (\S+) in session (local_[0-9a-f-]{36})/;
 const PERMISSION_RECEIVED = /Received permission response for (\S+):/;
 const PERMISSION_ABORTED = /\] Permission request (\S+) for \S+ (?:aborted|cancell?ed|timed out|expired)\b/;
+// A scheduled run's prompt nobody answered is denied after ~48 minutes, with
+// only this line: "Session local_… : denied 1 permission prompt(s) unanswered for 2903s".
+const PERMISSION_UNANSWERED = /^(\S+ \S+) \[\w+\] \[CCD\] Session (local_[0-9a-f-]{36}): denied \d+ permission prompt\(s\) unanswered for (\d+)s/;
 const PENDING_MAX_AGE_MS = 24 * 3600_000;
 // "[CCD] side session offered task_x <- local_<session>": that session now waits
 // on a New session / Do it here card. Its answer, or expiry, is logged too.
@@ -829,6 +863,12 @@ class DesktopPermissionLog {
       if (m) { this.pending.set(m[2], { requestId: m[2], tool: m[3], desktopId: m[4], at: Date.parse(m[1].replace(' ', 'T')) || Date.now() }); continue; }
       m = PERMISSION_ABORTED.exec(line);
       if (m) { this.pending.delete(m[1]); continue; }
+      m = PERMISSION_UNANSWERED.exec(line);
+      if (m) {
+        const asked = Date.parse(m[1].replace(' ', 'T')) - Number(m[3]) * 1000;
+        for (const [id, item] of this.pending) if (item.desktopId === m[2] && item.at <= asked + 5000) this.pending.delete(id);
+        continue;
+      }
       m = PERMISSION_RECEIVED.exec(line);
       if (m) {
         const answered = this.pending.get(m[1]);
@@ -1262,7 +1302,7 @@ class ClaudeDesktopStore {
 
 module.exports = {
   DesktopPermissionLog, claudeAppDir, realDesktopPath, ClaudeDesktopStore, findDesktopClaudeBin, probeModels, modelLabel, prettyModelId,
-  transcriptItems, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, transcriptPath, projectDirName,
+  transcriptItems, readTranscript, forEachTranscriptChunk, readTranscriptImage, peekTranscriptState, pendingToolUse, toolUseAnswered, promptRejected, transcriptPath, projectDirName,
   START_SESSION_TOOL, OFFER_NEW, OFFER_HERE, BRANCH_TOOL, BRANCH_NEW, BRANCH_STAY,
   readDesktopQueue: (file, maxBytes) => require('./claude-desktop-queue').readQueue(file, userText, maxBytes, withoutLeadingReminders),
   snappyDecompress, tableEntries, logBatches, readLocalStorage,

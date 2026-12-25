@@ -11,14 +11,14 @@ from workbench_list_search import ORIGIN, serve
 
 FIXTURE = """
 const threads = [
-  {id:'recent',title:'光谱报告',backend:'codex',cwd:'C:/lab',updatedAt:4000},
-  {id:'old',title:'早期笔记',backend:'hermes',cwd:'C:/archive',updatedAt:1000},
-  {id:'pin',title:'参照样例',backend:'pi',cwd:'C:/reference',pinned:true,updatedAt:2000},
-  {id:'live',title:'待审样本',backend:'claude',cwd:'C:/samples',status:'waiting_for_input',updatedAt:6000},
+  {id:'recent',title:'光谱报告',backend:'codex',cwd:'C:/lab',updatedAt:4*60000},
+  {id:'old',title:'早期笔记',backend:'hermes',cwd:'C:/archive',updatedAt:1*60000},
+  {id:'pin',title:'参照样例',backend:'pi',cwd:'C:/reference',pinned:true,updatedAt:2*60000},
+  {id:'live',title:'待审样本',backend:'claude',cwd:'C:/samples',status:'waiting_for_input',updatedAt:6*60000},
 ];
 const groups = [
-  {id:'quiet',name:'资料组',mode:'parallel',members:[{threadId:'recent',backend:'codex',role:'记录'}],updatedAt:3000},
-  {id:'review',name:'校验组',mode:'teamwork',members:[],pendingRelays:[{},{}],updatedAt:5000},
+  {id:'quiet',name:'资料组',mode:'parallel',members:[{threadId:'recent',backend:'codex',role:'记录'}],updatedAt:3*60000},
+  {id:'review',name:'校验组',mode:'teamwork',members:[],pendingRelays:[{},{}],updatedAt:5*60000},
 ];
 window.testRequest=async(method,path)=>{
   if (path==='/workbench/bootstrap') return {storageScope:'pc',workspace:'C:/lab',threads,groups,seq:1};
@@ -119,6 +119,47 @@ window.testRequest = async (method, path) => {
     assert ids() == ['just-a', 'just-m', 'just-z', 'min1-a', 'min1-b', 'min2'], ids()
     page.close()
     print('desktop stable relative-time bucket + title tie-break sorting PASS', flush=True)
+
+
+def verify_mobile_minute_order(browser):
+    """On the phone, rows of one clock minute and running rows hold their title order."""
+    fixture = """
+const minute = Math.floor(Date.now() / 60000) * 60000 - 6 * 3600000;
+const threads = [
+  {id:'run-b',title:'方案评审',backend:'codex',cwd:'C:/lab',status:'running',updatedAt:minute + 61000},
+  {id:'run-a',title:'安全巡检',backend:'claude',cwd:'C:/lab',status:'running',updatedAt:minute},
+  {id:'same-10',title:'10 笔记',backend:'codex',cwd:'C:/lab',status:'idle',updatedAt:minute + 50000},
+  {id:'same-2',title:'2 看板',backend:'pi',cwd:'C:/lab',status:'idle',updatedAt:minute + 1000},
+  {id:'newer',title:'最后更新',backend:'codex',cwd:'C:/lab',status:'idle',updatedAt:minute + 60000},
+];
+window.bump = (id, at) => { threads.find(x => x.id === id).updatedAt = minute + at; };
+window.testRequest = async (method, path) => {
+  if (path === '/workbench/bootstrap') return {storageScope:'pc-minute',workspace:'C:/lab',threads,groups:[],seq:1};
+  if (path === '/workbench/groups') return {storageScope:'pc-minute',groups:[]};
+  if (path.startsWith('/workbench/events')) return new Promise(() => {});
+  return {items:[]};
+};
+"""
+    page = browser.new_page(viewport={'width': 360, 'height': 780}, is_mobile=True, has_touch=True)
+    page.add_init_script(fixture + MOBILE)
+    page.route(ORIGIN + '**', serve)
+    page.goto(ORIGIN + 'mobile.html')
+    page.evaluate("KhWorkbench.reloadIndex()")
+    rows = page.locator('#wb-rail-scroll [data-action=select-thread]')
+    def ids(): return rows.evaluate_all("r=>r.map(v=>v.dataset.id)")
+    expect(rows).to_have_count(5)
+    expected = ['run-a', 'run-b', 'newer', 'same-2', 'same-10']
+    assert ids() == expected, ids()
+    # Running rows report progress in turn, across minutes; nothing trades places.
+    page.evaluate("async () => { bump('run-b', 180000); bump('same-10', 59000); await KhWorkbench.reloadIndex(); }")
+    assert ids() == expected, ids()
+    page.evaluate("async () => { bump('run-a', 240000); bump('same-2', 20000); await KhWorkbench.reloadIndex(); }")
+    assert ids() == expected, ids()
+    # A later minute still moves a finished row up.
+    page.evaluate("async () => { bump('same-10', 120000); await KhWorkbench.reloadIndex(); }")
+    assert ids() == ['run-a', 'run-b', 'same-10', 'newer', 'same-2'], ids()
+    page.close()
+    print('mobile same-minute and running title order PASS', flush=True)
 
 
 def verify_hide_grouped_threads(browser):
@@ -305,6 +346,7 @@ if __name__ == '__main__':
         for skin in ('desktop','codex','minimal','wechat'):
             verify(browser, skin)
         verify_desktop_stable_time_buckets(browser)
+        verify_mobile_minute_order(browser)
         verify_hide_grouped_threads(browser)
         verify_collapsible_project_groups(browser)
         browser.close()

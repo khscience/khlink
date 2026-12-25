@@ -33,7 +33,47 @@ test('question routing uses the unique active display name even with an archived
     insert.run('second-active', ' ', '5.NAS', 'second.jsonl', 0);
     assert.equal(lookup('active'), null);
     assert.equal(lookup('second-active'), null);
+    // The window shows 59 characters of a longer title, so these look alike.
+    const head = '甲乙丙丁戊己庚辛壬癸'.repeat(6);
+    insert.run('long', null, head + '第一件事', 'long.jsonl', 0);
+    insert.run('long-other', null, '别的' + head, 'other.jsonl', 0);
+    assert.deepEqual(lookup('long'), { title: head + '第一件事', file: 'long.jsonl', archivedNamesake: false });
+    insert.run('long-archived', null, head + '第二件事', 'long2.jsonl', 1);
+    assert.deepEqual(lookup('long'), { title: head + '第一件事', file: 'long.jsonl', archivedNamesake: true });
+    insert.run('long-active', head.slice(0, 20) + '  ' + head.slice(20), '原标题', 'long3.jsonl', 0);
+    assert.notEqual(lookup('long'), null);
+    insert.run('long-lookalike', null, head + '\n第三件事', 'long4.jsonl', 0);
+    assert.equal(lookup('long'), null);
   } finally { db.close(); }
+});
+
+test('the Windows answer script takes the cut title of its own long task, and no other', { skip: process.platform !== 'win32' }, t => {
+  const { execFileSync } = require('node:child_process');
+  const scripts = path.join(__dirname, '..', 'scripts');
+  const source = fs.readFileSync(path.join(scripts, 'codex-desktop-answer.ps1'), 'utf8');
+  assert.match(source, /codex-desktop-steer-logic\.ps1/);
+  const getTitle = source.slice(source.indexOf('function Get-Title'), source.indexOf('function Elements'));
+  const script = `
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+. '${path.join(scripts, 'codex-desktop-steer-logic.ps1').replace(/'/g, "''")}'
+${getTitle}
+function Shows($name) {
+  $w = [pscustomobject]@{ doc = [pscustomobject]@{ Current = @{ Name = $name } } }
+  $w | Add-Member ScriptMethod FindFirst { return $this.doc }
+  return (Get-Title $w) -ceq $data.title
+}
+$full = ('甲乙丙丁戊己庚辛壬癸' * 6) + '后面还有很多字'
+$data = @{ title = $full }
+$cut = Shows ($full.Substring(0, 59) + [char]0x2026)
+$whole = Shows $full
+$other = Shows ('别' + $full.Substring(0, 58) + [char]0x2026)
+$data = @{ title = '18-1 插件' }
+@{ cut = $cut; whole = $whole; other = $other; short = (Shows '18-1 插件'); shortOther = (Shows '18-1') } | ConvertTo-Json -Compress
+`;
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 15000 });
+  assert.deepEqual(JSON.parse(out.trim()), { cut: true, whole: true, other: false, short: true, shortOther: false });
 });
 
 function rollout(t) {

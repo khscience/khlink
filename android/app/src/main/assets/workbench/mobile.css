@@ -528,9 +528,11 @@ body:not(.detail) #mobile-back { display: none; }
 [data-skin="wechat"] .mobile-head .m-ico-arrow { display: none; }
 [data-skin="wechat"] .mobile-head .m-ico-ios { display: block; }
 [data-skin="wechat"] body.detail #mobile-head-logo,
-[data-skin="wechat"] body.detail #mobile-head-sub { display: none !important; }
+[data-skin="wechat"] body.detail:not(.head-open) #mobile-head-sub { display: none !important; }
 [data-skin="wechat"] .mobile-head-center { justify-content: center; padding-left: 0; }
 [data-skin="wechat"] .mobile-head-titles { flex: 0 1 auto; align-items: center; }
+.mobile-head-titles > * { max-width: 100%; }
+.mobile-head strong { min-width: 0; }
 [data-skin="wechat"] .mobile-head strong { text-align: center; font-size: 17px; font-weight: 500; }
 [data-skin="wechat"] body:not(.detail) .mobile-head::before { content: ""; width: 44px; flex-shrink: 0; }
 [data-skin="wechat"] .wb .wb-rail-scroll { padding-inline: 0; }
@@ -1098,7 +1100,7 @@ body:not(.detail) #mobile-back { display: none; }
 .mobile-action-sheet { display: flex; flex-direction: column; max-height: calc(100dvh - 20px); }
 .mobile-sheet-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .mobile-sheet-head, .mobile-sheet-cancel { flex: none; }
-.mobile-wb .wb :is(.wb-modal-foot button,.wb-q-opt,.wb-cpop-item) { min-height: 42px; }
+.mobile-wb .wb :is(.wb-modal-foot button,.wb-cpop-item) { min-height: 42px; }
 .mobile-wb .wb .wb-modal :is(input:not([type="checkbox"]),select,textarea) { font-size: 16px; }
 .mobile-wb .wb .wb-modal .wb-modal-head h3 { overflow-wrap: anywhere; }
 .mobile-wb .wb .wb-nm-backdrop {
@@ -1125,8 +1127,8 @@ body:not(.detail) #mobile-back { display: none; }
 [data-skin="minimal"] .mobile-wb .wb :is(.wb-modal,.wb-palette) { inset: 0; border: 0; border-radius: 0; padding: 14px 18px; }
 [data-skin="minimal"] .mobile-wb .wb .wb-modal-head { border-bottom: 1px solid var(--line); padding-bottom: 10px; }
 [data-skin="minimal"] .mobile-wb .wb :is(.wb-cpop,.wb-cpop.wb-cpop-right) { border-radius: 8px; box-shadow: 0 3px 10px #0002; }
-[data-skin="minimal"] .mobile-wb .wb :is(.wb-q-opt,.wb-cpop-item) { text-align: start; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
-[data-skin="minimal"] .mobile-wb .wb :is(.wb-cpop-item.is-active,.wb-q-opt.is-picked) { box-shadow: inset 3px 0 0 var(--ink); background: var(--surface-strong); }
+[data-skin="minimal"] .mobile-wb .wb .wb-cpop-item { text-align: start; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
+[data-skin="minimal"] .mobile-wb .wb .wb-cpop-item.is-active { box-shadow: inset 3px 0 0 var(--ink); background: var(--surface-strong); }
 [data-skin="minimal"] .mobile-wb .wb .wb-modal-foot button { border-radius: 6px; }
 [data-skin="minimal"] #mobile-toast { border-radius: 6px; }
 
@@ -1138,8 +1140,8 @@ body:not(.detail) #mobile-back { display: none; }
 [data-skin="codex"] .mobile-sheet-head { padding: 15px 20px 10px; }
 [data-skin="codex"] .mobile-sheet-cancel { border-top: 1px solid var(--line); background: transparent; }
 [data-skin="codex"] .mobile-wb .wb :is(.wb-modal,.wb-palette) { inset: 12px; border: 1px solid var(--line); border-radius: 20px; }
-[data-skin="codex"] .mobile-wb .wb :is(.wb-cpop-item,.wb-q-opt) { border-radius: 10px; }
-[data-skin="codex"] .mobile-wb .wb :is(.wb-cpop-item.is-active,.wb-q-opt.is-picked) { background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; }
+[data-skin="codex"] .mobile-wb .wb .wb-cpop-item { border-radius: 10px; }
+[data-skin="codex"] .mobile-wb .wb .wb-cpop-item.is-active { background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; }
 [data-skin="codex"] .mobile-wb .wb .wb-modal-foot button { border-radius: 99px; padding-inline: 16px; }
 
 [data-skin="wechat"] .mobile-sheet-backdrop { padding: 0; background: #0006; }
@@ -1153,9 +1155,8 @@ body:not(.detail) #mobile-back { display: none; }
 [data-skin="wechat"] .mobile-wb .wb .wb-modal-foot { background: var(--canvas); }
 [data-skin="wechat"] .mobile-wb .wb .wb-modal-foot button { border-radius: 4px; }
 [data-skin="wechat"] .mobile-wb .wb :is(.wb-cpop,.wb-cpop.wb-cpop-right) { left: 0; right: 0; bottom: var(--m-picker-inset); border: 0; border-radius: 12px 12px 0 0; box-shadow: 0 -6px 20px #0002; }
-[data-skin="wechat"] .mobile-wb .wb :is(.wb-q-opt,.wb-cpop-item) { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: white; }
-[data-skin="wechat"] .mobile-wb .wb :is(.wb-q-opt.is-picked,.wb-cpop-item.is-active) { color: #087b43; font-weight: 600; }
-[data-skin="wechat"] .mobile-wb .wb .wb-q-opt.is-picked { box-shadow: inset 3px 0 0 #07c160; }
+[data-skin="wechat"] .mobile-wb .wb .wb-cpop-item { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: white; }
+[data-skin="wechat"] .mobile-wb .wb .wb-cpop-item.is-active { color: #087b43; font-weight: 600; }
 [data-skin="wechat"] #mobile-toast { border-radius: 8px; }
 
 /* Match each theme's native search and selection affordances. */
@@ -1482,3 +1483,108 @@ body[data-detail-kind="thread"]:is([data-detail-backend="claude"],[data-detail-b
 [data-skin="wechat"] .mobile-wb .wb #wb-g-head .wb-team-switch { border-radius:6px; }
 [data-skin="minimal"] .mobile-wb .wb #wb-g-head .wb-team-switch { border-radius:6px; }
 
+/* Replies set as the native conversation sets them (KhLinkMarkdown, 2026-12-25):
+   14/20 text, close-set lists, headings from the same type scale. */
+:is([data-skin="wechat"],[data-skin="minimal"]) .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble,
+[data-skin="wechat"] .mobile-wb .wb .wb-msg.wx-msg.is-agent .wb-msg-bubble.wx-bubble {
+  font-size: 14px; line-height: 20px; letter-spacing: .25px;
+}
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble > .wb-p { margin-block: 0 6px; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-list { margin-block: 12px 14px; padding-inline-start: 9px; list-style: none; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-olist { padding-inline-start: 20px; list-style: decimal; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-list > li { position: relative; margin-block: 0 8px; padding-inline-start: 0; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-list:not(.wb-olist) > li::before {
+  content: "•"; position: absolute; inset-inline-start: -9px;
+}
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-list > li:last-child { margin-bottom: 0; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-list .wb-list { margin-block: 8px 0; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble > :first-child { margin-top: 0; }
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble > :last-child { margin-bottom: 0; }
+:is([data-skin="wechat"],[data-skin="minimal"]) .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-h { margin: 12px 0 6px; font-size: 14px; line-height: 20px; }
+:is([data-skin="wechat"],[data-skin="minimal"]) .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-h1 { font-size: 22px; line-height: 28px; letter-spacing: 0; }
+:is([data-skin="wechat"],[data-skin="minimal"]) .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble :is(.wb-h2,.wb-h3) { font-size: 16px; line-height: 24px; }
+:is([data-skin="wechat"],[data-skin="minimal"]) .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble .wb-table { font-size: 14px; line-height: 20px; }
+
+/* The chat theme's title bar and input row, at the native icons' place and weight */
+[data-skin="wechat"] body.detail .mobile-head .m-ico-ios { width: 24px; height: 24px; transform: translateX(-4px); }
+[data-skin="wechat"] body.detail .mobile-head strong { letter-spacing: .15px; }
+[data-skin="wechat"] body.detail #mobile-more .m-ico { width: 21px; height: 21px; transform: translateX(-2px); }
+[data-skin="wechat"] body.detail #mobile-more circle { r: 2px; }
+[data-skin="wechat"] .mobile-wb .wb .wb-composer-box .wb-cbar-plus .wb-i { width: 24px; height: 24px; padding: 3px; border-width: 2.2px; stroke-width: 3; }
+[data-skin="wechat"] body.mobile-wb[data-detail-kind="thread"]:not(.head-open) .wb .wb-composer-box .wb-cbar-right .wb-cpop-anchor { display: none; }
+/* A finished checklist in the transcript lines up with the bubbles */
+[data-skin="wechat"] .mobile-wb .wb :is(#wb-stream, .wb-split-col-stream) .m-task { width: auto; align-self: stretch; margin: 2px 2px 2px 46px; border-radius: 14px; }
+/* A file link in a reply runs on in the sentence and wraps with it. A button
+   cannot break across lines, so its own box is dropped and the text styled. */
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble :is(.wb-path-pill, .wb-file-link:not(.cd-document-picture)) {
+  display: contents; font: inherit; letter-spacing: inherit; text-align: start; white-space: normal;
+  overflow-wrap: anywhere; color: var(--accent);
+}
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble :is(.wb-path-pill, .wb-file-link:not(.cd-document-picture)) > span {
+  display: inline; text-decoration: underline; text-underline-offset: 2px;
+}
+[data-skin] .mobile-wb .wb .wb-msg.is-agent .wb-msg-bubble :is(.wb-path-pill, .wb-file-link) .wb-file-ico { display: none; }
+
+/* Questions and approvals as the native cards draw them (CodexQuestionCard):
+   in line with the replies, options as full-width outlined rows. */
+.mobile-wb .wb .wb-interact-tray { padding: 3px 12px; gap: 6px; }
+[data-skin="wechat"] .mobile-wb .wb .wb-interact-tray { padding-inline: max(10px, var(--history-rail, 0px)) 10px; }
+[data-skin="codex"] .mobile-wb .wb .wb-interact-tray { padding-inline: calc(12px + var(--history-rail, 0px)) 16px; }
+[data-skin="minimal"] .mobile-wb .wb .wb-interact-tray { padding-inline: max(12px, calc(4px + var(--history-rail, 0px))) 12px; }
+.mobile-wb .wb .wb-interact-card {
+  box-sizing: border-box; flex: none; width: auto; max-width: none; margin: 3px 2px; padding: 14px; gap: 10px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: none;
+}
+[data-skin="wechat"] .mobile-wb .wb .wb-interact-card { margin-inline-start: 46px; background: #fff; }
+.mobile-wb .wb .wb-interact-card.is-question { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--surface); }
+[data-skin="wechat"] .mobile-wb .wb .wb-interact-card.is-question { background: #fff; }
+.mobile-wb .wb .wb-interact-card.is-record { align-self: stretch; border-color: color-mix(in srgb, var(--line) 60%, transparent); }
+.mobile-wb .wb .wb-interact-title { gap: 8px; font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ink); }
+.mobile-wb .wb .wb-interact-title span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.mobile-wb .wb .wb-interact-title small { flex: none; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--muted); }
+.mobile-wb .wb .is-question .wb-interact-title .wb-i { width: 18px; height: 18px; flex: none; color: var(--accent); }
+.mobile-wb .wb .wb-answer-fields { display: flex; flex-direction: column; gap: 10px; }
+.mobile-wb .wb .wb-q-block, .mobile-wb .wb .wb-q-block:first-of-type { gap: 6px; padding: 0; border: 0; }
+.mobile-wb .wb .wb-q-heading { font-size: 14px; line-height: 20px; color: var(--ink); }
+[data-skin="codex"] .mobile-wb .wb .wb-q-heading { line-height: 22px; }
+.mobile-wb .wb .wb-q-text { min-width: 0; font-weight: 400; overflow-wrap: anywhere; }
+.mobile-wb .wb .wb-q-opts { flex-direction: column; flex-wrap: nowrap; gap: 14px; margin-block: 4px; }
+.mobile-wb .wb .wb-q-opt {
+  box-sizing: border-box; justify-content: center; width: 100%; min-height: 40px; margin: 0; padding: 8px 24px;
+  border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--ink);
+}
+.mobile-wb .wb .wb-q-opt:active { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.mobile-wb .wb .wb-q-opt.is-picked { border-color: var(--accent); background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
+.mobile-wb .wb .wb-q-opt-label { font-size: 14px; line-height: 20px; font-weight: 400; overflow-wrap: anywhere; }
+.mobile-wb .wb :is(.wb-q-opt-desc, .wb-q-opt.is-picked .wb-q-opt-desc) { font-size: 12px; line-height: 16px; color: var(--muted); }
+.mobile-wb .wb .wb-q-badge { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.mobile-wb .wb .wb-q-custom-row[hidden] { display: none; }
+.mobile-wb .wb .wb-q-custom-row .wb-question-custom { height: 42px; padding: 0 12px; font-size: 16px; }
+.mobile-wb .wb .wb-q-more { display: flex; align-items: center; }
+.mobile-wb .wb .wb-q-more .wb-btn-mini { min-height: 48px; padding: 0 12px; border: 0; background: transparent; font-size: 14px; font-weight: 500; color: var(--muted); }
+.mobile-wb .wb .wb-q-more [data-action="write-question-answer"] { color: var(--accent); }
+.mobile-wb .wb .wb-interact-card :is(.wb-q-custom-row, .wb-interact-actions) .wb-btn-mini { min-height: 40px; padding: 0 16px; border-radius: 20px; font-size: 14px; }
+.mobile-wb .wb .wb-interact-card .wb-btn-mini.primary { background: var(--accent); color: #fff; }
+.mobile-wb .wb .wb-interact-card.is-question > fieldset > .wb-interact-actions .primary { flex: 1; }
+.mobile-wb .wb .wb-q-result { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 16px; color: var(--muted); overflow-wrap: anywhere; }
+.mobile-wb .wb .wb-q-result .m-task-svg { width: 16px; height: 16px; flex: none; color: var(--accent); }
+.mobile-wb .wb .wb-interact-card .wb-answer-status:empty { margin-top: -10px; }
+
+/* The minimal theme's native bar: the title alone, then a row with the
+   connection and the model; the input row is only the field and its buttons.
+   The model button stays in the composer's markup (its picker opens from there)
+   and is placed on that row, after the connection (--head-state-width). */
+[data-skin="minimal"] body.detail[data-detail-kind="thread"] .mobile-head { position: relative; padding-bottom: 34px; }
+[data-skin="minimal"] body.detail[data-detail-kind="thread"] #mobile-head-sub { position: absolute; left: 12px; bottom: 0; height: 34px; font-size: 12px; }
+[data-skin="minimal"] body.detail[data-detail-kind="thread"] .m-sub-agent { display: none; }
+[data-skin="minimal"] body.detail #mobile-more .m-ico { transform: rotate(90deg); }
+[data-skin="minimal"] body.mobile-wb[data-detail-kind="thread"] .wb .m-thread-inline .wb-cbar-model {
+  position: fixed; top: calc(var(--head-height, 82px) - 34px); left: calc(22px + var(--head-state-width, 70px)); z-index: 5;
+  height: 34px; max-width: calc(100% - 34px - var(--head-state-width, 70px)); padding: 0; color: var(--accent); font-weight: 600;
+}
+[data-skin="minimal"] body.mobile-wb[data-detail-kind="thread"] .wb .m-thread-inline .wb-cbar-model :is(.wb-cbar-model-name, .wb-cbar-effort) { font-size: 12px; font-weight: 600; color: inherit; }
+[data-skin="minimal"] body.mobile-wb[data-detail-kind="thread"] .wb .wb-composer-wrap { background: var(--surface); border-top: 1px solid var(--line); }
+[data-skin="minimal"] .mobile-wb .wb .m-thread-inline .wb-composer-input { font-size: 14px; line-height: 20px; padding-block: 17px; }
+[data-skin="minimal"] .mobile-wb .wb .m-thread-inline .wb-cbar-plus .wb-i { width: 22px; height: 22px; color: var(--ink); }
+[data-skin="minimal"] .mobile-wb .wb .m-thread-inline .wb-send-circle.is-stop { width: 38px; height: 38px; background: transparent; }
+[data-skin="minimal"] .mobile-wb .wb .wb-msg.is-user .wb-msg-bubble { font-size: 14px; line-height: 20px; }

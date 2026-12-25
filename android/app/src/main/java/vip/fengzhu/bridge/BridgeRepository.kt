@@ -4026,14 +4026,50 @@ class BridgeRepository(private val context: Context) {
         return commandResult(requestCommand("followup.steer_all", threadId, args, targetConnector = connector))
     }
 
-    fun steerQueuedInstruction(threadId: String, instructionId: String) {
-        command("followup.steer", threadId, JSONObject().put("threadId", threadId).put("id", instructionId))
+    /** [viaCodexWindow]: the person asked to hand this one message to the computer's Codex window. */
+    suspend fun steerQueuedInstructions(threadId: String, ids: List<String>, viaCodexWindow: Boolean = false): String {
+        if (usingV2() && _account.value?.canWrite != true) error(readOnlyReason())
+        require(ids.isNotEmpty() && ids.all { it.isNotBlank() } && (!viaCodexWindow || ids.size == 1))
+        val connector = targetConnectorForThread(threadId)
+        val ticket = sessionSnapshotGuard.capture()
+        // A tap can beat the original enqueue ACK. Wait briefly for that row,
+        // never create a second message with the same text.
+        withTimeoutOrNull(1_500) {
+            while (ids.any { pendingActions[it]?.action == "followup.enqueue" }) delay(50)
+        }
+        check(sessionSnapshotGuard.isCurrent(ticket) && connector == targetConnectorForThread(threadId)) {
+            "连接已切换，请重新查看队列"
+        }
+        val rows = _queuedInstructions.value[threadId].orEmpty().associateBy { it.id }
+        if (ids.any { rows[it]?.state !in setOf("pending", "desktop_queued") || (rows[it]?.codexQueueStatus() != null) != viaCodexWindow }) {
+            return "队列已更新，请查看当前状态"
+        }
+        val args = JSONObject().put("threadId", threadId)
+        val action = if (ids.size == 1) {
+            args.put("id", ids.single())
+            if (viaCodexWindow) args.put("sendViaWindowOnce", true)
+            "followup.steer"
+        } else {
+            args.put("ids", org.json.JSONArray(ids))
+            "followup.steer_all"
+        }
+        try {
+            val response = requestCommand(action, threadId, args,
+                // Opening the task in the window and checking it can take 40 seconds.
+                timeoutMs = if (viaCodexWindow) 60_000 else 30_000, targetConnector = connector)
+            val receipt = QueueSteerReceipt(commandResult(response), threadId, ids)
+            if (receipt.missing) refreshQueue(connector)
+            return receipt.feedback
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // Failing to promote an item says nothing about the original send.
+            if (sessionSnapshotGuard.isCurrent(ticket)) refreshQueue(connector)
+            throw e
+        }
     }
 
-    fun steerQueuedInstructions(threadId: String, instructionIds: List<String>) {
-        if (instructionIds.isEmpty()) return
-        val ids = org.json.JSONArray().also { instructionIds.forEach(it::put) }
-        command("followup.steer_all", threadId, JSONObject().put("threadId", threadId).put("ids", ids))
+    private fun refreshQueue(connector: String?) {
+        runCatching { sendCommand(UUID.randomUUID().toString(), "followup.list", null, JSONObject(), connector) }
     }
 
     private fun sendCommand(requestId: String, action: String, threadId: String?, args: JSONObject, targetConnector: String? = null) {
@@ -5966,6 +6002,19 @@ class BridgeRepository(private val context: Context) {
                 // File replies are ephemeral; they never had a durable command row to delete.
                 if (kind != "file.result") deletePendingAction(requestId)
                 pendingRequests.remove(requestId)?.complete(payload)
+                if (pending?.threadId != null && pending.action in setOf("followup.steer", "followup.steer_all")) {
+                    // A failed upgrade is not a failed send. The caller shows its
+                    // result. Apply only evidence about the original queue IDs.
+                    if (payload.optBoolean("ok")) {
+                        val receipt = QueueSteerReceipt(commandResult(payload), pending.threadId, targetFollowupIds(requestId, pending))
+                        val current = _queuedInstructions.value[pending.threadId].orEmpty()
+                        receipt.rows.filter { row -> current.any { it.id == row.optString("id") } }.forEach(::upsertFollowup)
+                        for (id in receipt.confirmed) {
+                            markFollowupState(pending.threadId, id, "steered", confirmedAt = frame.optLong("createdAt"))
+                        }
+                    }
+                    return
+                }
                 // Statistics results/failures are handled inline in the panel;
                 // background reads must never open a global alert.
                 if (pending?.action == "thread.usage.read" || pending?.action == "file.workbench" ||
@@ -5988,7 +6037,7 @@ class BridgeRepository(private val context: Context) {
                     if (pending?.action == "capabilities") {
                         _capabilities.value = _capabilities.value.copy(quotaState = "unavailable", quotaError = error)
                     }
-                    if (pending?.threadId != null && pending.action in setOf("turn.start", "turn.steer", "followup.enqueue", "followup.steer", "followup.steer_all")) {
+                    if (pending?.threadId != null && pending.action in setOf("turn.start", "turn.steer", "followup.enqueue")) {
                         val targetIds = targetFollowupIds(requestId, pending)
                         for (targetId in targetIds) {
                             markFollowupState(
@@ -6043,12 +6092,7 @@ class BridgeRepository(private val context: Context) {
                         return
                     }
                 }
-                if (result is JSONObject && pending?.action == "followup.steer_all" && result.has("items")) {
-                    val itemsArr = result.optJSONArray("items")
-                    if (itemsArr != null) {
-                        for (i in 0 until itemsArr.length()) itemsArr.optJSONObject(i)?.let(::upsertFollowup)
-                    }
-                } else if (result is JSONObject && (result.optBoolean("queued") || result.optBoolean("uncertain") || result.optBoolean("failed") ||
+                if (result is JSONObject && (result.optBoolean("queued") || result.optBoolean("uncertain") || result.optBoolean("failed") ||
                     (result.optBoolean("accepted") && result.has("item")))) {
                     result.optJSONObject("item")?.let(::upsertFollowup)
                     if (result.optBoolean("uncertain") || result.optBoolean("failed")) {
@@ -6058,13 +6102,13 @@ class BridgeRepository(private val context: Context) {
                             row.optString("reason").takeIf { it.isNotBlank() } ?: "发送结果需要确认，请检查电脑上的对话")
                     }
                 } else if (result is JSONObject && result.optBoolean("delivered") && pending?.threadId != null &&
-                    pending.action in setOf("turn.start", "turn.steer", "followup.enqueue", "followup.steer", "followup.steer_all")) {
+                    pending.action in setOf("turn.start", "turn.steer", "followup.enqueue")) {
                     // History reconciliation can remove the connector row
                     // while the command response is still in flight. Keep the
                     // optimistic bubble as started/steered until history
                     // catches up, but never leave it in the waiting queue or
                     // create a second synthetic queue row on the phone.
-                    val targetState = if (pending.action in setOf("turn.steer", "followup.steer", "followup.steer_all")) "steered" else "started"
+                    val targetState = if (pending.action == "turn.steer") "steered" else "started"
                     for (targetId in targetFollowupIds(requestId, pending)) {
                         markFollowupState(
                             pending.threadId,
@@ -7383,7 +7427,9 @@ class BridgeRepository(private val context: Context) {
             row.optString("reason").takeIf { it.isNotBlank() && it != "null" }, row.optLong("startedAt").takeIf { it > 0 },
             row.optString("origin", "mobile"), attachments, row.optLong("stateVersion"),
             row.optBoolean("blocking", true), row.optLong("historyAfterOrder").takeIf { row.has("historyAfterOrder") && !row.isNull("historyAfterOrder") }, row.optBoolean("queueRequested", false),
-            connectorReportedFailure = row.optString("state") == "failed")
+            connectorReportedFailure = row.optString("state") == "failed",
+            queuedInOriginalCodex = row.optBoolean("queuedInOriginalCodex"),
+            waitingForCodexWriter = row.optBoolean("waitingForCodexWriter"))
     }
 
     private fun reconcileDeliveredInstructions(threadId: String, history: List<HistoryItem>) {

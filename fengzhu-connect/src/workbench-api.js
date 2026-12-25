@@ -988,6 +988,7 @@ class WorkbenchApi {
           output: val.output || null,
           files: Array.isArray(val.files) ? val.files : null,
           plan: val.plan || null,
+          ...(val.type === 'codexQuestion' && Array.isArray(val.questions) ? { questions: val.questions } : {}),
           nextStep: val.type === 'claudeWrapUp' ? claudeNextStep({ nextStep: val.nextStep }) : null,
           raw: val,
         };

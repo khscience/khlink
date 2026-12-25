@@ -393,19 +393,98 @@ test('an explicit one-message handoff submits a blocked text once without changi
   c.codexDesktopSteer = { steer: async request => {
     windowCalls++;
     assert.equal(request.threadId, 'chat');
-    assert.equal(request.mode, 'queue');
+    assert.equal(request.mode, 'steer');
     assert.ok(request.canSubmit());
     return { code: 'sent', delivery: 'confirmed' };
   } };
-  await assert.rejects(send(c, 'followup.steer', 'clicked', { id: 'blocked', sendViaWindowOnce: true }), /先将这条对话切换到前台/);
+  await c.dispatchFollowup(c.followups.get('blocked'));
   assert.equal(windowCalls, 0);
-  const click = () => send(c, 'followup.steer', 'clicked', { id: 'blocked', driverMode: 'foreground', sendViaWindowOnce: true });
+  c.workbenchApi = { effectiveDriverMode: () => 'background' };
+  calls.length = 0;
+  const click = () => send(c, 'followup.steer', 'clicked', { id: 'blocked', sendViaWindowOnce: true });
   const [one, two] = await Promise.all([click(), click()]);
   assert.ok(one.accepted);
-  assert.ok(two.unavailable);
+  assert.ok(two.accepted);
+  assert.ok((await click()).alreadyStarted);
   assert.equal(windowCalls, 1);
   assert.equal(c.followups.get('blocked').state, 'started');
-  assert.deepEqual(calls.map(([method]) => method), ['thread/resume', 'thread/queue/add']);
+  assert.deepEqual(calls, []);
+});
+
+function ownerQueued(windowResult, addAgain) {
+  let adds = 0;
+  const f = fixture((method, params) => {
+    if (method === 'thread/queue/add') {
+      if (++adds > 1 && addAgain) return addAgain();
+      return { queuedSubmission: { id: 'ticket' + adds, clientUserMessageId: params.clientUserMessageId } };
+    }
+    if (method === 'thread/queue/delete') return { deleted: true };
+    throw Object.assign(new Error('already open in another application'), { delivery: 'not_sent' });
+  });
+  f.c.workbenchApi = { effectiveDriverMode: () => 'background' };
+  f.c.desktopStatuses.set('chat', 'desktop_running');
+  f.requests = [];
+  f.c.codexDesktopSteer = { steer: async request => { f.requests.push(request); assert.ok(request.canSubmit()); return windowResult; } };
+  f.click = () => send(f.c, 'followup.steer', 'clicked', { id: 'r1', sendViaWindowOnce: true });
+  return f;
+}
+
+test('one tap moves a message from the original Codex queue into the running turn in background mode', async () => {
+  const { c, calls, requests, click } = ownerQueued({ code: 'steer_accepted', delivery: 'confirmed' });
+  assert.equal((await send(c, 'turn.start', 'r1', { title: '独立对话' })).item.queuedInOriginalCodex, true);
+  assert.deepEqual((await send(c, 'followup.steer', 'plain', { id: 'r1' })).deferred, true);
+  assert.equal(requests.length, 0);
+  const [one, two] = await Promise.all([click(), click()]);
+  assert.ok(one.accepted && two.accepted);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].mode, 'steer');
+  assert.equal(c.followups.get('r1').state, 'started');
+  assert.deepEqual(calls.filter(([m]) => m === 'thread/queue/delete').map(([, p]) => p.queuedSubmissionId), ['ticket1']);
+  assert.equal(calls.filter(([m]) => m === 'thread/queue/add').length, 1);
+});
+
+test('a window that cannot take the tapped message gives it back to the background queue once', async () => {
+  const kept = ownerQueued({ code: 'draft_present', delivery: 'not_sent' });
+  await send(kept.c, 'turn.start', 'r1', { title: '独立对话' });
+  const result = await kept.click();
+  assert.equal(result.accepted, false);
+  assert.match(result.item.reason, /草稿/);
+  assert.equal(result.item.queuedInOriginalCodex, true);
+  assert.equal(kept.c.followups.get('r1').codexQueueId, 'ticket2');
+  assert.equal(kept.c.followups.get('r1').steerRetryAt, null);
+
+  const refused = ownerQueued({ code: 'desktop_not_ready', delivery: 'not_sent' },
+    () => { throw Object.assign(new Error('method not found'), { delivery: 'not_sent' }); });
+  await send(refused.c, 'turn.start', 'r1', { title: '独立对话' });
+  assert.match((await refused.click()).reason, /没有打开/);
+  assert.equal(refused.c.followups.get('r1').state, 'pending');
+  assert.equal(refused.c.followups.get('r1').driverMode, 'background');
+});
+
+test('a tapped message the window kept or did not confirm is never sent twice', async () => {
+  const kept = ownerQueued({ code: 'steer_deferred', delivery: 'confirmed' });
+  await send(kept.c, 'turn.start', 'r1', { title: '独立对话' });
+  assert.equal((await kept.click()).item.queuedInOriginalCodex, undefined);
+  assert.ok((await kept.click()).unavailable);
+  assert.match((await send(kept.c, 'followup.steer', 'plain', { id: 'r1' })).reason, /窗口排队/);
+  assert.equal(kept.requests.length, 1);
+
+  const unsure = ownerQueued({ code: 'delivery_uncertain', delivery: 'uncertain' });
+  await send(unsure.c, 'turn.start', 'r1', { title: '独立对话' });
+  assert.ok((await unsure.click()).uncertain);
+  assert.ok((await unsure.click()).unavailable);
+  await unsure.c.dispatchFollowup(unsure.c.followups.get('r1'));
+  assert.equal(unsure.requests.length, 1);
+  assert.equal(unsure.calls.filter(([m]) => m === 'thread/queue/add').length, 1);
+});
+
+test('a message with files stays in the queue instead of using the window', async () => {
+  const f = ownerQueued({ code: 'steer_accepted', delivery: 'confirmed' });
+  await send(f.c, 'turn.start', 'r1', { title: '独立对话' });
+  f.c.followups.update('r1', { attachments: [{ path: 'C:/work/a.png', mimeType: 'image/png' }] });
+  assert.match((await f.click()).reason, /附件/);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.c.followups.get('r1').state, 'desktop_queued');
 });
 
 test('a declined window write remains queued in background and an uncertain write cannot replay', async () => {
@@ -752,5 +831,54 @@ test('old local messages migrate once and previously submitted window rows are r
   c.followups.add({ id: 'in-window', threadId: 'chat', queueTransport: 'desktop', state: 'desktop_queued' });
   assert.equal((await c.cancelFollowup('in-window', 'phone', 'chat')).cancelled, false);
   assert.equal(c.followups.get('in-window').state, 'desktop_queued');
+  assert.deepEqual(windows, []);
+});
+
+test('a phone steer cannot strand an explicit queue request behind an external writer', async () => {
+  const { c, calls, windows } = fixture((method, params) => {
+    if (method === 'thread/resume') throw new Error('thread chat already has an active writer');
+    if (method === 'thread/queue/add') return { queuedSubmission: { id: 'ticket', clientUserMessageId: params.clientUserMessageId } };
+    throw new Error('unexpected write');
+  });
+  c.desktopStatuses.set('chat', 'desktop_running');
+  c.followups.add({ id: 'r1', requestId: 'r1', threadId: 'chat', text: '做得怎么样了？', state: 'pending',
+    mode: 'queue', driverMode: 'background', queueRequested: true, waitingForCodexWriter: true, writerProbeAfter: Date.now() + 25000 });
+  const click = () => send(c, 'followup.steer', 'click', { id: 'r1' });
+  const [result] = await Promise.all([click(), click()]);
+  assert.equal(result.deferred, true);
+  assert.equal(result.item.queuedInOriginalCodex, true);
+  assert.equal((await click()).deferred, true);
+  assert.deepEqual(calls.map(([m]) => m), ['thread/resume', 'thread/queue/add']);
+  assert.equal(calls[1][1].clientUserMessageId, 'r1');
+  assert.deepEqual(windows, []);
+});
+
+test('a lost owner queue receipt after steer is uncertain and cannot be copied into a new turn', async () => {
+  const { c, calls, windows } = fixture(method => {
+    if (method === 'thread/resume') throw new Error('active writer');
+    throw new Error('lost queue response');
+  });
+  c.desktopStatuses.set('chat', 'desktop_running');
+  c.followups.add({ id: 'r1', requestId: 'r1', threadId: 'chat', text: '进度如何？', state: 'pending',
+    mode: 'queue', driverMode: 'background', queueRequested: true });
+  const click = () => send(c, 'followup.steer', 'click', { id: 'r1' });
+  assert.equal((await click()).uncertain, true);
+  await click();
+  assert.deepEqual(calls.map(([m]) => m), ['thread/resume', 'thread/queue/add']);
+  assert.deepEqual(windows, []);
+});
+
+test('a slow resume probe does not hold an explicit queue entry for repeated 30s probes', async () => {
+  const { c, calls, windows } = fixture((method, params) => {
+    if (method === 'thread/resume') throw Object.assign(new Error('thread/resume timed out'),
+      { method, code: 'rpc_timeout', delivery: 'uncertain' });
+    assert.equal(method, 'thread/queue/add');
+    return { queuedSubmission: { id: 'ticket', clientUserMessageId: params.clientUserMessageId } };
+  });
+  c.desktopStatuses.set('chat', 'desktop_running');
+  const sent = await send(c, 'followup.enqueue', 'slow');
+  assert.equal(sent.item.queuedInOriginalCodex, true);
+  assert.equal((await send(c, 'followup.steer', 'click', { id: 'slow' })).deferred, true);
+  assert.deepEqual(calls.map(([m]) => m), ['thread/resume', 'thread/queue/add']);
   assert.deepEqual(windows, []);
 });

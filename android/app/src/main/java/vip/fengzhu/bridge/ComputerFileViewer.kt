@@ -192,7 +192,29 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
     )
     Dialog(onDismissRequest = vm::closeComputerFileView, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize(), color = chromePaper) {
-            if (isMarkdown) {
+            if (kind == ComputerFileKind.IMAGE) Box(Modifier.fillMaxSize()) {
+                DarkViewerBars()
+                if (current.file.extension.equals("svg", true)) SvgBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
+                else ImageBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) }, vm::closeComputerFileView)
+                Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ViewerButton(Icons.Default.Download, "保存到手机", busy = saving) { vm.saveToDownloads(current.file) }
+                    Box {
+                        ViewerButton(Icons.Default.MoreVert, "更多文件操作") { actionsExpanded = true }
+                        DropdownMenu(expanded = actionsExpanded, onDismissRequest = { actionsExpanded = false }) {
+                            DropdownMenuItem(text = { Text("重新从电脑取回") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, onClick = {
+                                actionsExpanded = false
+                                vm.closeComputerFileView()
+                                vm.openComputerFile(current.path, current.threadId, force = true)
+                            })
+                            DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { Icon(Icons.Default.OpenInNew, null) }, onClick = {
+                                actionsExpanded = false
+                                vm.openWithOtherApp(current.file)
+                            })
+                        }
+                    }
+                    ViewerButton(Icons.Default.Close, "关闭", onClick = vm::closeComputerFileView)
+                }
+            } else if (isMarkdown) {
                 // Overlay layout: document size and scroll origin never change while the
                 // header slides away or returns, completely eliminating WebView/Compose jitter.
                 Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().clipToBounds()) {
@@ -352,7 +374,7 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         val headerTint = if (kind == ComputerFileKind.SPREADSHEET) Color(0xFF1D6F42) else ViewerPalette.accent
                         Box(Modifier.size(38.dp).background(headerTint.copy(alpha = 0.10f), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-                            Icon(when (kind) { ComputerFileKind.IMAGE -> Icons.Default.Image; ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; ComputerFileKind.SPREADSHEET -> Icons.Default.TableChart; else -> Icons.Default.Description }, null, Modifier.size(20.dp), tint = headerTint)
+                            Icon(when (kind) { ComputerFileKind.VIDEO -> Icons.Default.Movie; ComputerFileKind.AUDIO -> Icons.Default.AudioFile; ComputerFileKind.SPREADSHEET -> Icons.Default.TableChart; else -> Icons.Default.Description }, null, Modifier.size(20.dp), tint = headerTint)
                         }
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
@@ -391,8 +413,6 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                     val text = content
                     when {
                         kind == ComputerFileKind.OTHER -> OtherFileBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) }, { vm.installApk(current.file) })
-                        kind == ComputerFileKind.IMAGE && current.file.extension.equals("svg", true) -> SvgBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
-                        kind == ComputerFileKind.IMAGE -> ImageBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
                         kind == ComputerFileKind.VIDEO -> VideoBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
                         kind == ComputerFileKind.AUDIO -> AudioBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
                         kind == ComputerFileKind.PDF -> PdfBody(current.file, saving, { vm.saveToDownloads(current.file) }, { vm.openWithOtherApp(current.file) })
@@ -525,7 +545,7 @@ private fun SourceBody(
 }
 
 @Composable
-private fun ImageBody(file: File, saving: Boolean, save: () -> Unit, openElsewhere: () -> Unit) {
+private fun ImageBody(file: File, saving: Boolean, save: () -> Unit, openElsewhere: () -> Unit, close: () -> Unit) {
     var failed by remember(file) { mutableStateOf(false) }
     val bitmap by produceState<Bitmap?>(null, file) {
         value = withContext(Dispatchers.IO) { decodeViewerBitmap(file) }
@@ -533,35 +553,12 @@ private fun ImageBody(file: File, saving: Boolean, save: () -> Unit, openElsewhe
     }
     val image = bitmap
     when {
-        image != null -> {
-            var scale by remember(file) { mutableFloatStateOf(1f) }
-            var offset by remember(file) { mutableStateOf(Offset.Zero) }
-            Box(
-                Modifier.fillMaxSize().background(Color.Black)
-                    .pointerInput(file) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 6f)
-                            offset += pan
-                        }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                ComposeImage(
-                    image.asImageBitmap(),
-                    file.name,
-                    Modifier.fillMaxSize().graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    },
-                    contentScale = ContentScale.Fit,
-                )
-            }
+        image != null -> Box(Modifier.fillMaxSize().background(Color.Black)) {
+            ZoomableImage(remember(image) { image.asImageBitmap() }, file.name, close)
         }
         failed -> MediaErrorBody(file, "无法解码这张图片（格式可能不受手机支持）。", saving, save, openElsewhere)
-        else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = ViewerPalette.accent)
+        else -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color.White)
         }
     }
 }

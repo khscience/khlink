@@ -62,6 +62,9 @@ def verify_short_editor(page):
 
 def verify_pickers(page, skin):
     trigger = page.locator('[data-pop=model]')
+    if skin == "wechat":
+        # The chat theme shows the model once its title is tapped.
+        page.locator('.mobile-head-center').click()
     trigger.click()
     current = page.locator('.wb-cpop-list .is-active')
     expect(current).to_be_focused()
