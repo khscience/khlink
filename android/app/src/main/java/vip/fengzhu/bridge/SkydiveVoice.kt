@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.util.Base64
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -30,9 +29,10 @@ internal fun skyVoiceLevel(bytes: ByteArray): Float {
 internal fun Context.hasSkyMicrophone() =
     checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-// 60 ms mono PCM16. A blocking read completes once per packet. Never write to a
+// 60 ms mono PCM16 in one reused buffer: `send` must copy what it keeps.
+// A blocking read completes once per packet. Never write to a
 // file, use a foreground service, or capture while waiting for computer approval.
-internal suspend fun Context.captureSkyVoice(send: (String, Float) -> Unit) {
+internal suspend fun Context.captureSkyVoice(send: (ByteArray, Float) -> Unit) {
     check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
         "请允许使用手机麦克风"
     }
@@ -57,7 +57,7 @@ internal suspend fun Context.captureSkyVoice(send: (String, Float) -> Unit) {
                 used += count
             }
             currentCoroutineContext().ensureActive()
-            send(Base64.encodeToString(bytes, Base64.NO_WRAP), skyVoiceLevel(bytes))
+            send(bytes, skyVoiceLevel(bytes))
         }
     } finally {
         try {

@@ -632,7 +632,8 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                         if (!keyboard) Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             SkyQualityMenu(quality, { quality = it })
-                            Text("${preview.width} × ${preview.height}", Modifier.weight(1f),
+                            val used = connection?.relayedBytes()
+                            Text("${preview.width} × ${preview.height}" + if (used == null) "" else " · 流量 " + skyTraffic(used), Modifier.weight(1f),
                                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                             IconButton({ details = !details }) {
                                 Icon(if (details) Icons.Default.KeyboardArrowUp else Icons.Default.Info,
@@ -698,6 +699,8 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                                         }
                                         Text(reference, style = MaterialTheme.typography.bodySmall)
                                     } else Text("暂无额度数据，Skydive 未提供剩余分钟数。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                    if (viaAccount) Text("本次共享的画面和语音约用 ${skyTraffic(connection?.relayedBytes() ?: 0)} 中转流量。说话停顿时不传声音，把画质调低更省流量。",
+                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
                                     if (panelAction == null) Text(when (view.status) {
                                         "ready" -> "已识别输入框，填入后请核对内容。"

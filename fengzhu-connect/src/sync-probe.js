@@ -81,8 +81,13 @@ function installSyncProbe() {
 
 /** The slowest blocking work since the last call, e.g. "readSync G:\…\x.jsonl 41s (3 calls, max 30s)". */
 function takeSyncTally(top = 5) {
-  const rows = [...tally.entries()].sort((a, b) => b[1].ms - a[1].ms).slice(0, top)
+  const all = [...tally.entries()].sort((a, b) => b[1].ms - a[1].ms);
+  const rows = all.slice(0, top)
     .map(([key, v]) => `${key} ${(v.ms / 1000).toFixed(1)}s (${v.calls} calls, max ${(v.max / 1000).toFixed(1)}s)`);
+  // A thousand small reads hold the thread as long as one big one. Without
+  // this row a stall looked unexplained.
+  const rest = all.slice(top).reduce((sum, [, v]) => ({ ms: sum.ms + v.ms, calls: sum.calls + v.calls }), { ms: 0, calls: 0 });
+  if (rest.ms >= 100) rows.push(`${all.length - top} other files ${(rest.ms / 1000).toFixed(1)}s (${rest.calls} calls)`);
   tally = new Map();
   return rows;
 }

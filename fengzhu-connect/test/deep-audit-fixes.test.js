@@ -343,7 +343,7 @@ test('Operations.leases ignores vanishing lock files instead of throwing ENOENT'
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('isCodexHostProcess rejects current test runner PID (never mistakes unrelated process for codex-host)', () => {
-  assert.equal(isCodexHostProcess(process.pid), false);
-  assert.equal(isCodexHostProcess(-1), false);
+test('isCodexHostProcess rejects current test runner PID (never mistakes unrelated process for codex-host)', async () => {
+  assert.equal(await isCodexHostProcess(process.pid), false);
+  assert.equal(await isCodexHostProcess(-1), false);
 });

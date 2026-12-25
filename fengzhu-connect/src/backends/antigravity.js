@@ -291,9 +291,10 @@ function stepItems(row) {
 const annotationCache = new Map(); // file -> { mtimeMs, size, value }
 const pinnedOrderCache = new Map(); // file -> { mtimeMs, size, ids }
 
-function readAnnotation(home, id) {
+function readAnnotation(home, id, stats = null) {
   const file = path.join(home, 'annotations', `${id}.pbtxt`);
-  let stat; try { stat = fs.statSync(file); } catch { annotationCache.delete(file); return {}; }
+  let stat; try { stat = stats ? stats.get(`${id}.pbtxt`) : fs.statSync(file); } catch { /* none yet */ }
+  if (!stat) { annotationCache.delete(file); return {}; }
   const cached = annotationCache.get(file);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.value;
   let raw = ''; try { raw = fs.readFileSync(file, 'utf8'); } catch { return {}; }
@@ -568,10 +569,14 @@ function readProjects(home = antigravityHome()) {
     db = openReadOnly(file);
     let rows = [];
     try {
+      // The search index has no key on conversation_id: joined directly, SQLite
+      // reads all of it once per conversation. With 1,300 conversations that
+      // held the connector for ten seconds; copied out first it takes 20 ms.
       rows = db.prepare(`
+        with f as materialized (select conversation_id, project from conversations_fts)
         select cs.project_id, cs.workspace_uris, max(f.project) as project_name, max(cs.last_modified_time) as last_at
         from conversation_summaries cs
-        left join conversations_fts f on f.conversation_id = cs.conversation_id
+        left join f on f.conversation_id = cs.conversation_id
         where length(cs.parent_conversation_id) = 0 and length(cs.project_id) > 0
         group by cs.project_id
         order by last_at desc

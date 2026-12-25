@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { WORKER_ENV } = require('./supervisor');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { JsonLineReader, rpcIdFromPrefix, oversizedRpcError, isReadOnlyRpc } = require('./json-line-reader');
 const { killChildTree } = require('./process-tree');
@@ -125,11 +125,17 @@ async function hostIsAlive(state, timeoutMs = 1000) {
   try { const transport = await connectHost(state, timeoutMs, { probe: true }); transport.close(); return true; } catch { return false; }
 }
 
+const run = (file, args, options) => new Promise((resolve, reject) => {
+  execFile(file, args, { windowsHide: true, encoding: 'utf8', ...options }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+});
+
 // Stop a host and its app-server child: taskkill /T on Windows; elsewhere the
 // host ends its child on SIGTERM.
-function killHostTree(pid) {
+// Asynchronous: on a busy computer taskkill took up to ten seconds, and the
+// phone got no answer from the connector for that long.
+async function killHostTree(pid) {
   try {
-    if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
+    if (process.platform === 'win32') await run('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 10_000 });
     else process.kill(pid, 'SIGTERM');
   } catch { /* already gone */ }
 }
@@ -139,20 +145,18 @@ function processExists(pid) { try { process.kill(pid, 0); return true; } catch (
 // Verify that `pid` is genuinely our Codex host process before force-killing
 // it after a failed auth probe. A stale codex-host.json after a reboot/crash
 // can point at a PID now owned by an unrelated user application.
-function isCodexHostProcess(pid) {
+async function isCodexHostProcess(pid) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0 || num === process.pid) return false;
   try {
     let cmdline = '';
     if (process.platform === 'win32') {
-      cmdline = execFileSync('powershell.exe', [
+      cmdline = (await run('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-Command',
         `(Get-CimInstance Win32_Process -Filter "ProcessId=${num}" -ErrorAction SilentlyContinue).CommandLine`,
-      ], { windowsHide: true, encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      ], { timeout: 15_000 })).trim();
     } else {
-      cmdline = execFileSync('ps', ['-p', String(num), '-o', 'args='], {
-        encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+      cmdline = (await run('ps', ['-p', String(num), '-o', 'args='], { timeout: 5_000 })).trim();
     }
     return /codex-host\.js/i.test(cmdline) && /--serve\b/i.test(cmdline);
   } catch {
@@ -170,13 +174,13 @@ async function ensureCodexHost(config, { probeAttempts = 3 } = {}) {
     for (let attempt = 1; attempt < probeAttempts; attempt++) if (await hostIsAlive(existing, 5000 * attempt)) return existing;
     // Still silent: only terminate if the OS confirms the PID still belongs to
     // our codex-host.js --serve process (never kill a reused unrelated PID).
-    if (isCodexHostProcess(existing.pid)) killHostTree(existing.pid);
+    if (await isCodexHostProcess(existing.pid)) await killHostTree(existing.pid);
   }
   // An older host version still answering our token is ours: stop it before
   // starting the new one, or both hold Codex thread-writer locks.
   if (existing?.pid && existing.version !== HOST_VERSION && existing.pid !== process.pid && await hostIsAlive(existing)) {
     // /T: its app-server child too (a plain kill would orphan it on Windows).
-    killHostTree(existing.pid);
+    await killHostTree(existing.pid);
   }
   let exited = false;
   // Under the supervisor, it starts the host: one started from here would end
@@ -343,4 +347,4 @@ if (process.argv[2] === '--serve') {
   serve(config).catch((error) => { console.error(`[fengzhu-codex-host] ${error.stack || error}`); process.exit(1); });
 }
 
-module.exports = { HOST_VERSION, STREAM_VERSION, HostTransport, connectHost, ensureCodexHost, hostIsAlive, isCodexHostProcess, readState, stateFile, serve };
+module.exports = { HOST_VERSION, STREAM_VERSION, HostTransport, connectHost, ensureCodexHost, hostIsAlive, isCodexHostProcess, killHostTree, readState, stateFile, serve };

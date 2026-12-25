@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "kh-link-desktop"
-version = "0.4.22"
+version = "0.4.23"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

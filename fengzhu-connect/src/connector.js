@@ -55,6 +55,7 @@ const { clip, extractInlineImages, hasGeneratedImageMarker, stripLocalImageMarku
 const { sanitizeUploadReferences, publicAttachments, attachmentContextNote } = require('./attachment-privacy');
 const { LightDetailTransfers, LEGACY_DETAIL_JSON_BYTES } = require('./light-detail-transfer');
 const { readConversationActivityAt } = require('./codex-activity');
+const { holdFile, openHeld, closeHeld } = require('./held-files');
 const { withRequestMarker, requestMarkerId, stripRequestMarker, encodeAnswerTag, answerTag } = require('./request-marker');
 const { ConversationUsageReader, validPeriodStarts } = require('./conversation-usage');
 const { readDshDistribution } = require('./usage-distribution');
@@ -5138,9 +5139,11 @@ class Connector {
       : pins ? applyDesktopPin(thread, pins) : thread;
     const meta = normalizeThread({ ...decorated, archived }); const id = meta.id;
     const file = this.rolloutFilesByThread?.get(id) || thread.path || localCodexThread(id).path;
+    const release = file ? await holdFile(file) : null;
     const activityAt = readConversationActivityAt(file);
     if (activityAt !== null) { meta.activityAt = activityAt; meta.updatedAt = activityAt; }
     const evidence = readRolloutEvidence(file);
+    release?.();
     const waiting = this.desktopApprovalPrompts?.get(id)
       || (evidence?.status === 'waiting_input' || this.codexWaiting?.has(id)
         ? this.recoverCodexDesktopWaiting(id, file) : null);
@@ -5830,6 +5833,12 @@ class Connector {
     if (indexedFile && sameRolloutFile(indexedFile, file)) file = indexedFile;
     const statusSource = !indexedFile || isNewerRolloutFile(file, indexedFile);
     if (statusSource) this.rolloutFilesByThread.set(threadId, file);
+    const release = await holdFile(file);
+    try { return await this.readDesktopRollout(threadId, file, options, statusSource); }
+    finally { release(); }
+  }
+
+  async readDesktopRollout(threadId, file, options, statusSource) {
     this.rolloutPartialOffsets ||= new Map();
     this.hiddenRollouts ||= new Set();
     if (this.hiddenRollouts.has(file)) return false;
@@ -5848,7 +5857,7 @@ class Connector {
     this.noteRolloutRead(threadId);
     let text = '';
     let trailingCursor = null;
-    const fd = fs.openSync(file, 'r');
+    const fd = openHeld(file);
     let actualSize;
     try {
       actualSize = Math.max(0, Number(fs.fstatSync(fd).size) || 0);
@@ -5910,7 +5919,7 @@ class Connector {
       fs.readSync(fd, buffer, 0, length, offset);
       stat = { ...stat, size: actualSize };
       text = buffer.toString('utf8');
-    } finally { fs.closeSync(fd); }
+    } finally { closeHeld(fd); }
     if (partialBoundary && text.indexOf('\n') < 0) {
       const cursor = Number.isFinite(partialCursor) ? partialCursor : offset;
       this.rolloutPartialOffsets.set(file, cursor);
@@ -8656,7 +8665,7 @@ function readLatestThreadSettings(file, maxBytes = 8 * 1024 * 1024) {
   let stat; try { stat = fs.statSync(file); } catch { return null; }
   const length = Math.min(stat.size, maxBytes); const start = stat.size - length;
   let fd; try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     const buffer = Buffer.alloc(length); fs.readSync(fd, buffer, 0, length, start);
     const lines = buffer.toString('utf8').split(/\r?\n/);
     for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -8670,7 +8679,7 @@ function readLatestThreadSettings(file, maxBytes = 8 * 1024 * 1024) {
   } catch {
     return null;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
   return null;
 }
@@ -9326,7 +9335,7 @@ function needsPartialRolloutLineDiscard(file, offset) {
   if (!Number.isFinite(offset) || offset <= 0) return false;
   let fd;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     const probe = Buffer.alloc(1);
     const read = fs.readSync(fd, probe, 0, 1, offset - 1);
     return read > 0 && probe[0] !== 0x0a;
@@ -9335,7 +9344,7 @@ function needsPartialRolloutLineDiscard(file, offset) {
     // safer than emitting a truncated JSON record.
     return true;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
 }
 
@@ -9347,7 +9356,7 @@ function findRolloutLineStart(file, offset, maxBytes = MAX_PARTIAL_ROLLOUT_SCAN_
   let position = target;
   let scanned = 0;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     while (position > 0 && scanned < maxBytes) {
       const length = Math.min(chunkSize, position, maxBytes - scanned);
       const start = position - length;
@@ -9362,7 +9371,7 @@ function findRolloutLineStart(file, offset, maxBytes = MAX_PARTIAL_ROLLOUT_SCAN_
   } catch {
     return { offset: Math.max(0, target - scanned), exact: false };
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
   return { offset: Math.max(0, target - scanned), exact: false };
 }
@@ -9378,7 +9387,7 @@ function rolloutRangeHasNewline(file, start, end) {
   const chunkSize = ROLLOUT_STREAM_CHUNK_BYTES;
   let fd;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     for (let position = from; position < limit;) {
       const length = Math.min(chunkSize, limit - position);
       const buffer = Buffer.alloc(length);
@@ -9390,7 +9399,7 @@ function rolloutRangeHasNewline(file, start, end) {
   } catch {
     return false;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
   return false;
 }
@@ -9400,13 +9409,13 @@ function rolloutEndsWithNewline(file, end) {
   if (!position) return true;
   let fd;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     const buffer = Buffer.alloc(1);
     return fs.readSync(fd, buffer, 0, 1, position - 1) === 1 && buffer[0] === 0x0a;
   } catch {
     return false;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
 }
 
@@ -9419,7 +9428,7 @@ function findTrailingRolloutLineStart(file, start, end, maxBytes = MAX_PARTIAL_R
   let position = target;
   let scanned = 0;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     while (position > from && scanned < maxBytes) {
       const length = Math.min(chunkSize, position - from, maxBytes - scanned);
       const chunkStart = position - length;
@@ -9434,7 +9443,7 @@ function findTrailingRolloutLineStart(file, start, end, maxBytes = MAX_PARTIAL_R
   } catch {
     return Math.max(from, target - scanned);
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
   return Math.max(from, target - scanned);
 }
@@ -9509,9 +9518,9 @@ function shouldDiscardPartialRolloutLine(firstRead, offset) { return firstRead &
 
 function latestRolloutStatusEvidence(file, size, maxBytes = 16 * 1024 * 1024) {
   if (!size || maxBytes <= 0) return null;
-  const fd = fs.openSync(file, 'r');
+  const fd = openHeld(file);
   try { return scanRolloutStatusEvidence(fd, size, maxBytes); }
-  finally { fs.closeSync(fd); }
+  finally { closeHeld(fd); }
 }
 
 // Only a matching, scheduled Codex turn may opt out. Never match on the
@@ -9603,8 +9612,8 @@ function rolloutHasTurnStartMarker(file, size, maxBytes = 4 * 1024 * 1024) {
   const chunkSize = 512 * 1024; let end = size; let suffix = ''; let scanned = 0;
   while (end > 0 && scanned < maxBytes) {
     const length = Math.min(chunkSize, end, maxBytes - scanned); const start = end - length;
-    const buffer = Buffer.alloc(length); const fd = fs.openSync(file, 'r');
-    try { fs.readSync(fd, buffer, 0, length, start); } finally { fs.closeSync(fd); }
+    const buffer = Buffer.alloc(length); const fd = openHeld(file);
+    try { fs.readSync(fd, buffer, 0, length, start); } finally { closeHeld(fd); }
     const lines = `${buffer.toString('utf8')}${suffix}`.split(/\r?\n/);
     suffix = start > 0 ? (lines.shift() || '') : '';
     for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -9910,7 +9919,7 @@ function sessionIndexTitle(threadId) {
 function isHiddenRollout(file) {
   let fd;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = openHeld(file);
     const buffer = Buffer.alloc(64 * 1024);
     const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
     for (const line of buffer.subarray(0, length).toString('utf8').split(/\r?\n/)) {
@@ -9922,7 +9931,7 @@ function isHiddenRollout(file) {
   } catch {
     return false;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) closeHeld(fd);
   }
   return false;
 }

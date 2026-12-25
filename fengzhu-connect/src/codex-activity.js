@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const { isInternalContextText } = require('./history');
+const { openHeld, closeHeld } = require('./held-files');
 
 const cache = new Map();
 
@@ -32,7 +33,7 @@ function readConversationActivityAt(file) {
     const signature = String(stat.size);
     const previous = cache.get(file);
     if (previous?.signature === signature) return previous.at;
-    const fd = fs.openSync(file, 'r');
+    const fd = openHeld(file);
     let end = stat.size; let suffix = ''; let scanned = 0; let at = null;
     try {
       while (end > 0 && scanned < 16 * 1024 * 1024 && at === null) {
@@ -52,7 +53,7 @@ function readConversationActivityAt(file) {
         end = start; scanned += length;
       }
       if (at === null && end === 0) at = 0;
-    } finally { fs.closeSync(fd); }
+    } finally { closeHeld(fd); }
     if (cache.size >= 2048) cache.delete(cache.keys().next().value);
     cache.set(file, { signature, at });
     return at;

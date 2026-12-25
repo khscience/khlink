@@ -159,7 +159,7 @@ class SkydiveLinkTest {
 
     @Test fun listeningIndicationNeedsANonSkippedAudioReceiptForEachStream() = runBlocking {
         val calls = java.util.concurrent.atomic.AtomicInteger()
-        val link = SkydiveLink { packet ->
+        val link = SkydiveLink(encode = { String(it) }) { packet ->
             when (packet.getString("op")) {
                 "begin" -> readyReply()
                 "voice" -> packet.put("skipped", packet.getLong("n") == 1L)
@@ -167,13 +167,13 @@ class SkydiveLinkTest {
             }
         }
         link.next()
-        link.streamVoice(onDelivered = { calls.incrementAndGet() }) { it("skipped") }
+        link.streamVoice(onDelivered = { calls.incrementAndGet() }) { it("skipped".toByteArray()) }
         assertEquals(0, calls.get())
         repeat(2) {
             link.streamVoice(onDelivered = { calls.incrementAndGet() }) { send ->
-                send("skipped")
-                send("ok")
-                send("ok")
+                send("skipped".toByteArray())
+                send("ok".toByteArray())
+                send("ok".toByteArray())
             }
         }
         assertEquals(2, calls.get())
@@ -183,7 +183,7 @@ class SkydiveLinkTest {
         val ops = mutableListOf<String>()
         val ids = mutableSetOf<String>()
         var recordings = 0
-        val link = SkydiveLink { packet ->
+        val link = SkydiveLink(encode = { String(it) }) { packet ->
             val op = packet.getString("op")
             ops.add(op)
             when (op) {
@@ -201,7 +201,7 @@ class SkydiveLinkTest {
         link.next()
         link.streamVoiceRecovering({ true }, { assertEquals(1, it) }) { send ->
             recordings++
-            send("sample$recordings")
+            send("sample$recordings".toByteArray())
         }
         assertEquals(listOf("begin", "voiceOpen", "voice", "voiceClose", "voiceOpen", "voice", "voiceClose"), ops)
         assertEquals(2, ids.size)
@@ -330,7 +330,7 @@ class SkydiveLinkTest {
 
     @Test fun voiceIsExplicitBoundedAndIndependentOfImageSequence() = runBlocking {
         val packets = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
-        val link = SkydiveLink { msg ->
+        val link = SkydiveLink(encode = { String(it) }) { msg ->
             packets.add(msg)
             val reply = JSONObject().put("lease", "lease")
             if (msg.has("stream")) reply.put("stream", msg.getString("stream")).put("n", msg.optLong("n"))
@@ -339,7 +339,7 @@ class SkydiveLinkTest {
         }
         assertTrue(runCatching { link.streamVoice { fail() } }.isFailure)
         link.next()
-        link.streamVoice { send -> send("first"); link.next(); send("second") }
+        link.streamVoice { send -> send("first".toByteArray()); link.next(); send("second".toByteArray()) }
         link.close()
         assertEquals(listOf("begin", "voiceOpen", "voice", "frame", "voice", "voiceClose", "end"),
             packets.map { it.getString("op") })
@@ -353,7 +353,7 @@ class SkydiveLinkTest {
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
         var sent = 0
         var stopped = 0
-        val link = SkydiveLink { packet ->
+        val link = SkydiveLink(encode = { String(it) }) { packet ->
             when (packet.getString("op")) {
                 "begin" -> JSONObject().put("state","sharing").put("lease","test").put("voice","ready")
                     .put("frame","1").put("allowed",JSONArray())
@@ -363,7 +363,7 @@ class SkydiveLinkTest {
             }
         }
         link.next()
-        val err = runCatching { link.streamVoice { send -> repeat(97) { send("synthetic") } } }.exceptionOrNull()
+        val err = runCatching { link.streamVoice { send -> repeat(97) { send("synthetic".toByteArray()) } } }.exceptionOrNull()
         assertEquals(96, sent)
         assertTrue(err?.message.orEmpty().contains("网络延迟"))
         assertEquals(1, stopped)
@@ -373,7 +373,7 @@ class SkydiveLinkTest {
 
     @Test fun missingReceiptNeedsALaterConfirmedWriteOnThisStream() = runBlocking {
         suspend fun probe(count: Int, wrongStream: Boolean = false): Throwable? {
-            val link = SkydiveLink { packet ->
+            val link = SkydiveLink(encode = { String(it) }) { packet ->
                 when (packet.getString("op")) {
                     "begin" -> JSONObject().put("state","sharing").put("lease","test").put("voice","ready")
                         .put("frame","1").put("allowed",JSONArray())
@@ -383,7 +383,7 @@ class SkydiveLinkTest {
                 }
             }
             link.next()
-            return runCatching { link.streamVoice { send -> repeat(count) { send("fixture") } } }.exceptionOrNull()
+            return runCatching { link.streamVoice { send -> repeat(count) { send("fixture".toByteArray()) } } }.exceptionOrNull()
         }
         assertNull(probe(3))
         assertNotNull(probe(1))

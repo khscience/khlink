@@ -90,6 +90,8 @@ internal data class SkyMicStep(val next: SkyMicIntent, val op: String? = null, v
 internal class SkydiveLink(
     private val release: (() -> Unit)? = null,
     private val cancelOpening: (() -> Unit)? = null,
+    private val relayed: AtomicLong? = null,
+    private val encode: (ByteArray) -> String = { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) },
     private val exchange: suspend (JSONObject) -> JSONObject,
 ) {
     private companion object { val attempts = AtomicLong() }
@@ -101,6 +103,8 @@ internal class SkydiveLink(
     @Volatile private var ended = false
     @Volatile private var voiceReady = false
     @Volatile private var lastSkip = 0L
+    /** Account traffic of this share so far, or null when nothing passes the relay. */
+    fun relayedBytes() = relayed?.get()
     fun recentlySkipped() = lastSkip != 0L && System.nanoTime() - lastSkip < 2_500_000_000L
 
     private class InterruptedVoice(message: String) : IllegalStateException(message)
@@ -111,7 +115,7 @@ internal class SkydiveLink(
         enabled: () -> Boolean,
         retrying: suspend (Int) -> Unit,
         onDelivered: suspend () -> Unit = {},
-        capture: suspend (send: (String) -> Unit) -> Unit,
+        capture: suspend (send: (ByteArray) -> Unit) -> Unit,
     ) {
         val grant = checkNotNull(lease)
         val backoff = longArrayOf(450, 1200, 2500)
@@ -151,7 +155,7 @@ internal class SkydiveLink(
     // screen refresh or buffer speech for later delivery after a network stall.
     suspend fun streamVoice(
         onDelivered: suspend () -> Unit = {},
-        capture: suspend (send: (String) -> Unit) -> Unit
+        capture: suspend (send: (ByteArray) -> Unit) -> Unit
     ) = withContext(Dispatchers.IO) {
         val grant = checkNotNull(lease)
         check(!ended && voiceReady) { "电脑未准备好接收语音" }
@@ -162,11 +166,11 @@ internal class SkydiveLink(
         // confirmed write covers a missing receipt, never a missing audio packet.
         val confirmed = AtomicLong(0)
         val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
-        suspend fun acknowledged(msg: JSONObject) {
+        suspend fun acknowledged(msg: JSONObject): JSONObject? {
             val index = msg.getLong("n")
             val result = withTimeoutOrNull(5000L) { exchange(msg) }
             if (result == null) {
-                if (index > 0 && confirmed.get() > index) return
+                if (index > 0 && confirmed.get() > index) return null
                 throw InterruptedVoice("语音响应超时，已关闭麦克风")
             }
             check(result.optString("stream") == stream && result.optLong("n", -1) == index) {
@@ -176,10 +180,13 @@ internal class SkydiveLink(
             // Opening a stream and dropping stale packets both generate receipts.
             // Only a confirmed write to the live Windows sink is evidence of delivery.
             if (result.optBoolean("skipped")) lastSkip = System.nanoTime()
-            else if (index > 0 && !ended && voiceReady && delivered.compareAndSet(false, true)) onDelivered()
+            else if (index > 0 && !result.optBoolean("quiet") && !ended && voiceReady &&
+                delivered.compareAndSet(false, true)) onDelivered()
+            return result
         }
         try {
-            acknowledged(packet("voiceOpen").put("n", 0))
+            // Older connectors do not offer the packed form and get plain PCM.
+            val packed = acknowledged(packet("voiceOpen").put("n", 0))?.optInt("packed") == 1
             check(!ended && voiceReady)
             coroutineScope {
                 // Only outstanding receipts, never an audio queue. A large JPEG on
@@ -187,14 +194,20 @@ internal class SkydiveLink(
                 // The computer still rejects stale audio against its own clock.
                 val slots = Semaphore(96)
                 var n = 0L
-                capture { audio ->
-                    ensureActive()
-                    check(!ended && voiceReady) { "电脑已停止接收语音" }
+                fun deliver(frame: JSONObject) {
                     if (!slots.tryAcquire()) throw InterruptedVoice("网络延迟过大，语音已停止，请重试")
-                    val frame = packet("voice").put("n", ++n).put("pcm", audio)
                     launch(start = CoroutineStart.UNDISPATCHED) {
                         try { acknowledged(frame) } finally { slots.release() }
                     }
+                }
+                val packer = SkyVoicePacker { slot, data ->
+                    deliver(packet("voice").put("n", ++n).put("slot", slot).put("adpcm", if (data.isEmpty()) "" else encode(data)))
+                }
+                capture { audio ->
+                    ensureActive()
+                    check(!ended && voiceReady) { "电脑已停止接收语音" }
+                    if (packed) packer.push(audio)
+                    else deliver(packet("voice").put("n", ++n).put("pcm", encode(audio)))
                 }
             }
         } finally {

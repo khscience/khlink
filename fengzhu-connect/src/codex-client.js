@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const { JsonLineReader, rpcIdFromPrefix, oversizedRpcError, isReadOnlyRpc } = require('./json-line-reader');
@@ -42,15 +42,26 @@ function codexNotInstalled() {
 }
 
 // A standard user can run a registered Store app without permission to list
-// WindowsApps. Cache the AppX lookup because discovery also runs on status reads.
-const storeProbes = new Map();
+// WindowsApps. Discovery also runs on status reads, every few minutes for as
+// long as the connector lives, and each PowerShell start held the whole
+// connector for 2-13 seconds on a busy computer. Only the first answer is
+// waited for; an expired one stays in use while a new one is read aside.
+const storeProbes = new Map(); // file -> { ok, until, reading }
+const rememberProbe = (file, ok) => storeProbes.set(file, { ok, until: Date.now() + (ok ? 180_000 : 30_000) });
 function canLaunchStoreBinary(file) {
   // A stale package can pass existsSync but fail CreateProcess with EPERM.
   const cached = storeProbes.get(file);
-  if (cached && Date.now() < cached.until) return cached.ok;
+  if (cached) {
+    if (Date.now() >= cached.until && !cached.reading) {
+      cached.reading = true;
+      try { execFile(file, ['--version'], { windowsHide: true, timeout: 10_000 }, error => rememberProbe(file, error?.killed ? cached.ok : !error)); } // a slow computer is not a broken install
+      catch { rememberProbe(file, false); }
+    }
+    return cached.ok;
+  }
   const result = spawnSync(file, ['--version'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
   const ok = !result.error && result.status === 0;
-  storeProbes.set(file, { ok, until: Date.now() + (ok ? 180_000 : 30_000) });
+  rememberProbe(file, ok);
   return ok;
 }
 
@@ -61,19 +72,30 @@ function newestPackage(a, b) {
     || Number(name(a).startsWith('OpenAI.CodexBeta_')) - Number(name(b).startsWith('OpenAI.CodexBeta_'));
 }
 
-let storeLookup;
-function registeredStoreCodex() {
-  if (storeLookup && Date.now() < storeLookup.until) return storeLookup.dirs;
-  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  let dirs = [];
-  try {
-    const location = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command',
-      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-AppxPackage | Where-Object { $_.Name -eq 'OpenAI.Codex' -or $_.Name -eq 'OpenAI.CodexBeta' } | ForEach-Object { $_.InstallLocation }",
-    ], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    dirs = location.split(/\r?\n/).filter(p => path.isAbsolute(p)).sort(newestPackage);
-  } catch { /* AppX unavailable on this installation. */ }
+let storeLookup; // { dirs, until, reading }
+const STORE_QUERY = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-AppxPackage | Where-Object { $_.Name -eq 'OpenAI.Codex' -or $_.Name -eq 'OpenAI.CodexBeta' } | ForEach-Object { $_.InstallLocation }";
+function rememberStore(output) {
+  const dirs = String(output || '').trim().split(/\r?\n/).filter(p => path.isAbsolute(p)).sort(newestPackage);
   storeLookup = { dirs, until: Date.now() + 180_000 };
-  return dirs;
+}
+function registeredStoreCodex() {
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const args = ['-NoProfile', '-NonInteractive', '-Command', STORE_QUERY];
+  if (!storeLookup) {
+    let output = '';
+    try { output = execFileSync(powershell, args, { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }); }
+    catch { /* AppX unavailable on this installation. */ }
+    rememberStore(output);
+  } else if (Date.now() >= storeLookup.until && !storeLookup.reading) {
+    const old = storeLookup;
+    old.reading = true;
+    // A failed or timed-out read keeps the last answer: every candidate is
+    // still checked on disk before it is used.
+    const done = (error, output) => { if (error) storeLookup = { dirs: old.dirs, until: Date.now() + 180_000 }; else rememberStore(output); };
+    try { execFile(powershell, args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }, done); }
+    catch (error) { done(error); }
+  }
+  return storeLookup.dirs;
 }
 
 function codexCandidates(configured, store = new Set()) {
@@ -251,11 +273,8 @@ class CodexClient extends EventEmitter {
       const hostState = this.mode === 'host' ? (this.host?.state || hostModule().readState(this.config)) : null;
       await this.stop();
       if (hostState?.pid && hostState.pid !== process.pid &&
-          ((await hostModule().hostIsAlive(hostState)) || hostModule().isCodexHostProcess?.(hostState.pid))) {
-        try {
-          if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(hostState.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
-          else process.kill(hostState.pid, 'SIGTERM');
-        } catch {}
+          ((await hostModule().hostIsAlive(hostState)) || await hostModule().isCodexHostProcess?.(hostState.pid))) {
+        await hostModule().killHostTree(hostState.pid);
         const deadline = Date.now() + 5_000;
         while (Date.now() < deadline) {
           const current = hostModule().readState(this.config);
@@ -332,13 +351,7 @@ async function terminateOwnedHost(config, state) {
   // A stale state file must never cause us to kill an unrelated process after
   // PID reuse. The host proves ownership through its loopback auth token.
   if (!(await hostModule().hostIsAlive(state))) return;
-  try {
-    if (process.platform === 'win32') {
-      execFileSync('taskkill', ['/PID', String(state.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
-    } else {
-      process.kill(state.pid, 'SIGTERM');
-    }
-  } catch {}
+  await hostModule().killHostTree(state.pid);
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const current = hostModule().readState(config);

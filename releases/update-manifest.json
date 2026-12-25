@@ -2,12 +2,16 @@
   "schemaVersion": 1,
   "channel": "stable",
   "android": {
-    "versionName": "0.4.31",
-    "versionCode": 501,
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.31.apk",
-    "sha256": "2b1704c8e3f36ef3866ce8b5d61c779b90e0c05ce7465676c669ef48f0376fbf",
-    "notes": "修复从屏幕边缘滑动返回时，可能跳过对话列表直接退到桌面的问题。普通对话回到当前智能体列表，群聊回到群组列表。\n刚打开对话、从通知进入或恢复上次对话时，也可以滑动返回。",
+    "versionName": "0.4.32",
+    "versionCode": 502,
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.32.apk",
+    "sha256": "e7629f187b17271ef02ab841905d1901c3dc55b3e91eb3602a0bab1a602c06af",
+    "notes": "手机对 Skydive 说话更省流量，回复里的图片直接显示。\n语音压缩后再传，说话停顿时不传声音。需要电脑端也更新，电脑是旧版时按原来的方式传。\n画质旁边显示本次共享用了多少中转流量。\n智能体在回复里贴的图片直接显示在对话中，点开可看大图。图片在电脑上更新后，手机会换成新的。轻量模式下仍是链接，点了才下载。",
     "history": [
+      {
+        "version": "0.4.32",
+        "notes": "手机对 Skydive 说话更省流量，回复里的图片直接显示。\n语音压缩后再传，说话停顿时不传声音。需要电脑端也更新，电脑是旧版时按原来的方式传。\n画质旁边显示本次共享用了多少中转流量。\n智能体在回复里贴的图片直接显示在对话中，点开可看大图。图片在电脑上更新后，手机会换成新的。轻量模式下仍是链接，点了才下载。"
+      },
       {
         "version": "0.4.31",
         "notes": "修复从屏幕边缘滑动返回时，可能跳过对话列表直接退到桌面的问题。普通对话回到当前智能体列表，群聊回到群组列表。\n刚打开对话、从通知进入或恢复上次对话时，也可以滑动返回。"
@@ -630,19 +634,23 @@
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.23-dist/khLink-android-0.4.31.apk",
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.23/khLink-android-0.4.31.apk",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.23-dist/khLink-android-0.4.31.apk",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.23-dist/khLink-android-0.4.31.apk",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.31.apk"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-android-0.4.32.apk",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-android-0.4.32.apk",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.32.apk"
     ]
   },
   "windowsConnector": {
-    "version": "0.4.32",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.32.tgz",
-    "sha256": "07b7b897b7b646b2fa67c60f2cf6f7ba9760bef4e004b1ffba538a2cc8b85bba",
-    "notes": "手机对 Skydive 说话时更不容易漏字。网络延迟较高、声音成批到达时，最多保留 1 秒，不再丢掉晚到的部分。\n开麦助手没有变化，更新后不需要再次确认 Windows 弹窗。",
+    "version": "0.4.33",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.33.tgz",
+    "sha256": "b9d5b664f7e7a6a2f42fa1815c76cbceef5cb64ac5d1d57f248b401a2dca85da",
+    "notes": "手机语音更省流量，连接器不再定时卡顿。\n支持新版手机的压缩语音，停顿时不断开。旧版手机照常能用。\n查找 Codex 版本、读取正在写入的对话文件、扫描反重力对话时，不再让整个连接器停下来等。\n反重力项目列表从约 10 秒缩短到不到 0.1 秒（本机实测）。",
     "history": [
+      {
+        "version": "0.4.33",
+        "notes": "手机语音更省流量，连接器不再定时卡顿。\n支持新版手机的压缩语音，停顿时不断开。旧版手机照常能用。\n查找 Codex 版本、读取正在写入的对话文件、扫描反重力对话时，不再让整个连接器停下来等。\n反重力项目列表从约 10 秒缩短到不到 0.1 秒（本机实测）。"
+      },
       {
         "version": "0.4.32",
         "notes": "手机对 Skydive 说话时更不容易漏字。网络延迟较高、声音成批到达时，最多保留 1 秒，不再丢掉晚到的部分。\n开麦助手没有变化，更新后不需要再次确认 Windows 弹窗。"
@@ -758,27 +766,27 @@
       {
         "version": "0.4.3",
         "notes": "反重力后台任务正在启动或执行时，自动更新会等它结束。手动重载会保存中断状态及待发消息；连接器重新启动后会核对原后台进程，避免把已经退出的任务一直显示为运行中。"
-      },
-      {
-        "version": "0.4.2",
-        "notes": "修复反重力已回复并等待确认时，手机或桌面上的后续消息仍卡在待发送的问题。连接器按当前轮次核对工具状态，旧轮次未关闭的记录不再挡住发送；本轮仍有工具执行或等待审批时继续排队。"
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.22.5-dist/khLink-connector-0.4.32.tgz",
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.22.5/khLink-connector-0.4.32.tgz",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.22.5-dist/khLink-connector-0.4.32.tgz",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.22.5-dist/khLink-connector-0.4.32.tgz",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.32.tgz"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-connector-0.4.33.tgz",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2026.12.25-dist/khLink-connector-0.4.33.tgz",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.33.tgz"
     ]
   },
   "windowsDesktop": {
-    "version": "0.4.22",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.22_x64-setup.exe",
-    "sha256": "24fec6c4d91c9c946fab92e4fb7dbbf9200590bf2415ec08f9ac0f420ed1bcc2",
-    "sizeBytes": 44587992,
-    "notes": "内置连接器更新到 0.4.32。\n手机对 Skydive 说话时更不容易漏字。网络延迟较高、声音成批到达时，最多保留 1 秒，不再丢掉晚到的部分。\n开麦助手没有变化，更新后不需要再次确认 Windows 弹窗。",
+    "version": "0.4.23",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.23_x64-setup.exe",
+    "sha256": "065b6ea1b27744a1bd3de256c0a1b43abcfeb80873d74ed6005b4d1b978efb66",
+    "sizeBytes": 44593747,
+    "notes": "内置连接器 0.4.33：手机对 Skydive 说话更省流量，后台不再定时卡顿几秒。",
     "history": [
+      {
+        "version": "0.4.23",
+        "notes": "内置连接器 0.4.33：手机对 Skydive 说话更省流量，后台不再定时卡顿几秒。"
+      },
       {
         "version": "0.4.22",
         "notes": "内置连接器更新到 0.4.32。\n手机对 Skydive 说话时更不容易漏字。网络延迟较高、声音成批到达时，最多保留 1 秒，不再丢掉晚到的部分。\n开麦助手没有变化，更新后不需要再次确认 Windows 弹窗。"
@@ -894,15 +902,11 @@
       {
         "version": "0.1.54",
         "notes": "修复 Windows OAuth 登录本地回调偶发非阻塞读取返回 HTTP 400 的问题，并校验登录授权跳转地址仅允许安全协议\n修复账户查询遇 401 时未先尝试刷新令牌或并发刷新后误清空 30 天登录会话、绑定第一台手机后无法继续绑定第二台以及最小化后点击托盘无法唤起窗口的问题\n修复直连二维码与配对弹窗跨异步轮询竞态及定时器泄漏，强化诊断日志渲染防注入与更新包下载体积及版本号校验"
-      },
-      {
-        "version": "0.1.53",
-        "notes": "有新版连接器或桌面控制台时，各页面顶部会显示更新入口；窗口收起后，托盘图标和提示文字也会标出更新。"
       }
     ],
     "urls": [
-      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.22.5/khLink-windows-0.4.22-x64-setup.exe",
-      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.22_x64-setup.exe"
+      "https://github.com/khscience/khlink-releases/releases/download/v2026.12.25/khLink-windows-0.4.23-x64-setup.exe",
+      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.23_x64-setup.exe"
     ]
   },
   "minimumProtocolVersion": 1,

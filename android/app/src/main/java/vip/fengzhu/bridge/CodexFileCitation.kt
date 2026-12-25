@@ -72,6 +72,7 @@ internal data class CodexFileCitation(
 internal sealed interface ChatMarkdownPart {
     data class Markdown(val text: String) : ChatMarkdownPart
     data class FileCard(val citation: CodexFileCitation) : ChatMarkdownPart
+    data class Picture(val alt: String, val url: String) : ChatMarkdownPart
 }
 
 private val DIRECTIVE_FENCE_OPEN = Regex("""^\s*(?:>\s*)*(`{3,}|~{3,})""")

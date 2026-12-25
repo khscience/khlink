@@ -4,6 +4,7 @@ const { createHash, randomInt, randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { FILE_BLOB } = require('./crypto');
+const { unpackVoice } = require('./skydive-adpcm');
 
 function refuse(publicReason) {
   throw Object.assign(new Error(publicReason), { publicReason });
@@ -106,7 +107,7 @@ function stopAudio(s, reason) {
   // Never log PCM, device/stream IDs or user input. Summarize once, off the
   // packet hot path, so a receiver stall can be told apart from uplink jitter.
   try {
-    s.voiceReport({ reason, packets: a.n, written: a.written, gaps: a.gaps, maxGapMs: a.maxGap,
+    s.voiceReport({ reason, packets: a.n, ...(a.slot ? { quiet: a.quiet, seconds: Math.round(a.slot * 0.06) } : {}), written: a.written, gaps: a.gaps, maxGapMs: a.maxGap,
       stale: a.stale, pressure: a.pressure, maxWriteMs: a.maxWrite });
   } catch { /* A diagnostic sink cannot block revocation or shutdown. */ }
 }
@@ -141,7 +142,10 @@ function staleVoice(a, n, gap, now, sentAt) {
   return false;
 }
 
-async function voice(s, op, stream, n, pcm, now, sentAt) {
+// `slot` counts the 60 ms blocks since the microphone opened, sent or not. A
+// phone that skips pauses still tells the clock with it; on the plain form
+// every block is its own packet and slot equals n.
+async function voice(s, op, { stream, n, pcm, adpcm, slot, sentAt }, now) {
   if (typeof stream !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(stream))
     refuse('无效的语音连接');
   if (op === 'voiceClose') {
@@ -157,7 +161,7 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
     s.streams ||= new Set();
     if (n !== 0 || s.audio || s.streams.has(stream) || s.streams.size >= 300) refuse('请重新开启手机语音');
     s.streams.add(stream);
-    s.audio = { stream, n: 0, opened: false, budget: AUDIO_BURST_MS, lateSince: null,
+    s.audio = { stream, n: 0, slot: 0, quiet: 0, opened: false, budget: AUDIO_BURST_MS, lateSince: null,
       openedAt: now, bestTransit: Number.isSafeInteger(sentAt) ? now - sentAt : undefined,
       written: 0, gaps: 0, maxGap: 0, stale: 0, pressure: 0, maxWrite: 0 };
   }
@@ -165,10 +169,24 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
   if (!a || a.stream !== stream) refuse('语音已断开');
   let skip = false;
   let timeout = AUDIO_START_MS;
+  let blocks = [];
   if (op === 'voice') {
-    if (!a.opened || n !== a.n + 1 || typeof pcm !== 'string' || pcm.length !== 2560 ||
-        !/^[A-Za-z0-9+/]+$/.test(pcm)) refuse('语音包无效或顺序已变化');
-    const gap = now - a.last;
+    if (!a.opened || n !== a.n + 1) refuse('语音包无效或顺序已变化');
+    const packed = adpcm !== undefined;
+    if (packed) {
+      // An empty packet only says that the phone is listening to a pause.
+      blocks = adpcm === '' ? [] : unpackVoice(adpcm);
+      if (!blocks || !Number.isSafeInteger(slot) || slot <= a.slot || slot - a.slot > 1000 || (n > 1 && !a.slot))
+        refuse('语音包无效或顺序已变化');
+    } else {
+      if (a.slot || typeof pcm !== 'string' || pcm.length !== 2560 || !/^[A-Za-z0-9+/]+$/.test(pcm))
+        refuse('语音包无效或顺序已变化');
+      blocks = [pcm];
+    }
+    // Only the wait beyond the expected one is jitter.
+    const gap = now - a.last - (packed && n > 1 ? (slot - a.slot - 1) * 60 : 0);
+    const real = Math.max(0, now - a.last);
+    if (packed) a.slot = slot;
     if (n > 1) a.maxGap = Math.max(a.maxGap, gap);
     const deadline = a.lastFresh === undefined ? a.openedAt + AUDIO_START_MS : a.lastFresh + AUDIO_IDLE_MS;
     if (now >= deadline) {
@@ -176,7 +194,7 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
       refuse('语音数据持续中断，已关闭麦克风，请重新开启');
     }
     // Old packets still need acknowledgements but cannot keep the stream alive.
-    skip = staleVoice(a, n, gap, now, sentAt);
+    skip = staleVoice(a, packed ? slot : n, n > 1 ? gap : 0, now, sentAt);
     if (skip) {
       a.stale++;
       timeout = deadline - now;
@@ -185,9 +203,9 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
       timeout = AUDIO_IDLE_MS;
     }
     // Limit bursts independently of clock rebasing. Never queue a retry.
-    a.budget = Math.min(AUDIO_BURST_MS, a.budget + Math.max(0, gap));
-    if (!skip && a.budget < 60) { skip = true; a.pressure++; }
-    if (!skip) a.budget -= 60;
+    a.budget = Math.min(AUDIO_BURST_MS, a.budget + real);
+    if (!skip && a.budget < blocks.length * 60) { skip = true; a.pressure++; }
+    if (!skip) a.budget -= blocks.length * 60;
     a.n = n;
   }
   a.last = now;
@@ -195,9 +213,17 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
   a.timer = setTimeout(() => { if (s.audio === a) stopAudio(s, 'idle'); }, timeout).unref();
   try {
     if (skip) return { stream, n, skipped: true };
+    if (op === 'voice' && !blocks.length) {
+      a.quiet++;
+      return { stream, n, quiet: true };
+    }
     const started = performance.now();
-    const ok = await s.panel.audio({ op, pcm: op === 'voice' ? pcm : undefined });
-    if (!ok || s.audio !== a) throw new Error();
+    // Hand over all blocks at once: they are written in order, and waiting
+    // for each would let a slow Windows sink delay the next packet.
+    const written = await Promise.all(op === 'voice'
+      ? blocks.map(block => s.panel.audio({ op, pcm: block })) : [s.panel.audio({ op })]);
+    if (!written.every(Boolean) || s.audio !== a) throw new Error();
+    const ok = written.every(result => result === 'skipped') ? 'skipped' : true;
     a.opened = true;
     if (op === 'voice') {
       a.maxWrite = Math.max(a.maxWrite, Math.round(performance.now() - started));
@@ -215,6 +241,7 @@ async function voice(s, op, stream, n, pcm, now, sentAt) {
         a.written++;
       }
     }
+    if (op === 'voiceOpen') return { stream, n, packed: 1 };
     return ok === 'skipped' ? { stream, n, skipped: true } : { stream, n };
   } catch {
     if (s.audio === a) stopAudio(s, 'sink-error');
@@ -240,7 +267,7 @@ class SkydiveShare {
     old.panel.close(ended);
   }
 
-  async handle({ op, attempt, lease, seq, frame, text, preview, base, stream, n, pcm, listen, sentAt, retryToken, maxEdge, piece }, identity) {
+  async handle({ op, attempt, lease, seq, frame, text, preview, base, stream, n, pcm, adpcm, slot, listen, sentAt, retryToken, maxEdge, piece }, identity) {
     const time = this.now();
     if (op === 'begin') {
       if (this.active) refuse('已有共享请求，请先断开');
@@ -257,7 +284,7 @@ class SkydiveShare {
     if (!s || lease !== s.lease) refuse('请重新申请共享');
     if (op === 'end') { this.close(true); return { state: 'closed' }; }
     if ((!s.granted && time >= s.consentUntil) || time - s.lastAt >= 10000) { this.close(); refuse('共享已过期'); }
-    if (op === 'voiceOpen' || op === 'voice' || op === 'voiceClose') return voice(s, op, stream, n, pcm, time, sentAt);
+    if (op === 'voiceOpen' || op === 'voice' || op === 'voiceClose') return voice(s, op, { stream, n, pcm, adpcm, slot, sentAt }, time);
     if (s.busy || !Number.isSafeInteger(seq) || (op !== 'begin' && seq !== s.seq + 1)) refuse('操作已失效，请重新连接');
     const isPiece = op === 'piece';
     if (isPiece && (!s.granted || !s.nextPiece || frame !== s.frame || piece !== s.nextPiece))

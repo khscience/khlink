@@ -60,6 +60,7 @@ AI coding agents run for ten minutes or more at a time and keep stopping along t
 - **Per-turn usage**: the tokens a turn used appear under the reply, and you can check each agent's quota.
 - **Several PCs**: one account can connect several Windows PCs, with sessions kept apart per PC; switch with one tap on the home screen.
 - **Light mode**: long tool output and screenshots stay on the PC until you ask for them, which saves mobile data.
+- **Skydive from your phone**: watch the PC screen on your phone and talk into it, and Skydive does the work on the PC; see [Skydive from your phone](#skydive-from-your-phone) below.
 - **Four themes**: Default, Codex style, Minimal and Chat app; see the [theme showcase](#four-themes) below.
 
 ## Screenshots
@@ -121,6 +122,27 @@ Same features, four looks. Pick one in the setup guide of a fresh install, and s
     <td align="center">Like a familiar chat app: bottom tabs, avatar list, green bubbles</td>
   </tr>
 </table>
+
+## Skydive from your phone
+
+Skydive is OpenAI's desktop assistant: it listens, sees the screen and operates the computer. khLink sends the screen of your Windows PC to the phone and the phone's microphone to Skydive. Say "look up tomorrow's weather and put it in Notepad" while you're out, and watch the PC do it.
+
+<img src="docs/screenshots/skydive.png" alt="Watching Skydive look up the weather and write it into Notepad, from a phone" width="100%" />
+
+- Full-screen landscape, pinch to zoom, and a quality setting you choose. You can tuck the share away at any time and go back to your other sessions.
+- Start and stop talking from the phone, and tap Skydive's Retry and Continue. When you disconnect, a Skydive the phone has used stops too.
+- Voice is compressed, and nothing is sent while you pause. The page shows how much data this share has used. The QR direct link and your own server don't count against khLink traffic.
+
+**First-time setup** (once, at the PC)
+
+1. Have Skydive working on the Windows PC, and update khLink on both the PC and the phone. Windows only for now; Mac isn't supported yet.
+2. That is all you need for watching the screen. To talk from the phone, get the free virtual audio cable VB-CABLE from the [VB-Audio site](https://vb-audio.com/Cable/): unzip it, right-click `VBCABLE_Setup_x64.exe`, choose "Run as administrator", click Install Driver, then restart the PC.
+3. In Windows "Settings → System → Sound", set the input device to **CABLE Output**, and pick **CABLE Output** as the microphone in Skydive. Other apps that use the default microphone follow this change; switch it back whenever you need your usual one.
+4. Tap **Skydive** in the phone's session list. In the window that opens on the PC, compare the six-digit code, pick the screen to share, turn on control, voice and **记住这台手机** (remember this phone) as you like, then click **允许共享** (allow sharing).
+5. Windows asks once whether to allow "khLink · Skydive 开麦助手" (the microphone helper). Click Yes. It asks only once per PC, and every phone can use it afterwards.
+6. Tap **开启语音** (turn on voice) on the phone. When it shows **正在听音** (listening), start talking.
+
+While sharing, other windows and notifications on that screen are visible on the phone too. Skydive usage counts against your own OpenAI account. Full details: [Skydive guide (Chinese)](docs/zh-CN/skydive-remote-probe.md).
 
 ## Getting started
 

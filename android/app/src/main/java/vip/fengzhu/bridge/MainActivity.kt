@@ -6707,10 +6707,14 @@ private fun LightDetailsNotice(text: String, fetching: Boolean, progressPercent:
 internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, reader: MarkdownReaderConfig? = null, fade: Float? = null) {
     val chatFiles = LocalComputerFiles.current
     if (reader == null) {
-        val parts = remember(content, chatFiles != null) {
-            splitChatMarkdownWithCitations(content, linkifyInline = chatFiles != null)
+        // Light mode keeps pictures on the computer: each stays a link to tap.
+        val showPictures = chatFiles != null && !chatFiles.vm.lightMode.collectAsState().value
+        val parts = remember(content, chatFiles != null, showPictures) {
+            splitChatMarkdownWithCitations(content, linkifyInline = chatFiles != null).flatMap { part ->
+                if (part is ChatMarkdownPart.Markdown) splitChatPictures(part.text, showPictures) else listOf(part)
+            }
         }
-        val hasCards = remember(parts) { parts.any { it is ChatMarkdownPart.FileCard } }
+        val hasCards = remember(parts) { parts.any { it !is ChatMarkdownPart.Markdown } }
         if (hasCards) {
             Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val lastIdx = parts.lastIndex
@@ -6726,6 +6730,7 @@ internal fun KhLinkMarkdown(content: String, modifier: Modifier = Modifier, read
                             citation = part.citation,
                             files = chatFiles,
                         )
+                        is ChatMarkdownPart.Picture -> if (chatFiles != null) androidx.compose.runtime.key(part.url) { ChatPicturePart(part, chatFiles) }
                     }
                 }
             }
@@ -7107,53 +7112,72 @@ private fun KhLinkMarkdownTable(model: com.mikepenz.markdown.compose.components.
     }
 }
 
-private val inlineMediaPattern = Regex("""!\[([^\]]*)]\(([^)\s]+)""")
-
+/** A picture or video in a reply, shown where the agent put it. */
 @Composable
-private fun InlineMarkdownMedia(raw: String) {
-    val files = LocalComputerFiles.current ?: return InlineMediaCaption(raw)
-    val match = inlineMediaPattern.find(raw)
-    val alt = match?.groupValues?.get(1).orEmpty()
-    val url = match?.groupValues?.get(2) ?: raw.trim()
-    val path = computerPathFromLink(url, files.cwd) ?: return InlineMediaCaption(raw)
-    when (computerFileKind(path)) {
-        ComputerFileKind.IMAGE -> InlineComputerImage(files, path, alt)
-        ComputerFileKind.VIDEO -> InlineComputerVideo(files, path, alt)
-        else -> InlineMediaCaption(raw)
+private fun ChatPicturePart(part: ChatMarkdownPart.Picture, files: ComputerFileSource) {
+    val path = remember(part.url, files.cwd) { computerPathFromLink(part.url, files.cwd) }
+    when {
+        path == null -> Text("🖼 ${part.alt.ifBlank { part.url }}", color = Muted, style = MaterialTheme.typography.bodySmall)
+        computerFileKind(path) == ComputerFileKind.VIDEO -> InlineComputerVideo(files, path, part.alt)
+        else -> InlineComputerImage(files, path, part.alt)
     }
-}
-
-@Composable
-private fun InlineMediaCaption(raw: String) {
-    val match = inlineMediaPattern.find(raw)
-    val alt = match?.groupValues?.get(1).orEmpty().ifBlank { "媒体" }
-    Text("🖼 $alt", color = Muted, style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
 private fun InlineComputerImage(source: ComputerFileSource, path: String, alt: String) {
-    val file by produceState<java.io.File?>(null, path) {
-        value = runCatching { source.vm.loadInlineComputerFile(path, source.threadId) }.getOrNull()
+    val id = remember(path, source.threadId) { source.vm.computerFileTransferKey(path, source.threadId) ?: "${source.threadId}|$path" }
+    var attempt by remember(id) { mutableStateOf(0) }
+    var failed by remember(id) { mutableStateOf<String?>(null) }
+    var shown by remember(id) { mutableStateOf<Pair<java.io.File, Bitmap>?>(null) }
+    LaunchedEffect(id, attempt) {
+        failed = null
+        suspend fun show(file: java.io.File) {
+            val bitmap = ChatPictureMemory.bitmap(file) ?: withContext(Dispatchers.IO) { decodeInlineBitmap(file) } ?: error("这张图片无法在这里显示")
+            ChatPictureMemory.keep(id, file, bitmap); shown = file to bitmap
+        }
+        try {
+            val cached = source.vm.cachedInlineComputerFile(path, source.threadId)
+            if (cached != null) runCatching { show(cached) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (cached == null || attempt > 0 || ChatPictureMemory.shouldRecheck(id)) show(source.vm.loadChatPicture(path, source.threadId))
+            else if (shown == null) error("这张图片无法在这里显示")
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (shown == null) failed = error.message?.let { if ("真实路径" in it) "电脑上没有找到这张图片" else it } ?: "图片加载失败"
+        }
     }
-    val bitmap by produceState<Bitmap?>(null, file) {
-        value = withContext(Dispatchers.IO) { file?.let { decodeInlineBitmap(it) } }
-    }
-    val loaded = file
-    val image = bitmap
-    when {
-        image != null && loaded != null -> Image(
-            image.asImageBitmap(),
+    val current = shown
+    val shape = RoundedCornerShape(12.dp)
+    if (current != null) {
+        Image(
+            current.second.asImageBitmap(),
             alt.ifBlank { "对话图片" },
-            Modifier.fillMaxWidth().heightIn(max = 360.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black)
-                .clickable { source.vm.showFetchedFile(FetchedFile(loaded, path, System.currentTimeMillis())) },
+            Modifier.heightIn(max = 360.dp).clip(shape).background(SurfaceAlt)
+                .clickable { source.vm.showFetchedFile(FetchedFile(current.first, path, System.currentTimeMillis())) },
             contentScale = ContentScale.Fit,
         )
-        loaded == null -> Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        return
+    }
+    val known = ChatPictureMemory.shape(id)
+    val room = if (known == null) Modifier.fillMaxWidth().height(140.dp) else with(LocalDensity.current) {
+        Modifier.widthIn(max = known.first.toDp()).heightIn(max = minOf(360.dp, known.second.toDp()))
+    }
+        .aspectRatio(known.first.toFloat() / known.second)
+    val problem = failed
+    Row(
+        room.clip(shape).background(SurfaceAlt).then(if (problem != null) Modifier.clickable { attempt++ } else Modifier).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        if (problem == null) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Accent)
             Spacer(Modifier.width(8.dp))
             Text("正在加载图片…", color = Muted, style = MaterialTheme.typography.bodySmall)
+        } else Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(alt.ifBlank { computerFileName(path) }, color = Ink, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("$problem，点按重试", color = Muted, style = MaterialTheme.typography.labelSmall)
+            Text("打开文件", Modifier.clip(RoundedCornerShape(6.dp)).clickable { source.vm.askComputerFile(path, source.threadId) }.padding(horizontal = 10.dp, vertical = 6.dp),
+                color = Accent, style = MaterialTheme.typography.labelMedium)
         }
-        else -> Text("图片加载失败：${alt.ifBlank { path }}", color = Muted, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -7365,7 +7389,8 @@ private fun decodeInlineBitmap(file: java.io.File): Bitmap? {
     BitmapFactory.decodeFile(file.absolutePath, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 3600) sample *= 2
+    // Wide enough for the conversation; a tap opens the file itself.
+    while (minOf(bounds.outWidth, bounds.outHeight) / sample > 1600 || maxOf(bounds.outWidth, bounds.outHeight) / sample > 3600) sample *= 2
     return runCatching { BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) }.getOrNull()
 }
 

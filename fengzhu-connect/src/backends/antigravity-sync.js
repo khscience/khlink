@@ -24,11 +24,19 @@ const ag = require('./antigravity');
 const agAcp = require('./antigravity-acp');
 
 // A SQLite write can change only the WAL until the next checkpoint.
-function conversationFileStat(file) {
+// `stats` (name -> stat) comes from a poll that already looked at every file
+// without blocking; the rest ask the disk for this one conversation.
+function conversationFileStat(file, stats = null) {
+  const read = (target) => {
+    if (!stats) return fs.statSync(target);
+    const found = stats.get(path.basename(target));
+    if (!found) throw new Error('missing');
+    return found;
+  };
   let db;
-  try { db = fs.statSync(file); } catch { return null; }
+  try { db = read(file); } catch { return null; }
   try {
-    const wal = fs.statSync(file + '-wal');
+    const wal = read(file + '-wal');
     // An empty WAL holds no data: any process that merely opens the database
     // (the 2-minute `agy usage` run does, for every conversation) creates or
     // touches it. Counting its time made ~60 idle conversations look changed
@@ -37,6 +45,15 @@ function conversationFileStat(file) {
     if (!wal.size) return { mtimeMs: db.mtimeMs, size: db.size };
     return { mtimeMs: Math.max(db.mtimeMs, wal.mtimeMs), size: db.size + wal.size };
   } catch { return { mtimeMs: db.mtimeMs, size: db.size }; }
+}
+
+// Every file of a folder with its size and time, read on the thread pool.
+async function statFolder(dir) {
+  const names = await fs.promises.readdir(dir);
+  const rows = await Promise.all(names.map(async (name) => {
+    try { return [name, await fs.promises.stat(path.join(dir, name))]; } catch { return null; }
+  }));
+  return new Map(rows.filter(Boolean));
 }
 
 const POLL_MS = 4_000;
@@ -253,12 +270,18 @@ const methods = {
   },
 
   antigravityAcpBinary() {
-    if (this._antigravityAcpClient) return this._antigravityAcpClient.resolveBinary();
+    // Asked for on every poll. Looking through all of PATH each time took
+    // seconds on a busy disk, so a found program is only looked for again
+    // when a minute has passed or its file is gone.
+    const cached = this._antigravityBinary;
+    if (cached && Date.now() < cached.until && fs.existsSync(cached.found.path)) return cached.found;
     const configDir = this.config?.configFile ? path.dirname(this.config.configFile) : '';
-    return agAcp.resolveAgyBinary({
+    const found = this._antigravityAcpClient ? this._antigravityAcpClient.resolveBinary() : agAcp.resolveAgyBinary({
       explicitPath: this.config?.antigravityCliPath || '',
       configDir,
     });
+    this._antigravityBinary = found?.path ? { found, until: Date.now() + 60_000 } : null;
+    return found;
   },
 
   antigravityAcpAvailable() {
@@ -1833,10 +1856,13 @@ const methods = {
         // Most recently active first, so the conversations that matter show up first.
         // Asynchronous: on a busy disk this listing once took 24 s and, done
         // synchronously, stalled the whole connector (2026-10-09 05:18).
-        const listed = await fs.promises.readdir(dir);
-        const names = (await Promise.all(listed.map(async (name) => {
-          try { return [name, (await fs.promises.stat(path.join(dir, name))).mtimeMs]; } catch { return [name, 0]; }
-        }))).sort((a, b) => b[1] - a[1]).map(([name]) => name);
+        // The same goes for the three files behind each conversation: a
+        // thousand synchronous checks per round held it for up to 25 s
+        // (2026-12-24 22:49).
+        const stats = await statFolder(dir);
+        source.stats = stats;
+        source.annotations = await statFolder(path.join(source.homeDir, 'annotations')).catch(() => new Map());
+        const names = [...stats].sort((a, b) => b[1].mtimeMs - a[1].mtimeMs).map(([name]) => name);
         for (const name of names) {
           const match = name.match(/^([0-9a-f-]{36})\.db$/i); if (!match) continue;
           const id = match[1];
@@ -2171,7 +2197,7 @@ const methods = {
   // One conversation; returns whether anything was uploaded.
   async syncAntigravityConversation(dir, name, id, pinOrderMap = null, summary = null, hasSummaryIndex = false, source = null) {
     const dbFile = path.join(dir, name);
-    const stat = conversationFileStat(dbFile);
+    const stat = conversationFileStat(dbFile, source?.stats);
     if (!stat) return false;
     const effectiveHome = source?.homeDir || this.antigravityHomeDir;
     const isLegacyAcpOnly = Boolean(source?.acpManaged) && Boolean(
@@ -2179,7 +2205,7 @@ const methods = {
       && this.antigravityHomeDir
       && effectiveHome !== this.antigravityHomeDir,
     );
-    const annotation = ag.readAnnotation(effectiveHome, id);
+    const annotation = ag.readAnnotation(effectiveHome, id, source?.annotations);
     const pinned = isLegacyAcpOnly ? false : Boolean(annotation.pinned);
     const pinOrder = pinned && pinOrderMap?.has(id) ? pinOrderMap.get(id) : -1;
     const meta = this.antigravityThreads.get(id) || { lastIdx: -1 };

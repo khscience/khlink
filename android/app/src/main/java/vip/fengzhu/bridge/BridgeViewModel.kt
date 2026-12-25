@@ -872,6 +872,16 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // Inline media follows the same account/computer-scoped cache as links.
+    /** A picture in a reply: the copy on this phone while the computer's file is unchanged, else the new one. */
+    suspend fun loadChatPicture(path: String, threadId: String?): java.io.File {
+        val file = withContext(Dispatchers.IO) {
+            repository.currentCachedComputerFile(path, threadId)
+                ?: repository.fetchComputerFile(path, threadId, force = true, maxBytes = ChatPictureMemory.AUTO_LOAD_BYTES)
+        }
+        refreshFetchedFiles()
+        return file
+    }
+
     suspend fun loadInlineComputerFile(path: String, threadId: String? = currentThreadId(), progress: (Long, Long) -> Unit = { _, _ -> }): java.io.File {
         val file = withContext(Dispatchers.IO) { repository.fetchComputerFile(path, threadId, progress = progress) }
         refreshFetchedFiles()
