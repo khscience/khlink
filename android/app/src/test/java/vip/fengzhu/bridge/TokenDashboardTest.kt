@@ -117,4 +117,21 @@ class TokenDashboardTest {
         assertEquals("3h59m 后", formatQuotaResetShort(now + (3 * 60 + 59) * 60_000L, now))
         assertNull(yesterdayDeltaPercent(1000L, 0L))
     }
+
+    @Test
+    fun quotaTileNamesMonthlyAndOutdatedReadings() {
+        fun quota(json: String) = parseTokenDashboard(JSONObject("""{"quotas":{"codex":$json}}""")).quotas.codex!!
+        assertEquals("每月剩余 91%", dashboardQuotaLabel(quota("""{"sevenDay":{"remainingPercent":91,"windowMinutes":43200}}""")))
+        assertEquals("每周剩余 40%", dashboardQuotaLabel(quota("""{"sevenDay":{"remainingPercent":40,"windowMinutes":10080}}""")))
+        assertEquals("上次 周 34%", dashboardQuotaLabel(quota("""{"fiveHour":{"resetsAt":1795930000000},"sevenDay":{"lastKnownRemainingPercent":34,"resetsAt":1795930000000}}""")))
+        assertEquals("暂无最新额度", dashboardQuotaLabel(quota("""{"sevenDay":{"resetsAt":1795930000000}}""")))
+    }
+
+    @Test
+    fun aSliverOfTheTotalReadsAsLessThanOnePercent() {
+        assertEquals("<1%", agentShareText(103_000L, 256_000_000L))
+        assertEquals("100%", agentShareText(255_900_000L, 256_000_000L))
+        assertEquals("1%", agentShareText(1L, 100L))
+        assertEquals(null, agentShareText(0L, 100L))
+    }
 }

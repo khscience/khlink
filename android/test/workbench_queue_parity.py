@@ -15,7 +15,7 @@ window.testRequest=async(method,path,body)=>{
   if (path==='/workbench/native/retry-queue') {
     queueActionsSeen.push({action:'retry',...body});
     return new Promise(resolve => { window.finishQueueRetry=()=>{
-      queueByThread[body.threadId]=queueByThread[body.threadId].filter(row=>row.id!==body.id);
+      if (!window.keepOldFailure) queueByThread[body.threadId]=queueByThread[body.threadId].filter(row=>row.id!==body.id);
       resolve({accepted:true});
     }});
   }
@@ -43,10 +43,21 @@ window.useAntigravity=()=>{ threads[0].backend='antigravity'; members[0].backend
 def verify(page, skin):
     enter(page, skin, MEDIA + PARITY)
     page.evaluate("KhAndroid.copyText = value => window.copiedQueue = value")
-    page.evaluate("setParityQueue([{id:'uncertain',state:'uncertain',text:'交付状态需要确认',reason:'正在核对'}])")
+    page.evaluate("setParityQueue([{id:'uncertain',state:'uncertain',text:'交付状态需要确认',reason:'正在核对'},"
+                  "{id:'second',state:'desktop_queued',text:'不要从第一行发送这条'}])")
     page.locator('.wb-rail [data-action=select-group][data-id=journal]').first.click()
     panel = page.locator('#wb-g-queue .wb-queue-panel')
     expect(panel.locator('summary')).to_contain_text('需确认')
+    expect(panel.locator('summary [data-action=queue-steer]')).to_have_count(0)
+    expect(panel.locator('summary')).to_contain_text('交付状态需要确认')
+    expect(panel.locator('[data-action=queue-steer][data-qid=second]')).to_have_count(1)
+    page.evaluate("""async()=>{setParityQueue([{id:'uncertain',state:'uncertain',text:'交付状态需要确认',reason:'正在核对'},
+      {id:'second',state:'desktop_queued',text:'排队一'}, {id:'third',state:'desktop_queued',text:'排队二'}])
+      await KhWorkbench.refreshCurrent()}""")
+    expect(panel.locator('summary [data-action=queue-steer-all]')).to_have_count(0)
+    expect(panel.locator('.wb-queue-row [data-action=queue-steer-all][data-qid=second]')).to_have_count(1)
+    page.evaluate("""async()=>{setParityQueue([{id:'uncertain',state:'uncertain',text:'交付状态需要确认',reason:'正在核对'}])
+      await KhWorkbench.refreshCurrent()}""")
     assert panel.locator('.wb-queue-arrow').evaluate("e=>new DOMMatrix(getComputedStyle(e).transform).b") > .9
     expect(panel.get_by_role('button', name='重新发送')).to_have_count(0)
     panel.locator('summary').click()
@@ -72,6 +83,23 @@ def verify(page, skin):
     assert not panel.evaluate('el=>el.open'), 'header action must not toggle the panel'
     page.evaluate('finishQueueRetry()')
     expect(panel).to_have_count(0)
+
+    # A replacement gets a new ID. A slow cancel must not leave the previous
+    # failure stuck in the tray or let it be retried again on the next poll.
+    page.evaluate("""async()=>{window.keepOldFailure=true;
+      setParityQueue([{id:'old',state:'failed',text:'原消息'}]);await KhWorkbench.refreshCurrent()}""")
+    retry.click()
+    wait_until(page, "()=>queueActionsSeen.some(item=>item.action==='retry' && item.id==='old')")
+    page.evaluate('finishQueueRetry()')
+    expect(panel).to_have_count(0)
+    page.evaluate("""async()=>{setParityQueue([{id:'old',state:'failed',text:'原消息'},
+      {id:'replacement',state:'failed',text:'原消息'}]);await KhWorkbench.refreshCurrent()}""")
+    expect(retry).to_be_enabled()
+    expect(panel.locator('summary')).not_to_contain_text('2 条')
+    page.evaluate("""async()=>{setParityQueue([{id:'old',state:'uncertain',text:'需要重新核对'}]);
+      await KhWorkbench.refreshCurrent()}""")
+    expect(panel).to_contain_text('需要重新核对')
+    expect(retry).to_have_count(0)
 
     page.evaluate("""async()=>{setParityQueue([{id:'one',state:'desktop_queued',text:'第一条'},
       {id:'two',state:'desktop_queued',text:'第二条'}]);await KhWorkbench.refreshCurrent()}""")

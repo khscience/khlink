@@ -9,7 +9,7 @@ const { RTCPeerConnection } = require('werift');
 const { ready, encryptJson, decryptJson } = require('../src/crypto');
 const { encodeQr, decodeQr, answerMac, FramedChannel } = require('../src/direct-protocol');
 const { DirectHub } = require('../src/direct-hub');
-const { DirectPairs } = require('../src/direct-resume');
+const { DirectPairs, DirectResume } = require('../src/direct-resume');
 const { decodeOffer } = require('../src/direct-compact');
 const { signalPackets } = require('../src/direct-signaling');
 
@@ -127,4 +127,61 @@ test('resume is refused while the computer is in account mode or another phone i
   hub.session = null;
   const wrongPc = await askResume(port, key, deviceId, crypto.randomUUID());
   assert.equal(wrongPc.value.ok, false);
+});
+
+test('retries of an accepted LAN offer cannot evict a current connection, a new search still works', async () => {
+  await ready();
+  const deviceId = crypto.randomUUID(), pcId = crypto.randomUUID(), searchId = crypto.randomUUID();
+  const key = crypto.randomBytes(32).toString('base64');
+  const replies = [];
+  const hub = {
+    pairs: { get: () => ({ deviceId, key }) },
+    async resumeOffer() {
+      if (this.session?.status !== 'waiting') this.session = { status: 'waiting', id: crypto.randomUUID() };
+      return { id: this.session.id };
+    },
+  };
+  const resume = new DirectResume(hub);
+  resume.socket = { send: raw => replies.push(decryptJson(key, JSON.parse(raw)).offer.id), close() {} };
+  const send = (searchId, id = crypto.randomUUID()) => resume.receive(Buffer.from(JSON.stringify({
+    v: 1, kind: 'direct.resume', id, deviceId,
+    ...encryptJson(key, 'direct.resume', null, id, { pcId, deviceId, searchId, sentAt: Date.now() }),
+  })), { address: '127.0.0.1', port: 12345 });
+  const first = crypto.randomUUID();
+  await send(searchId, first);
+  const original = hub.session;
+  await send(searchId, first);
+  await send(searchId);
+  assert.deepEqual(replies, [original.id, original.id]);
+  for (const status of ['connecting', 'connected']) {
+    original.status = status;
+    await send(searchId);
+    assert.equal(hub.session, original);
+    assert.equal(replies.length, 2);
+  }
+  await send(crypto.randomUUID());
+  assert.notEqual(hub.session, original);
+  assert.equal(replies.length, 3);
+  await send(searchId);
+  assert.equal(replies.length, 3);
+  // Clients without search identifiers remain supported.
+  await send(undefined);
+  assert.equal(replies.length, 4);
+
+  // Restarting the listener must not send an old, in-flight reply through
+  // the new socket, nor pre-populate its search cache.
+  const pendingId = crypto.randomUUID();
+  let finish;
+  const offer = hub.resumeOffer;
+  hub.resumeOffer = () => new Promise(resolve => { finish = resolve; });
+  const pending = send(pendingId);
+  resume.stop();
+  resume.socket = { send: () => replies.push('new listener'), close() {} };
+  finish({ id: crypto.randomUUID() });
+  await pending;
+  assert.equal(replies.length, 4);
+  hub.resumeOffer = offer;
+  await send(pendingId);
+  assert.equal(replies.length, 5);
+  resume.stop();
 });

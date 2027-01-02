@@ -260,7 +260,19 @@ test('dense 4K text is transmitted at source resolution in bounded pieces', {
     '$img.Dispose(); $stream.Dispose()',
     'if(!$enc.Encode($bmp,$true,$true).unchanged){throw "lost base"}','}',
     '$bmp.SetPixel(3,4,[Drawing.Color]::Blue)', '$patch=$enc.Encode($bmp,$true,$true)',
-    'if (!$patch.patch -or $patch.parts -ne 1){throw "unexpected patch"}', '$bmp.Dispose()',
+    'if (!$patch.patch -or $patch.parts -ne 1){throw "unexpected patch"}',
+    // Abandon the rest of a 4K image and recover with a fresh one-part frame.
+    '$partial=$enc.Encode($bmp,$true,$false)',
+    'if($partial.parts -lt 2){throw "expected parts"}',
+    '$enc.MaxEdge=1920', '$replacement=$enc.Encode($bmp,$true,$false)',
+    'if($replacement.parts -ne 1 -or $replacement.patch -or $replacement.unchanged){throw "invalid replacement"}',
+    '$stream=[IO.MemoryStream]::new([Convert]::FromBase64String($replacement.jpeg))', '$img=[Drawing.Bitmap]::new($stream)',
+    'if($img.Width -ne 1920 -or $img.Height -ne 1080){throw "invalid replacement dimensions"}', '$img.Dispose(); $stream.Dispose()',
+    '$old=$false', 'try { $null=$enc.TakePiece(1); $old=$true } catch { if($_.Exception.GetBaseException().Message -ne "Stale image piece"){throw} }',
+    'if($old){throw "old piece was retained"}',
+    '$enc.MaxEdge=3840', '$restored=$enc.Encode($bmp,$true,$false)',
+    'if($restored.parts -lt 2 -or $restored.patch -or $restored.unchanged){throw "did not restore 4K"}',
+    '$bmp.Dispose()',
   ].join(';')], { cwd: path.resolve(__dirname, '../scripts'), encoding: 'utf8', windowsHide: true, timeout: 55000 });
   assert.deepEqual(output.trim().split(/\s+/), ['2560x1440', '3840x2160']);
 });
@@ -415,6 +427,28 @@ test('image outstanding does not stall voice, loss of input revokes stream', asy
   assert.deepEqual(f.calls, ['voiceOpen', 'voice', 'voice', 'voiceClose']);
 });
 
+test('a lost poll reply can be replaced without opening or interrupting a live voice stream', async t => {
+  const f = await fixture(t);
+  const first = await f.frame(1);
+  await f.open();
+  await f.send('frame', 0, { seq: 2, base: first.frame });
+  for (let n = 1; n <= 93; n++) {
+    await f.chunk(n);
+    f.tick(60);
+  }
+  const read = { seq: 2, maxEdge: 1280, refreshAfter: first.frame, stream: undefined };
+  await assert.rejects(f.send('frame', 94, { ...read, pcm }));
+  const fresh = await f.send('frame', undefined, read);
+  assert.equal(fresh.refreshedAfter, first.frame);
+  assert.equal(fresh.voice, 'ready');
+  assert.equal((await f.chunk(94)).stream, f.stream);
+  assert.deepEqual(f.calls, ['voiceOpen', ...Array(94).fill('voice')]);
+  f.panel.status = 'busy';
+  await f.send('frame', undefined, { ...read, seq: 3, refreshAfter: fresh.frame });
+  await assert.rejects(f.chunk(95));
+  assert.equal(f.calls.at(-1), 'voiceClose');
+});
+
 test('a slow picture and delayed opening receipt cannot stall healthy audio or extend the lease', async t => {
   const f = await fixture(t);
   await f.frame(1);
@@ -508,6 +542,15 @@ test('native skip receipts cannot hide a stuck sink, a real write clears the sta
   assert.equal((await f.frame(2)).state, 'sharing');
 });
 
+// Exercise the Windows pipe protocol on Unix too. The stub never launches
+// PowerShell; the path is needed only while constructing the panel.
+function pipePanel(child) {
+  if (process.env.SystemRoot !== undefined) return startPanel(() => child);
+  process.env.SystemRoot = '/mock-windows';
+  try { return startPanel(() => child); }
+  finally { delete process.env.SystemRoot; }
+}
+
 test('a slow native pipe drops excess packets but still accepts the close', async t => {
   const { PassThrough } = require('node:stream');
   const { EventEmitter } = require('node:events');
@@ -516,7 +559,7 @@ test('a slow native pipe drops excess packets but still accepts the close', asyn
   });
   const requests = [];
   child.stdin.on('data', data => requests.push(JSON.parse(data)));
-  const panel = startPanel(() => child);
+  const panel = pipePanel(child);
   t.after(() => panel.close());
   const pending = Array.from({ length: 20 }, () => panel.audio({ op: 'voice', pcm }));
   for (let i = 0; i < 30; i++) assert.equal(await panel.audio({ op: 'voice', pcm }), 'skipped');
@@ -534,7 +577,7 @@ test('a phone that hangs up says so before the panel ends, a lost one is just cl
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
       kills: 0, kill() { child.kills++; }, said: '' });
     child.stdin.on('data', data => { child.said += data; });
-    const share = new SkydiveShare({ start: () => startPanel(() => child) });
+    const share = new SkydiveShare({ start: () => pipePanel(child) });
     const begun = share.handle({ op: 'begin', attempt: 1 });
     child.stdout.write(JSON.stringify({ state: 'pending' }) + '\n');
     return begun.then(({ lease }) => ({ child, share, lease }));

@@ -67,6 +67,8 @@ test('restart blocker reads only a fresh status', () => {
   const now = 1_000_000;
   assert.equal(restartBlocker({ updatedAt: now, restartSafe: true, inFlightCommands: 0 }, now), null);
   assert.match(restartBlocker({ updatedAt: now, restartSafe: false }, now), /还有任务/);
+  assert.match(restartBlocker({ updatedAt: now, desktopSharing: true }, now), /断开共享/);
+  assert.equal(restartBlocker({ updatedAt: now - 60_000, desktopSharing: true }, now), null);
   assert.match(restartBlocker({ updatedAt: now, inFlightCommands: 2 }, now), /还有任务/);
   assert.equal(restartBlocker({ updatedAt: now - 60_000, restartSafe: false }, now), null);
   assert.equal(restartBlocker(null, now), null);

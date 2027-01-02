@@ -50,6 +50,7 @@ class DirectPairs {
 class DirectResume {
   constructor(hub, options = {}) {
     this.hub = hub; this.options = options; this.socket = null; this.seen = new Map();
+    this.searches = new Map();
   }
   get port() { return this.socket ? this.socket.address().port : null; }
   async start() {
@@ -72,11 +73,12 @@ class DirectResume {
     throw new Error('无法打开直连重连端口');
   }
   stop() {
-    const socket = this.socket; this.socket = null; this.seen.clear();
+    const socket = this.socket; this.socket = null; this.seen.clear(); this.searches.clear();
     try { socket?.close(); } catch {}
   }
   async receive(bytes, remote) {
-    if (bytes.length > MAX_REQUEST) return;
+    const socket = this.socket;
+    if (!socket || bytes.length > MAX_REQUEST) return;
     const now = Date.now();
     if (!this.windowAt || now - this.windowAt > 1000) { this.windowAt = now; this.windowCount = 0; }
     if (++this.windowCount > 32) return;
@@ -91,13 +93,23 @@ class DirectResume {
     for (const [id, at] of this.seen) if (now - at > REQUEST_AGE_MS * 2) this.seen.delete(id);
     if (this.seen.has(frame.id) || request.deviceId !== frame.deviceId || Math.abs(now - Number(request.sentAt)) > REQUEST_AGE_MS) return;
     this.seen.set(frame.id, now);
+    // Each retry has its own message id. Once one offer has been accepted,
+    // a delayed datagram from that same search must not replace the peer.
+    // Older phones send just one request id, handled by seen above.
+    for (const [id, search] of this.searches) if (now - search.at > REQUEST_AGE_MS * 2) this.searches.delete(id);
+    if (request.searchId !== undefined && (typeof request.searchId !== 'string' ||
+        !/^[a-f0-9-]{36}$/i.test(request.searchId))) return;
+    const searchKey = request.searchId && frame.deviceId + '/' + request.searchId;
+    const existing = searchKey && this.searches.get(searchKey);
+    if (existing && (this.hub.session?.id !== existing.offerId || this.hub.session.status !== 'waiting')) return;
     let reply;
     try { reply = { ok: true, offer: await this.hub.resumeOffer(pair, request) }; }
     catch (error) { reply = { ok: false, error: String(error.message || error).slice(0, 180) }; }
-    if (!this.socket) return;
+    if (this.socket !== socket) return;
+    if (reply.ok && searchKey) this.searches.set(searchKey, { at: now, offerId: reply.offer.id });
     const raw = Buffer.from(JSON.stringify({ v: 1, kind: 'direct.resume.offer', id: frame.id,
       ...encryptJson(pair.key, 'direct.resume.offer', null, frame.id, reply) }));
-    this.socket.send(raw, remote.port, remote.address, () => {});
+    socket.send(raw, remote.port, remote.address, () => {});
   }
 }
 

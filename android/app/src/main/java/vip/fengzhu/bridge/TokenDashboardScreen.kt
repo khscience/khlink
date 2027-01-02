@@ -501,7 +501,7 @@ private fun TokenHeroCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     activeEntries.forEach { (spec, amount, live) ->
-                        val share = if (targetTotal > 0L && amount > 0L) max(1, ((amount * 100.0) / targetTotal).roundToInt()) else 0
+                        val share = agentShareText(amount, targetTotal)
                         Surface(
                             color = if (live) Color(0xFF0F8A4F).copy(alpha = 0.08f) else palette.surfaceAlt,
                             shape = RoundedCornerShape(999.dp),
@@ -520,8 +520,8 @@ private fun TokenHeroCard(
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                if (share > 0) {
-                                    Text("$share%", color = palette.muted, fontSize = 10.5.sp)
+                                if (share != null) {
+                                    Text(share, color = palette.muted, fontSize = 10.5.sp)
                                 }
                             }
                         }
@@ -552,12 +552,7 @@ private fun TokenQuotasCard(
                             val h5 = c.fiveHour?.remainingPercent
                             val d7 = c.sevenDay?.remainingPercent
                             val reset = c.fiveHour?.resetsAt ?: c.sevenDay?.resetsAt
-                            val sub = when {
-                                h5 != null && d7 != null -> "5h ${h5.roundToInt()}% · 周 ${d7.roundToInt()}%"
-                                h5 != null -> "5h 剩余 ${h5.roundToInt()}%"
-                                d7 != null -> "周剩余 ${d7.roundToInt()}%"
-                                else -> "—"
-                            }
+                            val sub = dashboardQuotaLabel(c)
                             DualQuotaTile(
                                 modifier = mod,
                                 title = "Claude",
@@ -576,12 +571,7 @@ private fun TokenQuotasCard(
                             val h5 = g.fiveHour?.remainingPercent
                             val d7 = g.sevenDay?.remainingPercent
                             val reset = g.fiveHour?.resetsAt ?: g.sevenDay?.resetsAt
-                            val sub = when {
-                                h5 != null && d7 != null -> "5h ${h5.roundToInt()}% · 周 ${d7.roundToInt()}%"
-                                d7 != null -> "每周剩余 ${d7.roundToInt()}%"
-                                h5 != null -> "5h 剩余 ${h5.roundToInt()}%"
-                                else -> "—"
-                            }
+                            val sub = dashboardQuotaLabel(g)
                             DualQuotaTile(
                                 modifier = mod,
                                 title = "GPT",

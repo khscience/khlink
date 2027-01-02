@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +121,9 @@ data class KhLinkSkin(
     val colors: ColorScheme = lightColorScheme(
         primary = palette.accent,
         onPrimary = Color.White,
+        // Selected segments and tonal buttons; Material's own default is lavender.
+        secondaryContainer = palette.accent.copy(alpha = .14f).compositeOver(palette.surface),
+        onSecondaryContainer = palette.ink,
         secondary = palette.warm,
         tertiary = palette.info,
         background = palette.paper,

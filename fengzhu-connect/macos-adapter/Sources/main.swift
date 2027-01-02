@@ -1943,6 +1943,12 @@ func runServe() {
 
 let args = Array(CommandLine.arguments.dropFirst())
 
+if args.first == "--freefall-share" {
+    guard args.count == 2 else { exit(1) }
+    runFreefallShare(code: args[1])
+    exit(0)
+}
+
 if args.contains("--screen-monitor") {
     runScreenMonitor()
     exit(0)

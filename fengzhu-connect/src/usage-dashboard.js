@@ -16,6 +16,8 @@ const INDEX_VERSION = 3;
 const AGENTS = ['codex', 'claude', 'antigravity', 'pi', 'hermes', 'dsh'];
 const LIVE_WINDOW_MS = 15 * 60_000;
 const SUMMARY_TTL_MS = 45_000;
+const READ_BYTES = 512 * 1024;
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
 
 function zeroAgg() {
   return { input: 0, cached: 0, output: 0, reasoning: 0, total: 0 };
@@ -223,7 +225,11 @@ function mergeCodexQuota(rollout, live) {
   if (!live) return rollout;
   const rAt = Number(rollout.at) || 0;
   const lAt = Number(live.at) || 0;
-  const [primary, fallback] = lAt >= rAt ? [live, rollout] : [rollout, live];
+  const [primary, older] = lAt >= rAt ? [live, rollout] : [rollout, live];
+  // A window only the older reading has is kept within one plan. Across plans it
+  // belongs to another account: a Plus account's 5 hours beside a free one's month.
+  const samePlan = !primary.plan || !older.plan || primary.plan === older.plan;
+  const fallback = samePlan || (!primary.fiveHour && !primary.sevenDay) ? older : { plan: null };
   return {
     at: Math.max(rAt, lAt),
     plan: primary.plan ?? fallback.plan ?? null,
@@ -406,42 +412,59 @@ async function walkJsonl(dir, out) {
   }
 }
 
+/** Nothing new in the file, and the last pass got to its end: an older version stopped for good at a line longer than one read. */
+function upToDate(prev, len, mtime, agent) {
+  return Boolean(prev) && prev.len === len && prev.mtime === mtime && prev.agent === agent && len - prev.offset < READ_BYTES;
+}
+
 async function updateFileIncremental(filePath, agent, prev, liveEvents, liveSince) {
   let stat;
   try { stat = await fsp.stat(filePath); } catch { return null; }
   const len = stat.size;
   const mtime = Math.trunc(stat.mtimeMs);
-  if (prev && prev.len === len && prev.mtime === mtime && prev.agent === agent) return prev;
+  if (upToDate(prev, len, mtime, agent)) return prev;
   const state = prev && len >= prev.offset && prev.agent === agent
     ? prev
     : { agent, len: 0, mtime: 0, offset: 0, cwd: '', model: '', prev: zeroAgg(), last_id: '', last_msg_agg: zeroAgg(), last_msg_hour: 0, rate: null, entries: [] };
   const fd = await fsp.open(filePath, 'r');
   try {
-    const chunkSize = 512 * 1024;
-    const buf = Buffer.allocUnsafe(chunkSize);
+    const buf = Buffer.allocUnsafe(READ_BYTES);
     let pos = state.offset || 0;
-    let carry = '';
+    // The line that runs past the end of a read. A screenshot makes one of
+    // several MB: it is put together across reads, or passed over when it is
+    // longer than any usage record, and what follows it still counts.
+    let parts = [];
+    let held = 0;
+    let skipping = false;
     while (pos < len) {
-      const { bytesRead } = await fd.read(buf, 0, Math.min(chunkSize, len - pos), pos);
+      const { bytesRead } = await fd.read(buf, 0, Math.min(READ_BYTES, len - pos), pos);
       if (bytesRead <= 0) break;
-      const chunk = buf.subarray(0, bytesRead).toString('utf8');
-      const combined = carry + chunk;
-      const lastNl = combined.lastIndexOf('\n');
-      if (lastNl < 0) {
-        carry = combined;
-        pos += bytesRead;
-        break;
+      const data = buf.subarray(0, bytesRead);
+      let from = 0;
+      for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, from)) {
+        if (!skipping && held + end - from <= MAX_LINE_BYTES) {
+          const raw = held ? Buffer.concat([...parts, data.subarray(from, end)]) : data.subarray(from, end);
+          const line = raw.toString('utf8');
+          const hit = agent === 'codex' ? codexLine(state, line) : claudeLine(state, line);
+          if (hit && hit.ts >= liveSince) liveEvents.push([hit.ts, agent, hit.agg.total]);
+        }
+        parts = [];
+        held = 0;
+        skipping = false;
+        from = end + 1;
+        // Only complete lines are consumed.
+        state.offset = pos + from;
       }
-      const complete = combined.slice(0, lastNl);
-      carry = combined.slice(lastNl + 1);
-      const consumedBytes = bytesRead - Buffer.byteLength(carry, 'utf8');
-      state.offset = pos + consumedBytes;
+      const rest = bytesRead - from;
+      if (held + rest > MAX_LINE_BYTES) {
+        skipping = true;
+        parts = [];
+        held = 0;
+      } else if (rest && !skipping) {
+        parts.push(Buffer.from(data.subarray(from)));
+        held += rest;
+      }
       pos += bytesRead;
-      for (const line of complete.split('\n')) {
-        if (!line) continue;
-        const hit = agent === 'codex' ? codexLine(state, line) : claudeLine(state, line);
-        if (hit && hit.ts >= liveSince) liveEvents.push([hit.ts, agent, hit.agg.total]);
-      }
     }
   } finally {
     await fd.close();
@@ -543,7 +566,7 @@ class UsageDashboardStore {
           const prev = this.index.files[filePath] || null;
           let st;
           try { st = await fsp.stat(filePath); } catch { continue; }
-          if (prev && prev.len === st.size && prev.mtime === Math.trunc(st.mtimeMs) && prev.agent === agent) {
+          if (upToDate(prev, st.size, Math.trunc(st.mtimeMs), agent)) {
             this.progress.done = i + 1;
             continue;
           }
@@ -586,7 +609,7 @@ function liveQuotas(connector, files, summary, now) {
     try {
       const state = connector?.claudeUsageState?.(now);
       if (state) {
-        const w = (x) => (x ? { remainingPercent: x.remainingPercent ?? null, resetsAt: x.resetsAt ?? null, observedAt: x.observedAt ?? null } : null);
+        const w = (x) => (x ? { remainingPercent: x.remainingPercent ?? null, lastKnownRemainingPercent: x.lastKnownRemainingPercent ?? null, resetsAt: x.resetsAt ?? null, observedAt: x.observedAt ?? null } : null);
         claude = { fiveHour: w(state.fiveHour), sevenDay: w(state.sevenDay), at: now };
       }
     } catch { /* ignore */ }

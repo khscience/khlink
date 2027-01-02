@@ -208,6 +208,10 @@ internal fun completedTurnFooters(items: List<HistoryItem>, usage: ConversationT
     }
 }
 
+/** On a narrow row each part moves to the next line whole, never cut as "Token/" + "秒". */
+internal fun unbrokenFooterParts(summary: String): String = summary.split(" · ")
+    .joinToString(" · ") { part -> part.replace(' ', '\u00A0').toList().joinToString("\u2060") }
+
 internal data class MessageUsageFooter(
     val turn: CompletedTurnTokenUsage?,
     val latestReply: Boolean = false,

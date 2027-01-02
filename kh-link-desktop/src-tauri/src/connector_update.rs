@@ -64,15 +64,23 @@ fn download_urls(entry: &Value) -> Vec<String> {
     seen
 }
 
-/// Of the manifests that verified, the newest (a mirror that lags behind loses).
-fn newest_manifest(manifests: Vec<Value>) -> Option<Value> {
-    let key = |m: &Value| (text(&m["windowsDesktop"], "version"), text(&m["windowsConnector"], "version"));
-    manifests.into_iter().reduce(|best, next| {
-        let (best_desktop, best_connector) = key(&best);
-        let (next_desktop, next_connector) = key(&next);
-        let better = newer(&next_desktop, &best_desktop)
-            || (next_desktop == best_desktop && newer(&next_connector, &best_connector));
-        if better { next } else { best }
+// Both channels ship independently. Keep each entire signed entry together
+// (including its own URLs, digest and notes), even if mirrors lag differently.
+// This is only a view of verified inputs, never a new signed manifest.
+struct WindowsReleases {
+    desktop: Value,
+    connector: Value,
+}
+
+fn newest_releases(manifests: Vec<Value>) -> Option<WindowsReleases> {
+    let newest = |key: &str| {
+        manifests.iter().map(|m| &m[key]).reduce(|best, next| {
+            if newer(&text(next, "version"), &text(best, "version")) { next } else { best }
+        }).cloned()
+    };
+    Some(WindowsReleases {
+        desktop: newest("windowsDesktop")?,
+        connector: newest("windowsConnector")?,
     })
 }
 
@@ -163,7 +171,7 @@ fn fetch_manifest_from(base: &str) -> Result<Value, String> {
 /// Compare verified manifests, including the relay, so CDN cache lag cannot
 /// make a newly released version appear up to date. The bool is specifically
 /// GitHub availability: the desktop installer exceeds jsDelivr's file limit.
-fn fetch_manifest() -> Result<(Value, bool), String> {
+fn fetch_manifest() -> Result<(WindowsReleases, bool), String> {
     let relay = downloads_base();
     let (mirror, cdn, own) = std::thread::scope(|scope| {
         let mirror = scope.spawn(|| fetch_manifest_from(UPDATE_MIRROR));
@@ -174,7 +182,7 @@ fn fetch_manifest() -> Result<(Value, bool), String> {
     });
     let mirror_ok = mirror.is_ok();
     let error = own.as_ref().err().cloned();
-    newest_manifest([mirror, cdn, own].into_iter().filter_map(Result::ok).collect())
+    newest_releases([mirror, cdn, own].into_iter().filter_map(Result::ok).collect())
         .map(|manifest| (manifest, mirror_ok))
         .ok_or_else(|| error.unwrap_or_else(|| "更新清单读取失败".into()))
 }
@@ -265,8 +273,7 @@ fn cleanup_old_desktop_installers(dir: &Path, keep: &Path) {
     }
 }
 
-fn read_desktop_installer_entry(manifest: &Value) -> Result<(String, Vec<String>, String, Option<u64>), String> {
-    let entry = &manifest["windowsDesktop"];
+fn read_desktop_installer_entry(entry: &Value) -> Result<(String, Vec<String>, String, Option<u64>), String> {
     let (version, urls, sha256) = (text(entry, "version"), download_urls(entry), text(entry, "sha256"));
     desktop_installer_name(&version)?;
     if urls.is_empty() || sha256.len() != 64 || !sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -347,7 +354,7 @@ where
 /// timeout or hash mismatch. Never execute the downloaded installer.
 pub fn download_desktop() -> Result<Value, String> {
     let (manifest, _) = fetch_manifest()?;
-    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest)?;
+    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest.desktop)?;
     let bytes = download_verified_desktop_bytes(&urls, &sha256, expected, |_, _| {})?;
     let downloads = dirs::download_dir().ok_or("无法找到系统下载文件夹")?;
     let saved = save_desktop_installer(&downloads, &version, &bytes)?;
@@ -362,14 +369,18 @@ pub fn apply_desktop_with_progress<F>(mut on_progress: F) -> Result<Value, Strin
 where
     F: FnMut(&str, Option<u8>),
 {
-    if bundled_dir().is_some() {
-        if let Some(reason) = restart_blocker(&connector_status()) {
-            return Err(reason.replace("更新连接器", "更新桌面端"));
+    let check_idle = || {
+        if bundled_dir().is_some() {
+            if let Some(reason) = restart_blocker(&connector_status()) {
+                return Err(reason.replace("更新连接器", "更新桌面端"));
+            }
         }
-    }
+        Ok(())
+    };
+    check_idle()?;
     let current = env!("CARGO_PKG_VERSION");
     let (manifest, _) = fetch_manifest()?;
-    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest)?;
+    let (version, urls, sha256, expected) = read_desktop_installer_entry(&manifest.desktop)?;
     if !newer(&version, current) {
         return Ok(json!({ "started": false, "updated": false, "version": current }));
     }
@@ -384,10 +395,15 @@ where
             on_progress("downloading", pct);
         }
     })?;
-    on_progress("launching", Some(100));
     let dir = desktop_update_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("无法创建更新目录：{error}"))?;
     let saved = save_desktop_installer(&dir, &version, &bytes)?;
+    // A transfer can take minutes. Re-read status before handing off to NSIS.
+    if let Err(reason) = check_idle() {
+        let _ = fs::remove_file(&saved);
+        return Err(reason);
+    }
+    on_progress("launching", Some(100));
     cleanup_old_desktop_installers(&dir, &saved);
     Command::new(&saved)
         .args(desktop_installer_args())
@@ -475,16 +491,16 @@ pub fn check() -> Result<Value, String> {
     let desktop = env!("CARGO_PKG_VERSION");
     let (manifest, mirror_ok) = fetch_manifest()?;
     // The installer opens in the browser: GitHub when it answered, else the relay.
-    let desktop_urls = download_urls(&manifest["windowsDesktop"]);
+    let desktop_urls = download_urls(&manifest.desktop);
     let desktop_url = if mirror_ok { desktop_urls.first() } else { desktop_urls.last() }.cloned().unwrap_or_default();
-    let connector = &manifest["windowsConnector"];
-    let latest_desktop = text(&manifest["windowsDesktop"], "version");
+    let connector = &manifest.connector;
+    let latest_desktop = text(&manifest.desktop, "version");
     let desktop_view = json!({
         "current": desktop,
         "latest": latest_desktop,
         "available": newer(&latest_desktop, desktop),
         "url": desktop_url,
-        "notes": notes_since(&manifest["windowsDesktop"], desktop),
+        "notes": notes_since(&manifest.desktop, desktop),
     });
     let Some(dir) = bundled_dir().filter(|dir| embedded_engine::owns_bundled_dir(dir)) else {
         return Ok(json!({ "bundled": false, "latest": text(connector, "version"), "notes": notes_since(connector, ""), "desktop": desktop_view }));
@@ -509,6 +525,9 @@ pub fn restart_blocker(status: &Value) -> Option<String> {
         .is_some_and(|at| now_ms().saturating_sub(at) <= 15_000);
     if !fresh {
         return None;
+    }
+    if status.get("desktopSharing") == Some(&Value::Bool(true)) {
+        return Some("正在共享电脑画面，请先断开共享再更新连接器".into());
     }
     let in_flight = status
         .get("inFlightCommands")
@@ -546,47 +565,60 @@ fn replaceable(staged: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn swap(dir: &Path, staged: &Path, previous: &Path, names: &[String]) -> Result<(), String> {
-    fs::create_dir_all(previous).map_err(|error| error.to_string())?;
-    let mut moved_out = Vec::new();
-    let mut moved_in = Vec::new();
+#[derive(Debug, Default)]
+struct Swap {
+    saved: Vec<String>,
+    installed: Vec<String>,
+}
+
+// Undo only moves made by this transaction. An entry newly introduced by
+// the update has no backup, but must still leave the live directory.
+fn restore(dir: &Path, staged: &Path, previous: &Path, changes: &Swap) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for name in changes.installed.iter().rev() {
+        if let Err(error) = fs::rename(dir.join(name), staged.join(name)) {
+            failures.push(format!("移出 {name} 失败：{error}"));
+        }
+    }
+    for name in changes.saved.iter().rev() {
+        if let Err(error) = fs::rename(previous.join(name), dir.join(name)) {
+            failures.push(format!("还原 {name} 失败：{error}"));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!("后台引擎恢复不完整，请保留更新目录并重新安装：{}", failures.join("，")));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum SwapFailure {
+    Restored(String),
+    Incomplete(String),
+}
+fn swap(dir: &Path, staged: &Path, previous: &Path, names: &[String]) -> Result<Swap, SwapFailure> {
+    let mut changes = Swap::default();
     let result = (|| -> Result<(), String> {
+        fs::create_dir(previous).map_err(|error| format!("创建备份目录失败：{error}"))?;
         for name in names {
             let current = dir.join(name);
-            if current.exists() {
+            if current.try_exists().map_err(|error| error.to_string())? {
                 fs::rename(&current, previous.join(name))
                     .map_err(|error| format!("{name} 正在被占用：{error}"))?;
-                moved_out.push(name.clone());
+                changes.saved.push(name.clone());
             }
             fs::rename(staged.join(name), &current)
                 .map_err(|error| format!("放入新的 {name} 失败：{error}"))?;
-            moved_in.push(name.clone());
+            changes.installed.push(name.clone());
         }
         Ok(())
     })();
-    if result.is_err() {
-        for name in moved_in {
-            let _ = fs::rename(dir.join(&name), staged.join(&name));
-        }
-        for name in moved_out {
-            let _ = fs::rename(previous.join(&name), dir.join(&name));
-        }
-    }
-    result
-}
-
-fn restore(dir: &Path, previous: &Path, names: &[String]) {
-    for name in names {
-        let backup = previous.join(name);
-        if backup.exists() {
-            let current = dir.join(name);
-            if current.is_dir() {
-                let _ = fs::remove_dir_all(&current);
-            } else {
-                let _ = fs::remove_file(&current);
-            }
-            let _ = fs::rename(backup, current);
-        }
+    match result {
+        Ok(()) => Ok(changes),
+        Err(error) => match restore(dir, staged, previous, &changes) {
+            Ok(()) => Err(SwapFailure::Restored(error)),
+            Err(reason) => Err(SwapFailure::Incomplete(format!("{error}。{reason}"))),
+        },
     }
 }
 
@@ -606,8 +638,16 @@ fn wait_for_version(version: &str, timeout: Duration) -> bool {
     false
 }
 
+fn remove_old_tree(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法清理上一次更新的文件：{error}")),
+    }
+}
+
 fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-    let _ = fs::remove_dir_all(into);
+    remove_old_tree(into)?;
     fs::create_dir_all(into).map_err(|error| error.to_string())?;
     let mut command = Command::new("tar.exe");
     command
@@ -636,7 +676,7 @@ pub fn apply() -> Result<Value, String> {
         .ok_or("这台电脑的后台引擎不是 khLink 安装包里的这一份，不能在这里热更新")?;
     let _update_guard = embedded_engine::begin_update();
     let (manifest, _) = fetch_manifest()?;
-    let entry = &manifest["windowsConnector"];
+    let entry = &manifest.connector;
     let (version, urls, sha256) = (text(entry, "version"), download_urls(entry), text(entry, "sha256"));
     if version.is_empty() || urls.is_empty() || sha256.is_empty() {
         return Err("更新清单里没有连接器版本".into());
@@ -684,19 +724,34 @@ pub fn apply() -> Result<Value, String> {
 
     let names = replaceable(&staged)?;
     let previous = work.join("previous");
-    let _ = fs::remove_dir_all(&previous);
+    let changes;
     {
         let _engine_lock = embedded_engine::lock_engine();
-        embedded_engine::stop_bundled_engine(&dir)?;
-        if let Err(error) = swap(&dir, &staged, &previous, &names) {
+        if let Some(reason) = restart_blocker(&connector_status()) {
             let _ = fs::remove_dir_all(&staged);
-            let _ = embedded_engine::start_bundled_engine(&dir);
-            return Err(format!("替换后台引擎失败，已保持原版本：{error}"));
+            return Err(reason);
         }
-        let _ = fs::remove_dir_all(&staged);
+        // Another installer may have finished during the download. Do not
+        // stop it, overwrite a newer engine, or discard its rollback files.
+        if read_package(&dir)? != installed_package {
+            let _ = fs::remove_dir_all(&staged);
+            return Err("下载期间后台引擎已变更，请重新检查更新".into());
+        }
+        remove_old_tree(&previous)?;
+        embedded_engine::stop_bundled_engine(&dir)?;
+        changes = match swap(&dir, &staged, &previous, &names) {
+            Ok(changes) => changes,
+            Err(SwapFailure::Incomplete(error)) => return Err(error),
+            Err(SwapFailure::Restored(error)) => {
+                let _ = fs::remove_dir_all(&staged);
+                let _ = embedded_engine::start_bundled_engine(&dir);
+                return Err(format!("替换后台引擎失败，已保持原版本：{error}"));
+            }
+        };
         if let Err(start_error) = embedded_engine::start_bundled_engine(&dir) {
-            let _ = embedded_engine::stop_bundled_engine(&dir);
-            restore(&dir, &previous, &names);
+            embedded_engine::stop_bundled_engine(&dir)?;
+            restore(&dir, &staged, &previous, &changes)?;
+            let _ = fs::remove_dir_all(&staged);
             let _ = embedded_engine::start_bundled_engine(&dir);
             drop(_engine_lock);
             let recovered = wait_for_version(&installed, Duration::from_secs(60));
@@ -708,14 +763,19 @@ pub fn apply() -> Result<Value, String> {
         }
     }
     if wait_for_version(&version, Duration::from_secs(60)) {
+        let _ = fs::remove_dir_all(&staged);
         return Ok(json!({ "updated": true, "installed": version, "previous": installed }));
     }
 
     // The new code did not come up: put the old one back and start it.
     {
         let _engine_lock = embedded_engine::lock_engine();
-        let _ = embedded_engine::stop_bundled_engine(&dir);
-        restore(&dir, &previous, &names);
+        if read_package(&dir)? != package {
+            return Err("等待启动期间后台引擎已变更，已取消回退，请重新检查更新".into());
+        }
+        embedded_engine::stop_bundled_engine(&dir)?;
+        restore(&dir, &staged, &previous, &changes)?;
+        let _ = fs::remove_dir_all(&staged);
         let _ = embedded_engine::start_bundled_engine(&dir);
     }
     let recovered = wait_for_version(&installed, Duration::from_secs(60));
@@ -750,6 +810,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn fresh_remote_desktop_lease_blocks_update_between_frames() {
+        let mut status = serde_json::json!({ "updatedAt": now_ms(), "desktopSharing": true, "inFlightCommands": 0 });
+        assert!(restart_blocker(&status).unwrap().contains("断开共享"));
+        status["desktopSharing"] = serde_json::json!(false);
+        assert!(restart_blocker(&status).is_none());
+        status["desktopSharing"] = serde_json::json!(true);
+        status["updatedAt"] = serde_json::json!(now_ms() - 60_000);
+        assert!(restart_blocker(&status).is_none());
+    }
 
     #[test]
     fn desktop_download_retries_after_failure_or_wrong_hash() {
@@ -890,9 +961,9 @@ mod tests {
     fn the_live_manifest_comes_from_github_or_the_relay() {
         let started = Instant::now();
         let (manifest, mirror_ok) = fetch_manifest().expect("a verified manifest from at least one source");
-        assert!(!text(&manifest["windowsDesktop"], "version").is_empty());
+        assert!(!text(&manifest.desktop, "version").is_empty());
         eprintln!("github answered: {mirror_ok}; desktop {}; connector urls {:?}; {} ms",
-            text(&manifest["windowsDesktop"], "version"), download_urls(&manifest["windowsConnector"]), started.elapsed().as_millis());
+            text(&manifest.desktop, "version"), download_urls(&manifest.connector), started.elapsed().as_millis());
     }
 
     #[test]
@@ -900,10 +971,13 @@ mod tests {
         let older = json!({ "windowsDesktop": { "version": "0.1.25" }, "windowsConnector": { "version": "0.2.109" } });
         let newer_connector = json!({ "windowsDesktop": { "version": "0.1.25" }, "windowsConnector": { "version": "0.2.110" } });
         let newer_desktop = json!({ "windowsDesktop": { "version": "0.1.26" }, "windowsConnector": { "version": "0.2.109" } });
-        assert_eq!(newest_manifest(vec![older.clone(), newer_connector.clone()]), Some(newer_connector.clone()));
-        assert_eq!(newest_manifest(vec![newer_connector.clone(), older.clone()]), Some(newer_connector));
-        assert_eq!(newest_manifest(vec![newer_desktop.clone(), older]), Some(newer_desktop));
-        assert_eq!(newest_manifest(vec![]), None);
+        let selected = newest_releases(vec![older.clone(), newer_connector.clone()]).unwrap();
+        assert_eq!(selected.connector, newer_connector["windowsConnector"]);
+        let reversed = newest_releases(vec![newer_connector.clone(), older.clone()]).unwrap();
+        assert_eq!(reversed.connector, selected.connector);
+        let selected = newest_releases(vec![newer_desktop.clone(), older]).unwrap();
+        assert_eq!(selected.desktop, newer_desktop["windowsDesktop"]);
+        assert!(newest_releases(vec![]).is_none());
     }
 
     #[test]
@@ -955,6 +1029,74 @@ mod tests {
     }
 
     #[test]
+    fn independently_released_components_keep_their_own_urls_and_hashes() {
+        let a = json!({
+            "windowsDesktop": {"version":"0.4.37","sha256":"desk","url":"https://a/desk"},
+            "windowsConnector": {"version":"0.4.46","sha256":"stale"}
+        });
+        let b = json!({
+            "windowsDesktop": {"version":"0.4.36","sha256":"old"},
+            "windowsConnector": {"version":"0.4.47","sha256":"engine","url":"https://b/engine"}
+        });
+        for pair in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let selected = newest_releases(pair).unwrap();
+            assert_eq!(selected.desktop, a["windowsDesktop"]);
+            assert_eq!(selected.connector, b["windowsConnector"]);
+        }
+    }
+
+    #[test]
+    fn failed_start_removes_only_added_entries_and_restores_the_old_tree() {
+        let base = std::env::temp_dir().join(format!("khlink-start-{}-{}", std::process::id(), now_ms()));
+        let (dir, staged, previous) = (base.join("connector"), base.join("staged"), base.join("previous"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), b"old").unwrap();
+        fs::write(dir.join("settings"), b"user data").unwrap();
+        fs::create_dir_all(staged.join("new-tools")).unwrap();
+        fs::write(staged.join("new-tools/tool"), b"new").unwrap();
+        fs::write(staged.join("new-helper"), b"new").unwrap();
+        fs::write(staged.join("package.json"), b"new").unwrap();
+        let names = replaceable(&staged).unwrap();
+        let changes = swap(&dir, &staged, &previous, &names).unwrap();
+        restore(&dir, &staged, &previous, &changes).unwrap();
+        assert_eq!(fs::read(dir.join("package.json")).unwrap(), b"old");
+        assert_eq!(fs::read(dir.join("settings")).unwrap(), b"user data");
+        let clean = !dir.join("new-tools").exists() && !dir.join("new-helper").exists();
+        fs::remove_dir_all(&base).unwrap();
+        assert!(clean, "new files survived rollback");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_keeps_previous_install_and_failed_restore_reports_the_problem() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("khlink-held-{}-{}", std::process::id(), now_ms()));
+        let (dir, staged, previous) = (base.join("connector"), base.join("staged"), base.join("previous"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(dir.join("package.json"), b"old").unwrap();
+        fs::write(staged.join("package.json"), b"new").unwrap();
+        fs::write(staged.join("helper"), b"added").unwrap();
+        let names = replaceable(&staged).unwrap();
+        let hold = || fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("package.json")).unwrap();
+        let lock = hold();
+        assert!(matches!(swap(&dir, &staged, &previous, &names), Err(SwapFailure::Restored(_))));
+        drop(lock);
+        assert_eq!(fs::read(dir.join("package.json")).unwrap(), b"old");
+        assert!(staged.join("helper").is_file() && !dir.join("helper").exists());
+
+        fs::remove_dir(&previous).unwrap();
+        let changes = swap(&dir, &staged, &previous, &names).unwrap();
+        let lock = hold();
+        let reason = restore(&dir, &staged, &previous, &changes).unwrap_err();
+        drop(lock);
+        assert!(reason.contains("恢复不完整"));
+        assert_eq!(fs::read(previous.join("package.json")).unwrap(), b"old");
+        assert!(!dir.join("helper").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn a_failed_swap_puts_everything_back() {
         let base = std::env::temp_dir().join(format!("khlink-swap-{}", now_ms()));
         let (dir, staged, previous) = (base.join("connector"), base.join("staged"), base.join("previous"));
@@ -968,10 +1110,11 @@ mod tests {
         assert_eq!(fs::read(dir.join("src").join("cli.js")).unwrap(), b"old");
         assert_eq!(fs::read(staged.join("src").join("cli.js")).unwrap(), b"new");
 
+        fs::remove_dir(&previous).unwrap();
         let names = vec!["src".to_string()];
-        swap(&dir, &staged, &previous, &names).unwrap();
+        let changes = swap(&dir, &staged, &previous, &names).unwrap();
         assert_eq!(fs::read(dir.join("src").join("cli.js")).unwrap(), b"new");
-        restore(&dir, &previous, &names);
+        restore(&dir, &staged, &previous, &changes).unwrap();
         assert_eq!(fs::read(dir.join("src").join("cli.js")).unwrap(), b"old");
         let _ = fs::remove_dir_all(&base);
     }

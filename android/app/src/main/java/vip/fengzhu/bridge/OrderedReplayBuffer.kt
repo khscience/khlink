@@ -43,9 +43,14 @@ internal class OrderedReplayBuffer<T>(
     }
 }
 
-/** Relay sequence numbers can have gaps for other devices/accounts. */
-internal fun replayPageFinished(pageSize: Int, pageLimit: Int, lastPageSequence: Long, snapshotSequence: Long?): Boolean =
-    pageSize < pageLimit || (snapshotSequence != null && lastPageSequence >= snapshotSequence)
+/** V2 can stop a page at its byte budget, and visible sequences can have gaps. */
+internal fun replayPageFinished(
+    pageSize: Int, pageLimit: Int, lastPageSequence: Long, snapshotSequence: Long?, hasMore: Boolean? = null,
+): Boolean {
+    if (snapshotSequence != null && lastPageSequence >= snapshotSequence) return true
+    check(pageSize > 0 || hasMore != true) { "事件回放分页未前进" }
+    return hasMore?.not() ?: (pageSize < pageLimit)
+}
 
 /**
  * Where event replay starts. A device that has seen nothing yet starts a

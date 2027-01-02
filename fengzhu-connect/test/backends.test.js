@@ -244,6 +244,21 @@ test('Claude queue: instructions sent mid-turn wait, then start when the turn co
   await connector.claude.stop();
 });
 
+test('Claude batch identifies only submitted rows and never promotes an empty selection', async (t) => {
+  const { connector, children } = claudeQueueHarness();
+  t.after(() => connector.claude.stop());
+  const send = (action, args, requestId) => connector.command({ action, args: { threadId: 'cq1', ...args }, requestId });
+  await send('turn.start', { text: 'working' }, 'active');
+  for (const id of ['a','b','new']) await send('followup.enqueue', { text: id }, id);
+  const result = await send('followup.steer_all', { ids: ['b','missing','a','b'] });
+  assert.deepEqual(result.requestIds, ['a', 'b']);
+  assert.equal(result.missingCount, 1);
+  const stale = await send('followup.steer_all', { ids: [] });
+  assert.equal(stale.missing, true);
+  assert.deepEqual(userTexts(children[0]), ['working','a\n\nb']);
+  assert.deepEqual(connector.claudeQueue('cq1').map(row => row.id), ['new']);
+});
+
 test('Claude queue: cancel removes a waiting instruction; steer sends it now', async () => {
   const { connector, children, frames } = claudeQueueHarness();
   await connector.command({ action: 'turn.start', requestId: 'a', args: { threadId: 'cq1', text: 'long job' } });

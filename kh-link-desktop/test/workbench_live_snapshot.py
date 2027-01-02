@@ -20,7 +20,12 @@ window.indexStatus = status => {threads[0].status=status;threads[0].updatedAt=Da
 window.setDelta = text => delta('editor', {text,itemId:'latest',reasoning:''});
 const readBeforeDelay = window.testRequest;
 window.testRequest=async(method,path,body)=>{
+  if (path==='/workbench/command' && body.action.startsWith('followup.')) {
+    window.queueCalls=(window.queueCalls||0)+1;
+    return new Promise(resolve=>window.finishAction=()=>resolve({result:{accepted:true}}));
+  }
   const data=await readBeforeDelay(method,path,body);
+  if (window.queueFixture && path.includes('editor/items?')) data.followups=structuredClone(queueFixture);
   const kind = path==='/workbench/threads'?'index':path==='/workbench/bootstrap'?'bootstrap':
     path.includes('/timeline?')?'group':path.includes('editor/items?')&&!path.includes('limit=24')?'thread':'';
   if (kind) seenRoutes.push(kind);
@@ -34,7 +39,8 @@ def run(browser, scenario):
     enter(page,'desktop',RACE)
     rows=page.locator('.wb-rail')
     thread=rows.locator('[data-action=select-thread][data-id=editor]').first
-    page.evaluate("window.user='test';window.khWorkbenchOwner=()=>user")
+    # Bind the fixture's account to the visible index before opening a conversation.
+    page.evaluate("async()=>{window.user='test';window.khWorkbenchOwner=()=>user;await KhWorkbench.reloadIndex()}")
     if scenario in ('group','group-status'):
         rows.locator('[data-action=select-group][data-id=journal]').first.click()
     else:
@@ -46,7 +52,52 @@ def run(browser, scenario):
         page.evaluate("hold",kind)
         page.evaluate(trigger)
         wait_until(page,'kind=>releaseReads.has(kind)',kind)
-    if scenario=='index-only':
+    if scenario=='queue-account':
+        page.evaluate("""async()=>{queueFixture=[{id:'id1',text:'甲的消息',state:'desktop_queued'}];
+            await KhWorkbench.reloadIndex(); await KhWorkbench.refreshCurrent()}""")
+        panel=page.locator('.wb-queue-panel')
+        def expand():
+            if not panel.evaluate('el=>el.open'):
+                panel.locator('summary').click()
+        expand()
+        steer=panel.get_by_role('button',name='立即引导',exact=True)
+        steer.click()
+        wait_until(page,'window.queueCalls===1')
+        expect(steer).to_be_disabled()
+        page.evaluate("""async()=>{window.firstDone=finishAction;user='other';queueFixture[0].text='乙的消息';
+          await KhWorkbench.reloadIndex()}""")
+        thread.click()
+        expect(panel).to_contain_text('乙的消息')
+        expand()
+        expect(steer).to_be_enabled(timeout=1500)
+        steer.click()
+        wait_until(page,'window.queueCalls===2')
+        page.evaluate('firstDone()')
+        page.wait_for_timeout(200)
+        expect(steer).to_be_disabled()
+        page.evaluate('finishAction()')
+        expect(steer).to_be_enabled()
+    elif scenario=='queue-window':
+        page.evaluate("""async()=>{queueFixture=[{id:'held',text:'原消息',state:'pending',waitingForCodexWriter:true}];
+          await KhWorkbench.refreshCurrent()}""")
+        panel=page.locator('.wb-queue-panel')
+        if not panel.evaluate('el=>el.open'):
+            panel.locator('summary').click()
+        window_button=panel.get_by_role('button',name='用原窗口发送')
+        # The old panel can still receive a click before the new account's index arrives.
+        page.evaluate("user='other'")
+        window_button.click()
+        expect(page.get_by_role('dialog')).to_have_count(0)
+        assert not page.evaluate('window.queueCalls'), 'stale queue action after switching accounts'
+        page.evaluate("user='test'")
+        window_button.click()
+        expect(page.get_by_role('dialog')).to_be_visible()
+        page.evaluate("async()=>{queueFixture[0].state='uncertain';await KhWorkbench.refreshCurrent()}")
+        page.get_by_role('dialog').get_by_role('button',name='用原窗口发送',exact=True).click()
+        page.wait_for_timeout(150)
+        assert page.evaluate("window.queueCalls||0")==0, 'confirmation steered an uncertain delivery'
+        expect(window_button).to_have_count(0)
+    elif scenario=='index-only':
         page.evaluate('indexOnly()')
         expect(thread).to_have_attribute('data-row-status','running')
         expect(reader).to_contain_text('新轮回复',timeout=3000)
@@ -99,7 +150,7 @@ if __name__=='__main__':
     with sync_playwright() as p:
         exe=next((Path(os.environ['LOCALAPPDATA'])/'ms-playwright').glob('chromium_headless_shell-*/chrome-win/headless_shell.exe'),None)
         browser=p.chromium.launch(executable_path=str(exe)) if exe else p.chromium.launch(channel='msedge')
-        for name in sys.argv[1:] or ('index','bootstrap','thread','group','group-status','index-only','reconnect','account','overlap'):
+        for name in sys.argv[1:] or ('index','bootstrap','thread','group','group-status','index-only','reconnect','account','overlap','queue-account','queue-window'):
             run(browser,name)
         browser.close()
 

@@ -36,7 +36,9 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File ops\build-combined-installer.ps1
 ```
 
-脚本会从 `releases\fengzhu-connect-*.tgz` 取最新连接器包，解压到 `.build\connector-payload`（已 gitignore），安装生产依赖，复制当前 `node.exe` 和 `ops\connector-task.ps1`，再以 `src-tauri\tauri.combined.conf.json` 构建带连接器资源和 NSIS 钩子的安装包。
+默认构建和 `-FromWorkspace` 都先编译语音助手，再对工作区的 `fengzhu-connect` 执行 `npm pack`。脚本将包解压到本地 `.build\connector-payload`，安装生产依赖并加入 Node、任务脚本和跨网工具，随后校验包内模块及面板。需要对比历史版本时可用 `-ConnectorTgz` 指定归档。
+
+构建前后都会核对桌面源码和连接器。安装程序旁的同名 `.exe.build.json` 保存输入摘要和安装包 SHA-256。若移动安装程序供发布使用，请一并移动这个本地校验文件。执行 `ops/publish-release.sh --desktop` 时，脚本先逐个检查候选文件，再复核准备写入发布目录的内容。缺少记录、页面代码变化、连接器与工作区不同或安装包被覆盖时，重跑默认构建。与其他平台一起发布时，找不到匹配的桌面包会在改动清单前停止。校验文件仅供本地筛选，公开清单的签名流程保持不变。
 
 脚本同时复制 `ops\run-program-hidden.vbs`：计划任务通过 `wscript.exe` 隐藏启动 `node.exe`，登录时不会弹出控制台窗口，退出码照常回传给任务计划程序。
 

@@ -74,6 +74,29 @@ test('account preview: pending, encrypted image, unchanged frame and single clos
   assert.deepEqual(ctx.counts(), [1, 1]);
 });
 
+test('account preview: a pending anchor recovers one lost first read and invalidates its controls', async () => {
+  for (const delivered of [true, false]) {
+    const ctx = setup();
+    const { lease, pendingFrame } = (await ctx.send('begin')).result;
+    assert.ok(pendingFrame);
+    const lost = delivered && (await ctx.send('frame', { lease, seq: 1 })).result;
+    ctx.advance(5600);
+    const read = { lease, seq: 1, refreshAfter: pendingFrame, maxEdge: 1280 };
+    assert.equal((await ctx.send('frame', { ...read, sessionId: randomUUID() })).ok, false);
+    const fresh = (await ctx.send('frame', read)).result;
+    assert.equal(fresh.refreshedAfter, pendingFrame);
+    assert.equal(fresh.binaryJpeg, true);
+    assert.equal(fresh.receipt, undefined);
+    assert.equal((await ctx.send('frame', read)).ok, false);
+    const action = { lease, seq: 2, text: 'test' };
+    assert.equal((await ctx.send('draft', { ...action, frame: lost?.frame || pendingFrame })).ok, false);
+    assert.equal((await ctx.send('draft', { ...action, frame: fresh.frame })).ok, true);
+    assert.equal(ctx.operations.filter(op => op === 'draft').length, 1);
+    assert.equal((await ctx.send('end', { lease })).result.state, 'closed');
+    assert.deepEqual(ctx.counts(), [1, 1]);
+  }
+});
+
 test('account preview: no broadcast, replay, direct peer, stale socket, wrong target or spoofed source', async () => {
   const ctx = setup();
   for (const fields of [{ targetDeviceId: null }, { targetDeviceId: 'other' }, { sourceDeviceId: 'other' },
@@ -108,6 +131,77 @@ test('account preview: no duplicate commands or operations on a stale frame', as
   ctx.advance(11000);
   assert.equal((await ctx.send('frame', { lease, seq: 3 })).ok, false);
   assert.deepEqual(ctx.counts(), [1, 1]);
+});
+
+test('account preview: cancellation arriving first prevents a delayed opening, never another phone', async () => {
+  const ctx = setup();
+  const sessionId = randomUUID();
+  await ctx.send('cancel', { sessionId });
+  ctx.advance(500);
+  assert.equal((await ctx.send('begin', { sessionId })).ok, false);
+  assert.deepEqual(ctx.counts(), [0, 0]);
+  const phone = randomUUID();
+  assert.equal((await ctx.send('begin', { sessionId, phoneId: phone }, { sourceDeviceId: phone })).ok, true);
+  assert.deepEqual(ctx.counts(), [1, 0]);
+  await ctx.send('cancel', { sessionId, phoneId: phone }, { sourceDeviceId: phone });
+  assert.deepEqual(ctx.counts(), [1, 1]);
+});
+
+test('account preview: only a fresh cancellation from the original Mac route suppresses an opening', async () => {
+  let starts = 0;
+  const sky = new AccountSkydive({ platform: 'darwin', start() { starts++; throw new Error('unexpected panel'); } });
+  const pc = randomUUID(), phone = randomUUID(), sessionId = randomUUID(), socket = {};
+  const now = Date.now();
+  async function send(op, sentAt) {
+    let response;
+    await sky.receive({
+      socket, pc, accountId: 'account', serverUrl: 'https://relay.invalid',
+      frame: { sourceDeviceId: phone, targetDeviceId: pc, sequence: 0, kind: 'file.command' },
+      payload: { requestId: 'sky-' + randomUUID(), args: {
+        op, pcId: pc, phoneId: phone, sessionId, sentAt, preview: 2, freefall: 1, freefallMac: 1,
+      } },
+      reply: value => { response = value; },
+    });
+    return response;
+  }
+  assert.match((await send('cancel', now - 70_000)).error, /过期/);
+  assert.equal(sky.cancelledOpenings.size, 0);
+  await send('cancel', now);
+  assert.match((await send('begin', now)).error, /已取消/);
+  assert.equal(starts, 0);
+  assert.ok(!sky.share.active);
+});
+
+test('account preview: repeated cancellation expires and never consumes the valid opening quota', async () => {
+  const ctx = setup();
+  const sessionId = randomUUID();
+  await ctx.send('cancel', { sessionId });
+  ctx.advance(60_000);
+  await ctx.send('cancel', { sessionId });
+  assert.equal((await ctx.send('begin', { sessionId })).ok, false);
+  ctx.advance(62_000);
+  assert.equal((await ctx.send('begin', { sessionId })).ok, true);
+  await ctx.send('cancel', { sessionId });
+  ctx.advance(4000);
+  for (let i = 0; i < 101; i++) await ctx.send('cancel', { sessionId: randomUUID() });
+  assert.equal((await ctx.send('begin')).ok, true);
+  await ctx.send('cancel');
+  assert.deepEqual(ctx.counts(), [2, 2]);
+});
+
+test('account preview: old cancel cannot close a subsequent sharing session', async () => {
+  const ctx = setup();
+  const sessionId = randomUUID();
+  await ctx.send('begin');
+  await ctx.send('cancel', { sessionId });
+  assert.deepEqual(ctx.counts(), [1, 0]);
+  await ctx.send('cancel');
+  ctx.advance(4000);
+  assert.equal((await ctx.send('begin', { sessionId })).ok, false);
+  assert.equal((await ctx.send('begin', { sessionId: randomUUID() })).ok, true);
+  await ctx.send('cancel', { sessionId });
+  assert.deepEqual(ctx.counts(), [2, 1]);
+  ctx.connector.accountSky.close();
 });
 
 test('account preview: closing during permission prompt drops delayed reply', async () => {

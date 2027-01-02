@@ -89,3 +89,15 @@ test('a completed profile rescan publishes an explicit current-conversation refr
   assert.equal(resets, 2); assert.equal(events.length, 2);
   for (const [kind, , payload] of events) { assert.equal(kind, 'threads.updated'); assert.equal(payload.accountChanged, true); }
 });
+
+test('a free account\'s 30-day window is shown instead of an empty quota', () => {
+  const { normalize } = require('../src/codex-account-usage');
+  const account = { account: { type: 'chatgpt', planType: 'free' } };
+  const r = normalize(account, { rateLimits: { primary: { usedPercent: 9, windowDurationMins: 43200, resetsAt: 300 }, secondary: null } }, 100);
+  assert.equal(r.usage.fiveHour, null);
+  assert.equal(r.usage.sevenDay.remaining, 91);
+  assert.equal(usagePayload(r, 100).rateLimits.secondary.windowDurationMins, 43200);
+  // The weekly window still wins when there is one.
+  const paid = normalize(account, { rateLimits: { primary: { usedPercent: 1, windowDurationMins: 300 }, secondary: { usedPercent: 40, windowDurationMins: 10080 } } }, 100);
+  assert.equal(paid.usage.fiveHour.remaining, 99); assert.equal(paid.usage.sevenDay.remaining, 60);
+});

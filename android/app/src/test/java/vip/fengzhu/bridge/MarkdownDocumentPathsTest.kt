@@ -43,6 +43,28 @@ class MarkdownDocumentPathsTest {
         assertNull(resolveMarkdownComputerPath("https://example.com/a.md", windowsDoc))
     }
 
+    @Test fun remoteHomeLinksUseTheComputerHomeAndNotTheDocumentFolder() {
+        val doc = "/Users/demo/work/notes.md"
+        assertEquals("~/Documents/第一页.md", resolveMarkdownComputerPath("~/Documents/第一页.md#heading", doc))
+        assertEquals("~/A+B/100%20.png", resolveMarkdownComputerPath("%7E/A+B/100%2520.png", doc))
+        assertEquals(MarkdownImageSource.Computer("~/Pictures/a b.jpg"), markdownImageSource("~/Pictures/a%20b.jpg", doc))
+        assertEquals("/Users/demo/work/~/a.md", resolveMarkdownComputerPath("./~/a.md", doc))
+        assertEquals("/~/a.md", resolveMarkdownComputerPath("file:///~/a.md", doc))
+        assertEquals("I:\\项目资料\\文章\\~\\a.md", resolveMarkdownComputerPath("~/a.md", windowsDoc))
+    }
+
+    @Test fun documentsOpenedFromHomeResolveSiblingLinksAndPictures() {
+        val doc = "~/项目/文章/介绍.md"
+        assertEquals("~/项目/文章/a.md", resolveMarkdownComputerPath("a.md", doc))
+        assertEquals(MarkdownImageSource.Computer("~/项目/图片/图.png"), markdownImageSource("../图片/图.png", doc))
+        assertEquals("~/a.md", resolveMarkdownComputerPath("~/a.md", doc))
+        assertEquals("/tmp/a.md", resolveMarkdownComputerPath("/tmp/a.md", doc))
+        assertEquals("~/../a.md", resolveMarkdownComputerPath("../a.md", "~/notes.md"))
+        assertNull(resolveMarkdownComputerPath("file://remote/tmp/a.md", doc))
+        assertNull(resolveMarkdownComputerPath("content://example/notes.md", doc))
+        assertNull(resolveMarkdownComputerPath("~/.//", doc))
+    }
+
     @Test fun companionImagesStayOnTheDocumentsAccountAndComputer() {
         val account = fetchedAccountScope("https://relay.example", "account-a")
         val otherAccount = fetchedAccountScope("https://relay.example", "account-b")

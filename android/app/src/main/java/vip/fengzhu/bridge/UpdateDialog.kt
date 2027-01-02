@@ -40,13 +40,13 @@ internal fun UpdateDialog(
     download: UpdateDownloadState,
     start: (UpdateInfo) -> Unit,
     cancel: () -> Unit,
-    install: () -> Boolean,
+    install: (UpdateInfo) -> Unit,
     postpone: () -> Unit,
     skip: () -> Unit,
 ) {
     // A package of another version (a newer one was published meanwhile) is
     // not this update: offer to download this one instead.
-    val download = if (download is UpdateDownloadState.Ready && download.versionName != update.versionName) UpdateDownloadState.Idle else download
+    val download = if (download is UpdateDownloadState.Ready && !download.update.samePackageAs(update)) UpdateDownloadState.Idle else download
     val colors = LocalKhLinkSkin.current.palette
     val downloading = download is UpdateDownloadState.Downloading
     val title = when (download) {
@@ -152,7 +152,7 @@ internal fun UpdateDialog(
                         }
                         is UpdateDownloadState.Downloading -> UpdateSecondaryButton("取消下载", cancel)
                         is UpdateDownloadState.Ready -> {
-                            Button(onClick = { install() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            Button(onClick = { install(update) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(12.dp)) { Text("立即安装") }
                             UpdateSecondaryButton("稍后安装", postpone)
                             UpdateSecondaryButton("跳过此版本", skip)

@@ -71,6 +71,7 @@ class ScreenMonitor {
       while ((end = this.buffer.indexOf('\n')) >= 0) {
         const line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
         let value; try { value = JSON.parse(line); } catch { continue; }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
         if (value.locked !== null && typeof value.locked !== 'boolean') continue;
         if (value.wakeActive !== null && typeof value.wakeActive !== 'boolean') continue;
         if (value.wakeError !== undefined && typeof value.wakeError !== 'boolean') continue;

@@ -329,7 +329,7 @@ namespace KhLink {
             var script=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "khLink","connector","scripts","skydive-share.ps1");
             return new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
-                "-NoProfile -NonInteractive -STA -WindowStyle Hidden -File \""+script+"\" -ManageTrust -SelectedGrant "+Guid.Parse(grantId).ToString("D")) {
+                "-NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File \""+script+"\" -ManageTrust -SelectedGrant "+Guid.Parse(grantId).ToString("D")) {
                 UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Environment.SystemDirectory };
         }
         void Position(Control item,int x,int y,int w,int h) {
@@ -565,6 +565,193 @@ namespace KhLink {
         // The local place to see, extend and revoke phones, and to switch the
         // shared helper. Every action sits on the phone it applies to, so a
         // changed list can never redirect a click to a different phone.
+        // This policy belongs to the PC. There is deliberately no mobile
+        // command that can set the mode, change the executable or pick an app.
+        sealed class SkyFreefall : SkyWindow {
+            readonly string file;
+            readonly bool installed;
+            readonly Func<bool> clientAvailable, guardAvailable;
+            string loadedProfile;
+            Dictionary<string,object> loadedPolicy;
+            readonly ComboBox mode;
+            readonly TextBox app;
+            readonly NumericUpDown port;
+            readonly SkySwitch whisper, replies;
+            readonly Label note;
+            internal SkyFreefall(string config,Func<bool> available,Func<bool> guard=null) : base("khLink · Freefall") {
+                file=config; clientAvailable=available; installed=available(); guardAvailable=guard ?? (()=>false);
+                StartPosition=FormStartPosition.CenterParent;
+                MinimizeBox=ShowInTaskbar=false;
+                Say(this,"Freefall 远程指令",18,White,24,18,412,32);
+                Say(this,"适用于同账号下已获桌面操作权限的手机。",13,Muted,24,54,412,24);
+                Say(this,"允许的操作",13,White,24,94,96,28);
+                mode=Put(this,new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,AccessibleName="允许的操作",
+                    FlatStyle=FlatStyle.Flat,BackColor=Slate,ForeColor=White},126,94,310,28);
+                mode.Items.AddRange(new object[]{"关闭","仅演练，不点击或输入","后台操作指定应用","后台操作 · 拦截重复输入"});
+                Say(this,"应用进程名",13,White,24,140,96,28);
+                app=Put(this,new TextBox {Text="notepad",AccessibleName="应用进程名",BorderStyle=BorderStyle.FixedSingle,
+                    BackColor=Slate,ForeColor=White,MaxLength=55},126,140,310,28);
+                Say(this,"例如 notepad。不含路径和 .exe，同名窗口只选最前一个。",12,Muted,24,170,412,24);
+                Say(this,"本机端口",13,White,24,201,96,28);
+                port=Put(this,new NumericUpDown {Minimum=1024,Maximum=65535,Value=8765,AccessibleName="Freefall 本机端口",
+                    BorderStyle=BorderStyle.FixedSingle,BackColor=Slate,ForeColor=White},126,201,106,28);
+                var single=Put(this,new SkyButton {Text="复制单轮启动命令",BackColor=Slate},246,199,190,32);
+                single.Click+=delegate {
+                    if(whisper.Checked && port.Value==8178) {
+                        note.Text="电脑听写已使用 8178。请给 Freefall 服务选择其他端口。"; return;
+                    }
+                    try {
+                        Clipboard.SetText(SingleTurnCommand((int)port.Value));
+                        note.Text="请保存设置，在新的 PowerShell 窗口核对并运行命令。每条指令限一轮，可能包含多步操作。已有服务不会自动切换。";
+                    } catch(Exception) { note.Text="无法复制，请检查剪贴板后重试。"; }
+                };
+                whisper=Put(this,new SkySwitch {Text="电脑听写 · 本机 Whisper（8178）",AccessibleName="使用电脑本机 Whisper 听写"},24,241,412,34);
+                replies=Put(this,new SkySwitch {Text="向手机显示 Freefall 最后一条回复",AccessibleName="向手机显示 Freefall 最后一条回复"},24,278,412,34);
+                note=Say(this,"",13,Muted,24,319,412,76);
+                note.TextAlign=ContentAlignment.TopLeft;
+                var save=Put(this,new SkyButton {Text="保存"},326,405,110,38);
+                mode.SelectedIndexChanged+=delegate {
+                    app.Enabled=installed && mode.SelectedIndex>0;
+                    save.Enabled=installed || mode.SelectedIndex==0;
+                    single.Enabled=port.Enabled=whisper.Enabled=replies.Enabled=app.Enabled;
+                    note.Text=!installed ? "未检测到 Freefall Windows 客户端。请先安装官方版本，在电脑上配置模型并完成首次确认。" :
+                        !app.Enabled ? "保存后将禁止新指令。进行中的指令将在下次刷新时停止，已执行的操作无法撤回。" :
+                        mode.SelectedIndex==3 ? (guardAvailable()
+                            ? "同一任务中再次输入相同文字会停止，包含不同输入框。指令和应用画面可能发给配置的模型。每次发送前需在手机确认。"
+                            : "此模式需要 Freefall Windows 0.3.2 官方版和 khLink 防重复组件。当前不可用，请检查安装或选择其他模式。") :
+                        "演练和后台模式均可能把指令与应用画面发给 Freefall 配置的模型。手机每次发送前都需要确认。保存后手机会在约 5 秒内刷新。";
+                };
+                mode.SelectedIndex=0;
+                try { LoadProfile(ReadProfile()); }
+                catch(Exception) {
+                    note.Text="配置无法读取，请检查当前用户的文件权限。";
+                    mode.Enabled=save.Enabled=false;
+                }
+                var cancel=Put(this,new SkyButton {Text="取消",BackColor=Slate,DialogResult=DialogResult.Cancel},200,405,110,38);
+                CancelButton=cancel;
+                save.Click+=delegate { SaveAccess(); };
+                ClientSize=new Size(Px(460),Px(465));
+            }
+            // Only copy on a local click. No launch, persistent environment
+            // change, or path supplied by a remote user or grant file.
+            static string SingleTurnCommand(int number) {
+                return @"& { $prior=$env:FREEFALL_MAX_TURNS; try { $env:FREEFALL_MAX_TURNS='1'; & ""$env:ProgramW6432\Freefall\freefall-brain.cmd"" --host 127.0.0.1 --port "
+                    + number.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + " } finally { $env:FREEFALL_MAX_TURNS=$prior } }";
+            }
+            static bool SupportedApp(string name) {
+                return name!=null && System.Text.RegularExpressions.Regex.IsMatch(name,@"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,54}\z") &&
+                    !name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) &&
+                    !new[]{"WindowsTerminal","ApplicationFrameHost"}.Contains(name,StringComparer.OrdinalIgnoreCase);
+            }
+            static bool ValidApproval(object value) {
+                return System.Text.RegularExpressions.Regex.IsMatch(value as string ?? "",@"^[a-fA-F0-9]{32}\z");
+            }
+            string ReadProfile() {
+                try { return Encoding.UTF8.GetString(File.ReadAllBytes(file)); }
+                catch(FileNotFoundException) { return null; }
+                catch(DirectoryNotFoundException) { return null; }
+            }
+            // Match the connector's field types. A string port or invalid approval
+            // must not be displayed as an active grant.
+            void LoadProfile(string text) {
+                loadedProfile=text;
+                loadedPolicy=null;
+                mode.SelectedIndex=0;
+                mode.Enabled=installed;
+                app.Text="notepad"; port.Value=8765; whisper.Checked=replies.Checked=false;
+                if(text==null) return;
+                try {
+                    var grant=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(text);
+                    var name=grant["app"] as string;
+                    var access=grant["mode"] as string;
+                    object raw;
+                    if(!grant.TryGetValue("port",out raw)) raw=8765;
+                    if(!(raw is int || raw is decimal || raw is double)) throw new FormatException();
+                    int number=Convert.ToInt32(raw);
+                    if(Convert.ToDouble(raw)!=number) throw new FormatException();
+                    bool speech=grant.TryGetValue("dictation",out raw) && (raw as string)=="whisper-local";
+                    if(!SupportedApp(name) || (access!="dry-run" && access!="background" && access!="guarded") ||
+                        number<1024 || number>65535 || (speech && number==8178) ||
+                        (grant.TryGetValue("approval",out raw) && !ValidApproval(raw))) throw new FormatException();
+                    port.Value=number;
+                    app.Text=name;
+                    whisper.Checked=speech;
+                    replies.Checked=grant.TryGetValue("replies",out raw) && (raw as string)=="last-say";
+                    // An existing grant must remain revocable after uninstall.
+                    mode.Enabled=true;
+                    mode.SelectedIndex=access=="guarded" ? 3 : access=="background" ? 2 : 1;
+                    loadedPolicy=Policy(name);
+                } catch(Exception) { note.Text="配置无效，已按关闭显示。请重新核对设置后保存。"; }
+            }
+            void SaveAccess() {
+                try {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file));
+                    // The desktop settings and the standalone manager can be open
+                    // simultaneously. Serialize comparison and replacement across both.
+                    using(var guard=new FileStream(file+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,
+                                                   FileShare.None,1,FileOptions.DeleteOnClose)) {
+                        string current=ReadProfile();
+                        if(current!=loadedProfile) {
+                            LoadProfile(current);
+                            note.Text="授权已在其他窗口更改。本次未保存，已载入最新设置，请重新核对。";
+                            return;
+                        }
+                        SaveCurrentProfile();
+                    }
+                } catch(Exception) { note.Text="无法保存。请稍后重试，或检查当前用户的文件权限。"; }
+            }
+            Dictionary<string,object> Policy(string name) {
+                return new Dictionary<string,object> {
+                    {"app",name},{"port",(int)port.Value},{"mode",mode.SelectedIndex==1 ? "dry-run" : mode.SelectedIndex==3 ? "guarded" : "background"},
+                    {"dictation",whisper.Checked ? "whisper-local" : "off"},{"replies",replies.Checked ? "last-say" : "off"}
+                };
+            }
+            void SaveCurrentProfile() {
+                if(mode.SelectedIndex<=0) {
+                    if(loadedProfile!=null) File.Delete(file);
+                    loadedProfile=null;
+                    loadedPolicy=null;
+                } else {
+                    if(!installed || !clientAvailable()) {
+                        note.Text="未检测到 Freefall Windows 客户端。未保存授权，请安装后重新打开设置。"; return;
+                    }
+                    if(whisper.Checked && port.Value==8178) {
+                        note.Text="电脑听写已使用 8178。请给 Freefall 服务选择其他端口。"; return;
+                    }
+                    if(mode.SelectedIndex==3 && !guardAvailable()) {
+                        note.Text="未保存。请检查 Freefall Windows 0.3.2 官方版和 khLink 防重复组件。"; return;
+                    }
+                    var name=app.Text.Trim();
+                    if(!SupportedApp(name)) {
+                        note.Text="请输入支持的应用进程名，例如 notepad。不能填写路径、WindowsTerminal 或 ApplicationFrameHost。"; return;
+                    }
+                    var policy=Policy(name);
+                    // A disable/re-enable may happen between two reads by the
+                    // connector. Only a genuine no-op preserves the approval.
+                    if(loadedPolicy!=null && policy.All(p=>Object.Equals(loadedPolicy[p.Key],p.Value))) {
+                        DialogResult=DialogResult.OK;
+                        return;
+                    }
+                    policy["approval"]=Guid.NewGuid().ToString("N");
+                    // The connector can read while the dialog saves. Publish
+                    // the complete grant in one rename, never a truncated file.
+                    var temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    try {
+                        var updated=new JavaScriptSerializer().Serialize(policy);
+                        File.WriteAllText(temp,updated,new UTF8Encoding(false));
+                        if(loadedProfile!=null) File.Replace(temp,file,null);
+                        else File.Move(temp,file);
+                        loadedProfile=updated;
+                        loadedPolicy=policy;
+                    } finally {
+                        if(File.Exists(temp)) File.Delete(temp);
+                    }
+                }
+                DialogResult=DialogResult.OK;
+            }
+        }
+
         sealed class SkyManager : SkyWindow {
             readonly string host, only;
             readonly SkyDot dot=new SkyDot();
@@ -573,8 +760,19 @@ namespace KhLink {
             readonly SkyButton action=new SkyButton {Around=Slate};
             readonly Panel list=new Panel {AutoScroll=true};
             readonly SkyButton add=new SkyButton {Text="添加手机"};
+            readonly SkyButton freefall=new SkyButton {Text="Freefall 设置",BackColor=Slate};
             SkydiveTrust[] rows;
             bool working;
+            static bool SupportsGuard(string exe,string guard) {
+                try {
+                    if(!File.Exists(guard)) return false;
+                    using(var sha=System.Security.Cryptography.SHA256.Create())
+                    using(var stream=File.OpenRead(exe)) {
+                        return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","")==
+                            "5308CDAFCE85D15C7CDEF486BF3134D7EF2F769BC09B1E47AE3832F1E3CAD79A";
+                    }
+                } catch(Exception) { return false; }
+            }
             internal SkyManager(string micHost,string selected) : base("khLink · Skydive 手机授权") {
                 host=micHost; only=selected;
                 StartPosition=FormStartPosition.CenterScreen;
@@ -591,7 +789,16 @@ namespace KhLink {
                 count=Say(this,"",12,Muted,336,184,100,28);
                 count.TextAlign=ContentAlignment.MiddleRight;
                 Put(this,list,24,216,412,64);
-                Put(this,add,24,0,412,40);
+                Put(this,add,24,0,200,40);
+                Put(this,freefall,236,0,200,40);
+                freefall.Click+=delegate {
+                    var file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"khLink","freefall.json");
+                    var programFiles=Environment.GetEnvironmentVariable("ProgramW6432") ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                    var exe=Path.Combine(programFiles,"Freefall","bin","freefall-windows.exe");
+                    var guard=Path.Combine(Path.GetDirectoryName(host),"khLink-Freefall.exe");
+                    using(var settings=new SkyFreefall(file,()=>File.Exists(exe),()=>SupportsGuard(exe,guard)))
+                        settings.ShowDialog(this);
+                };
                 action.Click+=delegate { SwitchHelper(); };
                 add.Click+=delegate { SkyDialog.Ask(this,"添加手机",PairingSteps,"知道了",false); };
                 RefreshHelper();
@@ -694,7 +901,7 @@ namespace KhLink {
                 }
                 count.Text=rows.Length>1 ? rows.Length+" 台" : "";
                 list.Height=Px(shown*step-8);
-                add.Top=list.Bottom+Px(16);
+                freefall.Top=add.Top=list.Bottom+Px(16);
                 ClientSize=new Size(Px(460),add.Bottom+Px(24));
                 list.ResumeLayout(); ResumeLayout();
             }

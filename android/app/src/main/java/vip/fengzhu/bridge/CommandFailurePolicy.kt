@@ -1,5 +1,7 @@
 package vip.fengzhu.bridge
 
+import org.json.JSONObject
+
 // Requests the app sends by itself (opening a thread, reconnecting, the home
 // screen's periodic reads). Their failure has no one waiting for it, so it must
 // never raise the blocking message dialog: a backend that is down would
@@ -20,7 +22,7 @@ internal fun shouldShowCommandFailure(action: String?): Boolean =
 
 // Requests whose screen shows the failure itself (the computer-file dialog
 // says why a file could not be opened); a second, global dialog repeated it.
-private val SHOWN_BY_CALLER = setOf("file.read", "file.historyDetailPart", "history.details", "pi.models.list", "dsh.models.list", "hermes.models.list")
+private val SHOWN_BY_CALLER = setOf("file.read", "file.document.save", "file.historyDetailPart", "history.details", "pi.models.list", "dsh.models.list", "hermes.models.list")
 
 /** Pi has no per-thread settings to read (its dialog asks PI WEB); DSH has its own dialog. */
 internal fun backendHasThreadSettings(backend: String?): Boolean = backend != "pi"
@@ -44,6 +46,29 @@ internal fun canRetryQueuedInstruction(item: QueuedInstruction): Boolean =
         item.state == "failed" &&
         (item.text.isNotBlank() || item.attachments.isNotEmpty())
 
+// Only in the encrypted local outbox. Never send this bookkeeping field on the wire.
+private const val OUTBOX_TARGET = "_khlinkTargetConnector"
+
+internal fun pendingInstructionPayload(args: JSONObject, connector: String?): JSONObject =
+    JSONObject(args.toString()).put(OUTBOX_TARGET, connector)
+
+internal fun takePendingInstructionTarget(args: JSONObject): String? =
+    (args.remove(OUTBOX_TARGET) as? String)?.takeIf { it.isNotBlank() }
+
+/** Older direct links omit the source and some command results omit the thread. */
+internal fun matchesInstructionReceipt(
+    target: String?, thread: String?, source: String?, frameThread: String?, reportedThread: String?,
+): Boolean {
+    fun matches(expected: String?, actual: String?) = expected.isNullOrBlank() ||
+        actual.isNullOrBlank() || actual == "null" || actual == expected
+    return matches(target, source) && matches(thread, frameThread) && matches(thread, reportedThread)
+}
+
+/** Match the failed payload, not volatile status labels or timestamps. */
+internal fun sameRetryableFailure(before: QueuedInstruction, after: QueuedInstruction?): Boolean =
+    after != null && canRetryQueuedInstruction(before) && canRetryQueuedInstruction(after) &&
+        before.id == after.id && before.text == after.text && before.attachments == after.attachments
+
 /** A workbench retry must still belong to its selected computer and be confirmed failed. */
 internal fun canRetryWorkbenchInstruction(
     connector: String?, target: String?, remote: QueuedInstruction, local: QueuedInstruction?,
@@ -57,6 +82,18 @@ internal fun visibleQueuedInstructionReason(state: String, reason: String?): Str
         state in setOf("uncertain", "failed") ||
             it.startsWith("电脑端队列因中断而暂停")
     }
+}
+
+/** The copy's id from a fork reply: `threadId`, or Codex's own `thread.id` from an older connector. */
+internal fun forkedThreadId(result: org.json.JSONObject?, sourceId: String?): String? =
+    listOf(result?.optString("threadId"), result?.optJSONObject("thread")?.optString("id"))
+        .firstOrNull { !it.isNullOrBlank() && it != "null" && it != sourceId }
+
+/** Codex answers a request it no longer has with a page-long list of those it knows. */
+internal fun commandFailureText(error: String): String = when {
+    error.contains("unknown variant `thread/rollback`", true) -> "电脑上这个版本的 Codex 已经取消了回滚功能，可以改用“分叉任务”"
+    error.contains("unknown variant `", true) && error.contains("expected one of", true) -> "电脑上这个版本的 Codex 不支持这个操作"
+    else -> error
 }
 
 /** What to say once the computer has archived (or unarchived) a task; `note` is the computer's remark, if any. */

@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { writeFileAtomic } = require('../atomic-file');
 const { SendReceipts } = require('../send-receipts');
+const { selectedQueueIds } = require('../followup-store');
 const { publicAttachments, publicQueueText } = require('../attachment-privacy');
 const { encryptJson } = require('../crypto');
 const { clip } = require('../history');
@@ -399,21 +400,33 @@ const methods = {
   // text, in order). A disappeared entry may have been cleared in PI WEB;
   // only a new user message in history proves that it actually started.
   trackPiQueue(id, meta, status) {
-    if (this._piQueueMutating?.has(id)) return;
-    const texts = (Array.isArray(status?.queuedMessages) ? status.queuedMessages : [])
-      // PI WEB lists immediate steers before ordinary follow-ups. They may
-      // have the same text but different images, so never match a steer to a
-      // phone follow-up solely by text.
-      .filter((item) => typeof item === 'string' || String(item?.kind || '').toLowerCase() !== 'steer')
-      .map((item) => (typeof item === 'string' ? item : String(item?.text || item?.message || '')).trim()).filter(Boolean);
+    if (this._piQueueMutating?.has(id) || !Array.isArray(status?.queuedMessages)) return false;
+    // A partial snapshot proves neither that a message left the queue nor
+    // that it is safe to clear PI WEB and restore the remaining attachments.
+    const texts = [];
+    for (const item of status.queuedMessages) {
+      const raw = typeof item === 'string' ? item : item?.text || item?.message;
+      if (typeof raw !== 'string' || !raw.trim()) return false;
+      if (String(item?.kind || '').toLowerCase() !== 'steer') texts.push(raw.trim());
+    }
     const before = meta.queue || []; const unused = [...before]; const next = [];
+    // PI WEB gives us captions, not identities. When two identical captions
+    // shrink to one, neither original attachment is safe to associate with
+    // the survivor. Treat it like a desktop row and reconcile the old IDs.
+    const now = Date.now();
+    const awaitingList = entry => entry.origin === 'mobile' && !entry.listed && now - entry.createdAt < 8_000;
+    const removed = new Map();
+    for (const entry of before) {
+      if (!awaitingList(entry)) removed.set(entry.text, (removed.get(entry.text) || 0) + 1);
+    }
+    for (const text of texts) removed.set(text, (removed.get(text) || 0) - 1);
     for (const text of texts) {
-      const index = unused.findIndex((entry) => entry.text === text);
+      const index = removed.get(text) > 0 ? -1 : unused.findIndex((entry) => entry.text === text);
       if (index >= 0) { next.push({ ...unused.splice(index, 1)[0], listed: true }); continue; }
       next.push({ id: `pi-q-${crypto.createHash('sha1').update(`${id}|${text}|${Date.now()}|${next.length}`).digest('hex').slice(0, 16)}`, text, createdAt: Date.now(), origin: 'desktop', listed: true });
     }
     // Queued from the phone a moment ago, not yet listed by PI WEB: keep it a little.
-    for (const entry of unused) if (entry.origin === 'mobile' && !entry.listed && Date.now() - entry.createdAt < 8_000) next.push(entry);
+    for (const entry of unused) if (awaitingList(entry)) next.push(entry);
     const kept = new Set(next.map((entry) => entry.id));
     for (const entry of before) if (!kept.has(entry.id)) {
       this.sendReceipts ||= new SendReceipts();
@@ -431,6 +444,7 @@ const methods = {
     const had = new Set(before.map((entry) => entry.id));
     for (const entry of next) if (!had.has(entry.id)) this.emit('followup.queued', id, this.piQueueItem(id, entry));
     meta.queue = next;
+    return true;
   },
 
   async confirmPiQueueExit(id, meta, entry) {
@@ -706,16 +720,27 @@ const methods = {
       case 'followup.steer_all': {
         if (!meta) throw new Error('没有找到这个 Pi 会话');
         const status = await this.pi.status(id, cwd).catch(() => null);
-        if (!status) throw new Error('暂时无法确认 PI WEB 的队列状态，请稍后再试');
-        if (status) this.trackPiQueue(id, meta, status);
+        const batch = payload.action === 'followup.steer_all';
+        const wanted = selectedQueueIds(batch ? args.ids : [args.id]);
+        if (!wanted.size) return { steered: false, missing: true, backend: 'pi' };
+        if (!this.trackPiQueue(id, meta, status)) throw new Error('暂时无法确认 PI WEB 的队列状态，请稍后再试');
         const queue = meta.queue || [];
-        const picked = payload.action === 'followup.steer_all' ? queue : queue.filter((entry) => entry.id === args.id);
+        const picked = queue.filter(entry => wanted.has(entry.id));
         if (!picked.length) {
-          if (payload.action === 'followup.cancel') this.emit('followup.cancelled', id, { id: args.id, threadId: id });
-          return { cancelled: payload.action === 'followup.cancel', steered: false, backend: 'pi' };
+          if (payload.action === 'followup.cancel') {
+            const receipt = this.sendReceipts?.get(args.id);
+            if (receipt?.threadId === id && receipt.state === 'cancelled') return { cancelled: true, backend: 'pi' };
+            throw new Error('PI WEB 队列已变化，无法确认取消，请核对原对话。');
+          }
+          return { steered: false, missing: true, backend: 'pi' };
         }
+        // A just-enqueued phone entry can still be absent from PI WEB. Never
+        // submit that entry again while rebuilding the rest of the queue.
+        if (queue.some(entry => !entry.listed)) throw new Error('PI WEB 队列尚未同步，请稍后再试');
         await this.changePiQueue(id, meta, status, picked, payload.action);
         this.nudgePi();
+        if (batch) return { steered: true, backend: 'pi', count: picked.length, acceptedCount: picked.length,
+          requestIds: picked.map(entry => entry.id), missingCount: wanted.size - picked.length };
         return payload.action === 'followup.cancel' ? { cancelled: true, backend: 'pi' } : { steered: true, backend: 'pi' };
       }
       case 'followup.list': {

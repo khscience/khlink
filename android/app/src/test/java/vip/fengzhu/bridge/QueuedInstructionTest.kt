@@ -7,6 +7,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QueuedInstructionTest {
+    @Test fun lateReceiptOutranksLocalQueueTimeoutInEitherOrder() {
+        val timeout = QueuedInstruction("q", "继续", 100, "uncertain", reason = "请勿重复发送",
+            queueRequested = true, awaitingEnqueueAck = true)
+        val ack = QueuedInstruction("q", "继续", 200, "pending")
+        for (merged in listOf(mergeQueuedInstruction(timeout, ack), mergeQueuedInstruction(ack, timeout))) {
+            assertFalse(merged.awaitingEnqueueAck)
+            assertTrue(merged.queueRequested)
+            assertEquals("pending", merged.state)
+            assertNull(merged.reason)
+        }
+        val remoteUncertain = timeout.copy(awaitingEnqueueAck = false)
+        assertEquals("uncertain", mergeQueuedInstruction(remoteUncertain, ack).state)
+        assertEquals("uncertain", mergeQueuedInstruction(ack, remoteUncertain).state)
+    }
+
+    @Test fun identicalHistoryTextCannotHideAStillReplayableEnqueue() {
+        val local = QueuedInstruction("q", "继续", 100, queueRequested = true, awaitingEnqueueAck = true)
+        val history = listOf(HistoryItem("msg", 200000, "userMessage", "继续", null, false, createdAt = 200))
+        assertFalse(isQueuedInstructionDelivered(local, history))
+        assertTrue(isQueuedInstructionDelivered(local.copy(awaitingEnqueueAck = false), history))
+    }
+
     @Test fun explicitQueueSurvivesAnOlderConnectorsNonblockingReceiptAndSnapshotReplay() {
         val local = QueuedInstruction("queued", "等上一轮结束再做", 100, "pending", queueRequested = true)
         val receipt = local.copy(state = "desktop_queued", blocking = false, queueRequested = false, stateVersion = 1)
@@ -44,6 +66,11 @@ class QueuedInstructionTest {
         val sent = QueuedInstruction("pic", "", 100, "started", attachments = listOf(QueuedAttachment("IMG_2031.jpg", attachmentId = "a1")), historyAfterOrder = 50)
         assertEquals("[图片]", mergeTransientUserInstructions(emptyList(), listOf(sent)).single().text)
         assertEquals("[图片] ×2", outboundBubbleText(sent.copy(attachments = sent.attachments + QueuedAttachment("b.jpg"))))
+        // Files sent alone are named, never called pictures (2026-12-31).
+        val file = sent.copy(text = "图片附件", attachments = listOf(QueuedAttachment("清单.txt", 59, "text/plain", "a2", "content://x")))
+        assertEquals("附件：清单.txt（59 B）", mergeTransientUserInstructions(emptyList(), listOf(file)).single().text)
+        assertEquals("[图片]\n附件：清单.txt（59 B）", outboundBubbleText(file.copy(attachments = sent.attachments + file.attachments)))
+        assertEquals("附件：清单.txt（59 B）", outboundBubbleText(file.copy(attachments = sent.attachments + file.attachments), picturesShown = true))
         // With the picture still on the phone, the bubble shows it instead of the words.
         val local = sent.copy(attachments = listOf(QueuedAttachment("IMG_2031.jpg", mimeType = "image/jpeg", localUri = "content://media/1")))
         val shown = mergeTransientUserInstructions(emptyList(), listOf(local)).single()

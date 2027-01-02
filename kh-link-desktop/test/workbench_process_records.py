@@ -68,7 +68,7 @@ def verify(scope):
     expect(collab.first.locator('.wb-steps-body')).to_contain_text('甲、乙')
     expect(collab.last.locator('summary')).to_have_text('等待智能体')
     expect(collab.last.locator('.wb-step-body')).to_have_count(2)
-    expect(scope.locator('[data-process-kind=compaction] > summary')).to_have_text('上下文已自动压缩')
+    expect(scope.locator('[data-process-kind=compaction] > summary')).to_have_text('上下文已压缩')
     scope.page.evaluate('KhWorkbench.refreshCurrent()')
     expect(overall).to_have_attribute('open', '')
     expect(commands.first.locator('.wb-steps-body')).to_contain_text('full output')

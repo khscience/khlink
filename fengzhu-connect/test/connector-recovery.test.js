@@ -1797,6 +1797,8 @@ test('a Desktop setting whose menu did not open is kept and tried again, then re
 test('a failure code from the Desktop adapter reaches the phone in Chinese, whatever its English wording', () => {
   const { phoneErrorText } = require('../src/connector');
   assert.equal(phoneErrorText('the settings submenu has no matching option', 'effort_option_not_matched'), '电脑端 Codex 里没有这个推理强度，请在电脑上选择');
+  assert.equal(phoneErrorText('Invalid request: unknown variant `thread/rollback`, expected one of `initialize`, `thread/start`'), '电脑上这个版本的 Codex 已经取消了回滚功能，可以改用“分叉任务”');
+  assert.equal(phoneErrorText('Invalid request: unknown variant `thread/other`, expected one of `initialize`'), '电脑上这个版本的 Codex 不支持这个操作');
   assert.equal(phoneErrorText('confirmation required', 'effort_confirmation_required'), '此推理强度需要在电脑端确认，请在电脑上选择');
   assert.equal(phoneErrorText('Desktop adapter timed out'), '电脑端 Codex 窗口没有及时响应，请稍后再试');
   assert.equal(phoneErrorText('Codex Desktop shows no running turn in this task', 'not_running'), '电脑端未检测到可停止的任务，请在电脑上检查这个对话的状态');

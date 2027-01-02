@@ -143,6 +143,12 @@ pub(crate) fn prepare(args: &[String], background: bool) -> Launch {
     }
 }
 
+// Limit the local script launch to this child. Group and explicitly
+// configured restrictions still apply (checked in skydive-share.ps1).
+pub(crate) const SKY_SCRIPT_ARGS: [&str; 6] = [
+    "-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
+];
+
 fn mic_launch_args(args: &[String]) -> bool {
     matches!(args, [_]) || matches!(args, [_, arg] if arg == "--background")
 }
@@ -173,7 +179,7 @@ fn start_opted_in_mic() -> Option<()> {
     let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     Command::new(powershell)
-        .args(["-STA", "-NoProfile", "-NonInteractive", "-File"])
+        .args(SKY_SCRIPT_ARGS)
         .arg(script)
         .arg("-MicStartup")
         .current_dir(scripts)

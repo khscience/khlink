@@ -38,7 +38,8 @@ async function run() {
   let modeChanges = 0, pairWrites = 0, historyReads = 0, temporaryHello = false;
   const actions = [];
   const operation = () => ['fill', 'submit', 'stop'][actions.length];
-  const fixture = new SkydiveShare({ start: () => ({
+  // A remembered pairing must never consult the developer's Freefall grant.
+  const fixture = new SkydiveShare({ freefall: () => undefined, start: () => ({
     async read({ op, text, delta, regions }) {
       if (op === 'begin') return { state: 'pending' };
       let receipt = op;
@@ -68,7 +69,14 @@ async function run() {
     isConnected: () => hub.connected, writeStatus() {}, presencePayload: () => ({ deviceName: 'Skydive test' }),
     republishActiveThreadStatuses() {}, async pushCodexUsage() {}, async syncHistory() { historyReads++; },
     async onFrame() {}, log() {}, directHistory: { get: () => ({ items: [] }) } };
-  const hub = new DirectHub(connector, { pairs: { list: () => [], remember() { pairWrites++; } } });
+  // Resolve only this fixture's ephemeral pairing for the normal share.
+  // Do not advertise a saved device or start a persistent resume listener.
+  let paired;
+  const hub = new DirectHub(connector, { pairs: {
+    list: () => [],
+    remember(pair) { pairWrites++; paired = pair; },
+    get(id) { return paired?.deviceId === id ? paired : undefined; },
+  } });
   const receive = hub.receive.bind(hub);
   const handle = fixture.handle.bind(fixture);
   fixture.handle = async request => {

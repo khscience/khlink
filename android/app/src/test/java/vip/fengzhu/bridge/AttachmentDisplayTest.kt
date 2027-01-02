@@ -14,10 +14,13 @@ class AttachmentDisplayTest {
 
     @Test fun hidesGeneratedPathsAndOpaqueIdsButKeepsTheFilename() {
         val heading = "[风筑附件] 说明.txt (27 bytes)"
-        assertEquals("请处理\n\n$heading", displayUploadReferences("请处理\n\n$heading\n路径：$windowsPath"))
-        assertEquals(heading, displayUploadReferences("$heading\r\n路径：$linuxPath"))
-        assertEquals(heading, displayUploadReferences("$heading\n附件编号：$id"))
-        assertEquals("$heading\n\n$heading", displayUploadReferences("$heading\n路径：$windowsPath\n\n$heading\n附件编号：$id"))
+        val label = "附件：说明.txt（27 B）"
+        assertEquals("请处理\n\n$label", displayUploadReferences("请处理\n\n$heading\n路径：$windowsPath"))
+        assertEquals(label, displayUploadReferences("$heading\r\n路径：$linuxPath"))
+        assertEquals(label, displayUploadReferences("$heading\n附件编号：$id"))
+        assertEquals("$label\n\n$label", displayUploadReferences("$heading\n路径：$windowsPath\n\n$heading\n附件编号：$id"))
+        assertEquals("附件：说明 (2).txt", displayUploadReferences("[附件] 说明 (2).txt\n附件编号：$id"))
+        assertEquals("图片：截图.jpg", displayUploadReferences("[khLink 图片附件] 截图.jpg\n附件编号：$id"))
     }
 
     @Test fun preservesUserTextAndUnrelatedPaths() {
@@ -34,7 +37,7 @@ class AttachmentDisplayTest {
     @Test fun attachmentOnlyQueueRowsRemainIdentifiable() {
         val item = QueuedInstruction("q", "", 1, attachments = listOf(QueuedAttachment("说明.txt")))
         assertEquals("附件：说明.txt", queuedInstructionDisplay(item))
-        assertEquals("[风筑附件] 说明.txt", queuedInstructionDisplay(item.copy(text = "[风筑附件] 说明.txt\n路径：$windowsPath")))
+        assertEquals("附件：说明.txt", queuedInstructionDisplay(item.copy(text = "[风筑附件] 说明.txt\n路径：$windowsPath")))
     }
 
     @Test fun opaqueIdStillReconcilesAttachmentOnlyQueueWithoutMatchingAnotherFile() {

@@ -622,7 +622,7 @@ fn merge_codex_quota(rollout: Value, summary: &Option<Value>) -> Value {
 fn quotas(files: &HashMap<String, FileState>, summary: &Option<Value>) -> Value {
     // The connector's live reading (usage-summary.json, connector 0.3.24+) wins over the older cache file.
     let live = summary.as_ref().and_then(|s| s.get("claude")).filter(|c| c.is_object()).map(|c| {
-        let w = |k: &str| c.get(k).filter(|x| x.is_object()).map(|x| json!({ "remainingPercent": x.get("remainingPercent"), "resetsAt": x.get("resetsAt"), "observedAt": x.get("observedAt") })).unwrap_or(Value::Null);
+        let w = |k: &str| c.get(k).filter(|x| x.is_object()).map(|x| json!({ "remainingPercent": x.get("remainingPercent"), "lastKnownRemainingPercent": x.get("lastKnownRemainingPercent"), "resetsAt": x.get("resetsAt"), "observedAt": x.get("observedAt") })).unwrap_or(Value::Null);
         json!({ "fiveHour": w("fiveHour"), "sevenDay": w("sevenDay"), "at": c.get("at") })
     });
     let claude = live.or_else(|| read_json("claude-usage.json").map(|c| {
@@ -917,6 +917,14 @@ mod tests {
         let d2 = codex_line(&mut s, line2).unwrap().1;
         assert_eq!(d2, Agg { input: 100, cached: 1400, output: 100, reasoning: 40, total: 1600 });
         assert_eq!(s.entries[0].agg, Agg { input: 200, cached: 2300, output: 150, reasoning: 60, total: 2650 });
+    }
+
+    #[test]
+    fn an_outdated_claude_reading_reaches_the_page() {
+        let summary = Some(json!({ "claude": { "at": 1, "sevenDay": { "remainingPercent": null, "lastKnownRemainingPercent": 34 } } }));
+        let q = quotas(&HashMap::new(), &summary);
+        assert!(q["claude"]["sevenDay"]["remainingPercent"].is_null());
+        assert_eq!(q["claude"]["sevenDay"]["lastKnownRemainingPercent"], 34);
     }
 
     #[test]

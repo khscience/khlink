@@ -70,6 +70,43 @@ class QueueSteeringTest {
         assertTrue(receipt("""{"accepted":true}""", "a", "b").confirmed.isEmpty())
     }
 
+    @Test fun collapsedHeaderNeverSendsHiddenMessages() {
+        val hidden = listOf(pending, pending.copy(id = "b"))
+        assertFalse(showQueueSteerAction(3, hidden.size, false, false))
+        assertFalse(showQueueSteerAction(3, hidden.size, true, false))
+        assertTrue(showQueueSteerAction(3, hidden.size, false, true))
+        assertTrue(showQueueSteerAction(2, hidden.size, true, false))
+        assertTrue(showQueueSteerAction(2, 1, true, false))
+        assertFalse(showQueueSteerAction(2, 1, false, false))
+        assertFalse(showQueueSteerAction(2, 1, true, true))
+    }
+
+    @Test fun partialBatchAndOldReceiptsDoNotOverstateDelivery() {
+        val partial = receipt("""{"steered":true,"deferred":true,"requestIds":["a","a","other"]}""", "a", "b")
+        assertEquals(setOf("a"), partial.confirmed)
+        assertTrue(partial.feedback.contains("已发送 1 条"))
+        assertTrue(partial.feedback.contains("排队"))
+        val missing = receipt("""{"accepted":true,"missingCount":1,"requestIds":["b"]}""", "a", "b")
+        assertTrue(missing.feedback.contains("已发送 1 条"))
+        assertTrue(missing.feedback.contains("同步"))
+        val legacy = receipt("""{"steered":true,"count":2}""", "a", "b")
+        assertTrue(legacy.confirmed.isEmpty())
+        assertTrue(legacy.needsRefresh)
+        val wrong = receipt("""{"count":2,"requestIds":["other","other"]}""", "a", "b")
+        assertTrue(wrong.confirmed.isEmpty())
+        assertFalse(wrong.feedback.contains("已发送"))
+        assertTrue(wrong.needsRefresh)
+    }
+
+    @Test fun busyItemAndStillQueuedItemDoNotConfirmEvenWithAcceptedFlag() {
+        for (str in listOf("""{"busy":true,"accepted":true}""",
+            """{"accepted":true,"item":{"id":"a","threadId":"t","state":"desktop_queued"}}""")) {
+            val result = receipt(str, "a")
+            assertTrue(result.confirmed.isEmpty())
+            assertFalse(result.feedback.contains("已发送"))
+        }
+    }
+
     @Test fun wrongThreadRowCannotConfirmSend() {
         val wrong = receipt("""{"accepted":true,"item":{"threadId":"other","id":"a"}}""", "a")
         assertTrue(wrong.rows.isEmpty())

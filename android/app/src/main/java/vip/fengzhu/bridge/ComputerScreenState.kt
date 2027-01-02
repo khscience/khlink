@@ -11,6 +11,24 @@ data class ComputerScreenState(
     val lockId: String?,
 )
 
+// Relay and direct presences can arrive out of order. Compare only each PC's own
+// clock and expire the comparison after a gap longer than a full refresh (60s),
+// so a PC clock correction cannot suppress future state changes indefinitely.
+// Accessed under BridgeRepository.computerScreenLock.
+internal class ComputerScreenOrder {
+    private data class Sample(val sentAt: Long, val receivedAt: Long)
+    private val latest = mutableMapOf<String, Sample>()
+
+    fun accept(source: String, sentAt: Long, elapsed: Long): Boolean {
+        val previous = latest[source]
+        if (previous != null && elapsed - previous.receivedAt in 0L..90_000L && sentAt < previous.sentAt) return false
+        if (sentAt > 0) latest[source] = Sample(sentAt, elapsed) else latest.remove(source)
+        return true
+    }
+
+    fun clear() = latest.clear()
+}
+
 internal fun parseComputerScreen(value: JSONObject?): ComputerScreenState? {
     value ?: return null
     if (value.opt("supported") !is Boolean) return null

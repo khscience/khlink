@@ -194,17 +194,19 @@ window.__TAURI__ = {
   }
 };
 
-function currentDraftScope() {
-  const id = typeof KhAndroid.workbenchScope === 'function' ? KhAndroid.workbenchScope() : 'web';
+function currentDraftScope(viewOwner) {
+  // An old WebView may still receive input while its replacement index loads.
+  const id = historyScope();
+  if (viewOwner !== undefined && viewOwner !== id) return '';
   return id ? 'khlink.workbench.v1:' + id + ':' : '';
 }
-function getLocal(key) {
-  const scope = currentDraftScope();
+function getLocal(key, viewOwner) {
+  const scope = currentDraftScope(viewOwner);
   if (!scope) return null;
   try { return localStorage.getItem(scope + key); } catch { return null; }
 }
-function putLocal(key, value) {
-  const scope = currentDraftScope();
+function putLocal(key, value, viewOwner) {
+  const scope = currentDraftScope(viewOwner);
   if (!scope) return;
   try {
     if (value) localStorage.setItem(scope + key, value);

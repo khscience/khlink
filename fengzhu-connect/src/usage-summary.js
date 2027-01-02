@@ -166,7 +166,7 @@ const methods = {
     try {
       const state = this.claudeUsageState?.(now);
       if (state) {
-        const w = (x) => (x ? { remainingPercent: x.remainingPercent ?? null, resetsAt: x.resetsAt ?? null, observedAt: x.observedAt ?? null, stale: Boolean(x.stale) } : null);
+        const w = (x) => (x ? { remainingPercent: x.remainingPercent ?? null, lastKnownRemainingPercent: x.lastKnownRemainingPercent ?? null, resetsAt: x.resetsAt ?? null, observedAt: x.observedAt ?? null, stale: Boolean(x.stale) } : null);
         claude = { fiveHour: w(state.fiveHour), sevenDay: w(state.sevenDay), at: now };
       }
     } catch { /* quota optional */ }

@@ -104,11 +104,49 @@ test('abnormal relay loss closes the old worker and reconnect rejects a delayed 
   const packet = JSON.parse((await response)[0]);
   const result = decryptJson(config.accountKey, packet);
   assert.equal(result.ok, false);
-  assert.match(result.error, /重新连接/);
+  // Only Windows reaches the lease check for a listen request. Other
+  // platforms refuse the operation before it can touch a panel.
+  const expected = process.platform === 'win32' ? /重新连接/ :
+    process.platform === 'darwin' ? /^Mac 当前仅支持 Freefall/ : /^目前仅支持连接 Windows 电脑$/;
+  assert.match(result.error, expected);
+  assert.equal(result.result, undefined);
   assert.equal(packet.blob, undefined);
   const pong = once(fresh.client, 'pong');
   fresh.client.ping();
   await pong;
+});
+
+test('relay worker reports lease boundaries without sharing screen data with the main thread', { timeout: 15000 }, async t => {
+  const { server, url, config } = await fixture(t);
+  const connected = once(server, 'connection');
+  // Use the production worker entry with an isolated pending-consent panel.
+  const worker = new Worker(`
+    const { workerData } = require('node:worker_threads');
+    const moduleUnderTest = require(workerData.account);
+    moduleUnderTest.AccountSkydive = class extends moduleUnderTest.AccountSkydive {
+      constructor(opts) {
+        super({ ...opts, platform: 'win32', start: () => ({
+          read: () => ({ state: 'pending' }), close() {},
+        }) });
+      }
+    };
+    require(workerData.relay);
+  `, { eval: true, workerData: {
+    ...config, url, options: {}, mode: 'relay',
+    account: require.resolve('../src/skydive-account'), relay: require.resolve('../src/skydive-relay'),
+  } });
+  t.after(() => worker.terminate());
+  const transitions = [];
+  worker.on('message', entry => { if (entry.event === 'skyActivity') transitions.push(entry.data); });
+  const [peer] = await connected;
+  const result = once(peer, 'message');
+  peer.send(request(config, 'begin'));
+  const packet = decryptJson(config.accountKey, JSON.parse((await result)[0]));
+  assert.equal(packet.result.state, 'pending');
+  const closed = once(worker, 'exit');
+  peer.terminate();
+  await closed;
+  assert.deepEqual(transitions, [true, false]);
 });
 
 test('ordinary traffic, ping, credential change and shutdown use the original socket', { timeout: 15000 }, async t => {

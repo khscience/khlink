@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 
 internal enum class ThreadNoticeKind { TERMINAL, PROMPT }
 
@@ -27,6 +28,25 @@ internal fun legacyTerminalNoticeMatches(
     threadId: String, threadTitle: String, agent: String,
 ): Boolean = actualTag == null && actualId == threadNoticeId(threadId) && sameIntent &&
     listOf("已完成", "已停止", "运行失败").any { actualTitle == "$agent $it · $threadTitle" }
+
+internal fun isSessionNotice(tag: String?, id: Int, channel: String?): Boolean {
+    if (tag != null) return tag.startsWith("thread:") || tag.startsWith("codex-question:") || tag.startsWith("computer-lock:")
+    // The ongoing service and app updates belong to the installation.
+    if (id == 1001 || id == 1201) return false
+    return id == 1101 || channel == BridgeService.CHANNEL_EVENTS || channel == null
+}
+
+/** Use the OS list, including notifications posted before a process restart. */
+internal fun clearSessionNotices(context: Context) {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    synchronized(threadNoticeLock) {
+        val notices = runCatching { manager.activeNotifications }.getOrNull() ?: return
+        for (notice in notices) {
+            val channel = if (Build.VERSION.SDK_INT >= 26) notice.notification.channelId else null
+            if (isSessionNotice(notice.tag, notice.id, channel)) runCatching { manager.cancel(notice.tag, notice.id) }
+        }
+    }
+}
 
 /** Opening a conversation clears only its terminal reminder, never a prompt. */
 internal fun clearReadTerminalNotice(context: Context, threadId: String, threadTitle: String?, agent: String?) {

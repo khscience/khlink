@@ -42,6 +42,14 @@ class AgentUsageAndFileCacheTest {
         assertEquals("<0.1%", formatAgentUsagePercent(0.00001))
         assertEquals("暂无法统计", formatAgentUsageAmount(AgentUsageAmount(0, true), TokenDisplayUnit.TenThousands))
     }
+    @Test fun theFullListOnlyAddsToWhatIsAlreadyCounted() {
+        fun thread(id: String, title: String = id) = ThreadSummary(id, title, "", "", 0, false, "pc")
+        val known = listOf(thread("b"), thread("a"))
+        val all = agentUsageWithKnown(known, listOf(thread("new"), thread("a", "renamed"), thread("b"), thread("old")))
+        assertEquals(listOf("b", "a", "new", "old"), all.map { it.id })
+        assertEquals(known, all.take(known.size))
+        assertEquals(known, agentUsageWithKnown(known, emptyList()))
+    }
     @Test fun archivedThreadsAreExcludedForEveryAgentAndPeriod() {
         val agents = listOf("codex", "claude", "pi", "dsh", "hermes", "antigravity")
         for (agent in agents) {

@@ -2896,9 +2896,11 @@ body[data-page="workbench"] .sidebar-brand {
   display: flex; align-items: center; gap: 8px; padding: 10px 12px; list-style: none; cursor: pointer;
 }
 .wb .m-task > summary::-webkit-details-marker { display: none; }
-.wb .m-task > summary strong { flex-shrink: 0; color: var(--ink); font-size: 14px; font-weight: 600; }
+.wb .m-task > summary strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: 14px; font-weight: 600; }
 .wb .m-task-count { flex-shrink: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .wb .m-task-summary { flex: 1; min-width: 0; margin-left: 4px; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A short result ("全部完成") stays whole beside a long member name; the title gives way. */
+.wb .m-task-summary:is(.is-done, .is-fail) { flex: 1 0 auto; }
 .wb .m-task-summary.is-run { color: var(--warm); }
 .wb .m-task.is-running .m-task-summary.is-run { animation: wb-task-text-breathe 2.2s ease-in-out infinite; }
 .wb .m-task-summary.is-fail { color: var(--coral); }

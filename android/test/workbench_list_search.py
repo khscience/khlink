@@ -1,5 +1,7 @@
 """Search the mobile aggregate list through the same commands as the native toolbar."""
+import os
 from pathlib import Path
+from zipfile import ZipFile
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,8 +37,26 @@ window.KhAndroid={
 };
 """
 
+# When testing an installed build, never fill gaps from either source tree.
+def apk_assets(path):
+    prefix = 'assets/workbench/'
+    with ZipFile(path) as apk:
+        return {name[len(prefix):]: apk.read(name) for name in apk.namelist() if name.startswith(prefix)}
+
+
+APK = os.environ.get('KHLINK_WORKBENCH_APK')
+PACKAGED = apk_assets(APK) if APK else None
+CONTENT_TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png'}
+
+
 def serve(route):
     name = route.request.url.removeprefix(ORIGIN)
+    if PACKAGED is not None:
+        if name in PACKAGED:
+            route.fulfill(body=PACKAGED[name], content_type=CONTENT_TYPES.get(Path(name).suffix, 'application/octet-stream'))
+        else:
+            route.abort()
+        return
     for directory in [ROOT/"android/app/src/main/assets/workbench", ROOT/"kh-link-desktop/src"]:
         path = directory/name
         if path.is_file():
@@ -71,14 +91,18 @@ def verify(page, skin):
     expect(page.locator('#wb-composer-input')).to_be_visible()
     expect(search).to_be_hidden()
     assert page.evaluate("bridgeEvents.filter(e=>e[0]==='search').at(-1)[1]") is False
-    page.evaluate("mobileBack()")
+    # A single edge swipe can deliver two back events. The second must
+    # leave the list and the original search query intact.
+    page.evaluate("() => { mobileBack(); mobileBack() }")
     expect(search).to_have_value("封面")
     expect(search).not_to_be_focused()
     expect(group).to_be_visible()
     assert page.evaluate("bridgeEvents.filter(e=>e[0]==='keyboard').length")==2
     group.click()
     expect(search).to_be_hidden()
-    page.evaluate("mobileBack()")
+    page.evaluate("() => { mobileBack(); mobileBack() }")
+    expect(search).to_have_value("封面")
+    expect(search).to_be_visible()
     search.fill("无匹配的关键词")
     expect(scroll).to_contain_text("没有匹配")
     search.press('Escape')
@@ -107,6 +131,13 @@ def verify(page, skin):
     expect(page.locator('#wb-modal-root')).to_contain_text('群')
     page.evaluate("mobileBack()")
     expect(page.locator('#mobile-search-done')).to_be_hidden()
+    expect(page.locator('#wb-modal-root')).to_be_empty()
+    assert page.evaluate("!bridgeEvents.some(e=>e[0]==='exit')")
+    # Model a separate gesture after the detail-to-list guard has expired.
+    remaining = page.evaluate("Math.max(0, Math.ceil(listBackGuardUntil - performance.now()))")
+    assert remaining <= 650
+    if remaining:
+        page.wait_for_timeout(remaining + 16)
     page.evaluate("mobileBack()")
     assert page.evaluate("bridgeEvents.filter(e=>e[0]==='exit').length") == 1
 

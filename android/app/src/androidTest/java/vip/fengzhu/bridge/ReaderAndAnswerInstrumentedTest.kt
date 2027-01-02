@@ -47,7 +47,8 @@ class ReaderAndAnswerInstrumentedTest {
     private fun nodes() = roots().asSequence().flatMap(::all)
     private fun find(label: String) = nodes().firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }
     private fun waitFor(message: String, predicate: () -> Boolean) {
-        val end = SystemClock.uptimeMillis() + 16_000
+        val timeout = InstrumentationRegistry.getArguments().getString("waitMs")?.toLongOrNull()?.coerceIn(1000, 90000)
+        val end = SystemClock.uptimeMillis() + (timeout ?: 16_000L)
         do { if (runCatching(predicate).getOrDefault(false)) return; SystemClock.sleep(150) } while (SystemClock.uptimeMillis() < end)
         fail("$message (display $display, roots ${ui.windowsOnAllDisplays[display].orEmpty().map { it.root?.packageName }}, visible ${nodes().mapNotNull { it.text?.toString()?.take(22) }.take(110).toList()})")
     }
@@ -79,7 +80,10 @@ class ReaderAndAnswerInstrumentedTest {
         }
         val activity = requireNotNull(current)
         try {
-            waitFor("open demo chat") { find("给订单接口加一层缓存") != null }
+            // The list also contains the thread title. Never dispatch Back there.
+            waitFor("open demo chat") {
+                find("给订单接口加一层缓存") != null && nodes().any { it.isEditable && it.isVisibleToUser }
+            }
             test(activity)
         } finally {
             inst.runOnMainSync { activity.finishAndRemoveTask() }
@@ -91,9 +95,7 @@ class ReaderAndAnswerInstrumentedTest {
         val q = JSONObject().put("id", id).put("question", "今天的演示选哪个？").put("options", JSONArray().put("先看列表").put("先看预览"))
         val payload = JSONObject().put("pending", true).put("itemId", "qa-inline").put("questions", JSONArray().put(q))
             .put("askedAt", System.currentTimeMillis()).put("updatedAt", System.currentTimeMillis())
-        val apply = BridgeRepository::class.java.getDeclaredMethod("applyFrame", JSONObject::class.java, String::class.java, String::class.java, JSONObject::class.java)
-        apply.isAccessible = true
-        apply.invoke(app.repository, JSONObject().put("sourceDeviceId", app.repository.selectedConnectorId.value), "codex.question.state", "demo-1", payload)
+        app.repository.applyDemoFrame(JSONObject().put("sourceDeviceId", app.repository.selectedConnectorId.value), "codex.question.state", "demo-1", payload)
         return id
     }
 
@@ -242,7 +244,7 @@ class ReaderAndAnswerInstrumentedTest {
             waitFor("recipient choice reachable") { reachable(target) }
             tapWeb(web, target)
             try {
-                waitFor("recipient control reflects the chosen member") { js("document.querySelector('.m-target-pill')?.textContent.includes('实现')") == "true" }
+                waitFor("recipient control reflects the chosen member") { js("document.querySelector('.m-target-pill')?.getAttribute('aria-label')?.includes('发给 实现') && !!document.querySelector('.m-target-pop [data-target=svg].is-active')") == "true" }
             } catch (error: AssertionError) {
                 throw AssertionError("Recipient events " + js("JSON.stringify(wbGroupTrace)"),error)
             }
@@ -254,11 +256,7 @@ class ReaderAndAnswerInstrumentedTest {
                 shell("input -d $display keyevent 4")
                 waitFor("keyboard dismissed before changing view") { activity.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == false }
             }
-            val viewSwitch = if (skin == "wechat") {
-                waitFor("group toolbar reachable") { reachable("#mobile-more") }
-                tapWeb(web, "#mobile-more")
-                "[data-detail-act=view]"
-            } else ".m-view-seg [data-mode=split]"
+            val viewSwitch = "#mobile-group-layout .m-view-seg [data-mode=split]"
             waitFor("view switch reachable") { reachable(viewSwitch) }
             tapWeb(web, viewSwitch)
             val next = ".m-page-edge.next[data-id=review]"
@@ -474,7 +472,8 @@ class ReaderAndAnswerInstrumentedTest {
             tap("搜索会话")
             waitFor("focused $skin search and visible IME") { js("document.activeElement.id === 'wb-search'") == "true" && keyboard() }
             shell("input -d $display text SVG")
-            waitFor("search matches both a group and an agent session") { rows() == "\"animation,svg\"" }
+            // The same SVG thread belongs to all three groups. Search covers member titles too.
+            waitFor("search matches the thread and all groups containing it") { rows() == "\"animation,app,svg,todo\"" }
             waitForPhotos()
             screenshot(web, "wb-index-$skin-search.png")
             tapResult("svg")
@@ -482,12 +481,12 @@ class ReaderAndAnswerInstrumentedTest {
             assertNull(find("搜索会话"))
             shell("input -d $display keyevent 4")
             waitFor("filtered results on return") {
-                js("!document.body.classList.contains('detail') && document.querySelector('#wb-search').value === 'SVG'") == "true" && rows() == "\"animation,svg\""
+                js("!document.body.classList.contains('detail') && document.querySelector('#wb-search').value === 'SVG'") == "true" && rows() == "\"animation,app,svg,todo\""
             }
             tapResult("animation")
             waitFor("opened group detail") { js("document.body.dataset.detailKind === 'group'") == "true" }
             shell("input -d $display keyevent 4")
-            waitFor("group returns to filtered results") { js("!document.body.classList.contains('detail')") == "true" && rows() == "\"animation,svg\"" }
+            waitFor("group returns to filtered results") { js("!document.body.classList.contains('detail')") == "true" && rows() == "\"animation,app,svg,todo\"" }
             js("document.querySelector('#mobile-search-done').click()")
             waitFor("cancel restores the original list offset") {
                 hiddenSearch() && rows().contains("history-12") && kotlin.math.abs(js("document.querySelector('#wb-rail-scroll').scrollTop").toDouble() - savedScroll) < 3
@@ -495,7 +494,7 @@ class ReaderAndAnswerInstrumentedTest {
             tap("搜索会话")
             waitFor("search keyboard on reopen") { keyboard() && js("document.activeElement.id === 'wb-search'") == "true" }
             shell("input -d $display text SVG")
-            waitFor("filtered before destination change") { rows() == "\"animation,svg\"" }
+            waitFor("filtered before destination change") { rows() == "\"animation,app,svg,todo\"" }
             inst.runOnMainSync {
                 activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.hideSoftInputFromWindow(web.windowToken, 0)
             }
@@ -520,6 +519,72 @@ class ReaderAndAnswerInstrumentedTest {
         }
     }
 
+    @Test fun sameTextReceiptsAndPendingUploadRespectOwner() = exercise { activity ->
+        val originalSkin = KhThemeState.current
+        try {
+            val web = openWorkbenchIndex(activity, "minimal")
+            fun js(script: String) = evaluateWeb(web, script)
+            fun verify(label: String, expression: String) = waitFor(label) { js(expression) == "true" }
+            js("""(() => {
+              const original = request, history = [];
+              window.trial = {owner:'A', calls:[], history};
+              KhMobileWorkbench.historyScope = () => trial.owner;
+              request = async (method, route, body) => {
+                if (route.endsWith('/bootstrap')) {
+                  const data = await original(method, route, body);
+                  data.threads.find(t => t.id === 'review').status='idle';
+                  return data;
+                }
+                if (route.includes('/items?')) return {items:history.slice()};
+                if (route === '/workbench/attachments') return new Promise(resolve => {
+                  trial.release = () => resolve({path:'test.txt',name:'test.txt',kind:'file'});
+                });
+                if (route === '/workbench/command') {
+                  trial.calls.push(body.args.requestId);
+                  return {result:{accepted:true}};
+                }
+                return original(method,route,body);
+              };
+              trial.echo = requestId => {
+                history.push({id:requestId, requestId, type:'userMessage', text:'重复文本',createdAt:Date.now()});
+                KhWorkbench.refreshCurrent();
+              };
+              trial.input = () => {
+                const input = document.querySelector('#wb-composer-input');
+                input.value='重复文本';
+                input.dispatchEvent(new Event('input',{bubbles:true}));
+                return input;
+              };
+              KhWorkbench.reloadIndex().then(() => KhWorkbench.selectThread('review'));
+            })()""")
+            verify("open idle conversation", "!!document.querySelector('[data-action=send-message]')")
+            js("trial.input() && true")
+            verify("ready", "!!document.querySelector('[data-action=send-message]:enabled')")
+            tapWeb(web, "[data-action=send-message]")
+            verify("submitted", "trial.calls.length===1 && document.querySelector('.wb-outgoing-status')?.textContent==='已提交'")
+            js("trial.echo('other')")
+            verify("other receipt rendered", "document.querySelectorAll('#wb-stream .is-user').length===2")
+            assertTrue("pending message still present", js("!!document.querySelector('.wb-outgoing')") == "true")
+            js("trial.echo(trial.calls[0])")
+            verify("correct receipt", "!document.querySelector('.wb-outgoing') && document.querySelectorAll('#wb-stream .is-user').length===2")
+            js("""(() => {
+              const data = new DataTransfer();
+              data.items.add(new File(['abc'],'test.txt',{type:'text/plain'}));
+              trial.input().dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));
+            })()""")
+            verify("upload started", "!!trial.release && !!document.querySelector('[data-action=send-message]:enabled')")
+            tapWeb(web, "[data-action=send-message]")
+            verify("waiting for attachment", "document.querySelector('.wb-outgoing-status')?.textContent==='正在发送'")
+            js("""trial.owner='B'; KhWorkbench.reloadIndex().then(() => {
+                trial.owner='A'; return KhWorkbench.reloadIndex();
+              }).then(() => { trial.release(); setTimeout(() => trial.finished=true,200); })""")
+            verify("old upload completed", "trial.finished===true")
+            assertTrue("old upload cannot send on new visit", js("trial.calls.length===1 && !document.body.classList.contains('detail')") == "true")
+        } finally {
+            inst.runOnMainSync { KhThemeState.select(app, originalSkin) }
+        }
+    }
+
     @Test fun claudeDesktopQueueReplacesOnlyMatchingMessage() = exercise { activity ->
         val originalSkin = KhThemeState.current
         try {
@@ -538,7 +603,9 @@ class ReaderAndAnswerInstrumentedTest {
             verify("running Claude conversation", "!!document.querySelector('[data-action=send-queue]')")
             js("""(() => { const input = document.querySelector('#wb-composer-input');
                 input.value='进展怎么样了'; input.dispatchEvent(new Event('input',{bubbles:true})); })()""".trimIndent())
+            verify("send mode toggle ready", "!!document.querySelector('[data-action=set-send-mode][data-steer=\"1\"]')")
             tapWeb(web, "[data-action=set-send-mode][data-steer='1']")
+            verify("immediate submission ready", "!!document.querySelector('[data-action=send-steer]:enabled')")
             tapWeb(web, "[data-action=send-steer]")
             verify("desktop submission requested", "duplicateQueuePhoneTest.submitted")
             js("duplicateQueuePhoneTest.acknowledge()")
@@ -623,12 +690,23 @@ class ReaderAndAnswerInstrumentedTest {
             tapWeb(web, ".wb-queue-panel > summary")
             verify("collapsed tray displays the first landscape photo", """
                 (() => {
-                    const cover = document.querySelector('.wb-queue-panel:not([open]) > summary .wb-queue-thumb img');
-                    return !!cover && cover.complete && cover.clientWidth > 0 && cover.clientHeight > 0 &&
+                    const gallery = document.querySelector('.wb-queue-panel:not([open]) > summary .wb-queue-collapsed-gallery');
+                    const thumbs = Array.from(gallery?.querySelectorAll('.wb-img-thumb') || []);
+                    const cover = thumbs[0]?.querySelector('img');
+                    return thumbs.length === 2 && !thumbs[1].getClientRects().length &&
+                        !!cover && cover.complete && cover.clientWidth > 0 && cover.clientHeight > 0 &&
                         cover.naturalWidth > 0 && cover.naturalHeight > 0 &&
                         Math.abs(cover.naturalWidth / cover.naturalHeight - 16/9) < 0.04;
                 })()
             """.trimIndent())
+            tapWeb(web, ".wb-queue-collapsed-gallery [data-action=open-lightbox]")
+            verify("collapsed preview opens the first original without expanding the tray",
+                "document.querySelector('.wb-lb-img')?.naturalWidth === 1600 && !!document.querySelector('.wb-queue-panel:not([open])')")
+            tapWeb(web, ".wb-lb-next")
+            verify("second original available from collapsed preview", "document.querySelector('.wb-lb-img')?.naturalWidth === 900")
+            tapWeb(web, ".wb-lightbox-backdrop [data-action=close-modal]")
+            verify("queue remains collapsed after closing preview",
+                "!document.querySelector('.wb-lightbox-backdrop') && !!document.querySelector('.wb-queue-panel:not([open])')")
             js("queuePhoneTest.deliver()")
             verify("receipt replaced by one real message with both images", """
                 (() => {
@@ -760,12 +838,10 @@ class ReaderAndAnswerInstrumentedTest {
 
     @Test fun connectorUpgradeNoticeFollowsTheSelectedComputer() = exercise {
         val repo = app.repository
-        val apply = BridgeRepository::class.java.getDeclaredMethod("applyFrame", JSONObject::class.java, String::class.java, String::class.java, JSONObject::class.java)
-        apply.isAccessible = true
         fun presence(id: String, version: String) {
             val meta = JSONObject().put("connectorId", id).put("agents", JSONObject()).put("sentAt", System.currentTimeMillis())
                 .put("system", JSONObject().put("platform", "win32")).put("connectorVersion", version)
-            apply.invoke(repo, JSONObject().put("sourceDeviceId", id), "connector.presence", null, meta)
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", id), "connector.presence", null, meta)
         }
         tap("返回")
         presence(DemoData.PC, "0.2.187")
@@ -874,6 +950,126 @@ class ReaderAndAnswerInstrumentedTest {
         waitFor("named resource") { find("assets/app.js") != null }
         tap("加载")
         waitFor("JS executed") { find("Relative script loaded") != null }
+    }
+
+    @Test fun mobileGroupOpensHomeFileInTheMembersConversation() = exercise { activity ->
+        val original = KhThemeState.current
+        try {
+            val group = "paths-" + java.util.UUID.randomUUID()
+            val web = openWorkbenchIndex(activity, "wechat", group)
+            tapWeb(web, ".wb-group-card[data-id=$group]")
+            waitFor("group timeline") {
+                evaluateWeb(web, "document.querySelector('#wb-stream')?.textContent.includes('三个检查项')") == "true"
+            }
+            val tapped = evaluateWeb(web, """(() => {
+                const row = document.createElement('div');
+                row.dataset.sourceCwd = '/Users/demo/docs';
+                row.dataset.sourceThread = 'demo-1';
+                row.innerHTML = KhWorkbenchMd.renderMarkdown('`~/Documents/图表 1.png` 和 `~/Documents`');
+                document.querySelector('#wb-stream').append(row);
+                const files = row.querySelectorAll('[data-open-path]');
+                if (files.length !== 1 || files[0].dataset.openPath !== '~/Documents/图表 1.png') return false;
+                files[0].click();
+                return true;
+            })()""")
+            assertEquals("true", tapped)
+            lateinit var vm: BridgeViewModel
+            inst.runOnMainSync { vm = ViewModelProvider(activity)[BridgeViewModel::class.java] }
+            waitFor("member file and original thread") {
+                vm.computerFile.value?.let {
+                    !it.confirmed && it.path == "~/Documents/图表 1.png" && it.threadId == "demo-1"
+                } == true
+            }
+        } finally {
+            inst.runOnMainSync { KhThemeState.select(app, original) }
+        }
+    }
+
+    @Test fun editSaveReopenConfirmCancelAndDiscard() = exercise { activity ->
+        val repo = app.repository
+        @Suppress("UNCHECKED_CAST")
+        val selected = repo.javaClass.getDeclaredField("_selectedConnectorId").apply { isAccessible = true }
+            .get(repo) as kotlinx.coroutines.flow.MutableStateFlow<String?>
+        val was = selected.value
+        val id = was?.takeIf { it.isNotBlank() } ?: "document-test"
+        val account = repo.javaClass.getDeclaredMethod("fetchedAccountScope").apply { isAccessible = true }.invoke(repo) as String
+        val scope = checkNotNull(fetchedFileScope(account, id))
+        val path = "/Users/demo/notes-${java.util.UUID.randomUUID()}.md"
+        val folder = File(File(app.filesDir, "fetched"), fetchedFileKey(scope, path))
+        check(folder.mkdirs())
+        try {
+            selected.value = id
+            val doc = File(folder, "notes.md").apply { writeText("# original") }
+            File(folder, ".khlink-fetched.json").writeText(JSONObject().put("path", path).put("name", doc.name)
+                .put("scope", scope).put("accountScope", account).put("fetchedAt", 1).toString())
+            inst.runOnMainSync {
+                ViewModelProvider(activity)[BridgeViewModel::class.java].showFetchedFile(FetchedFile(doc, path, 1))
+            }
+            tap("编辑")
+            waitFor("editable text") { nodes().any { it.isEditable && it.text?.contains("original") == true } }
+            val input = nodes().first { it.isEditable && it.text?.contains("original") == true }
+            assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "# 新标题\n手机编辑")
+            }))
+            waitFor("dirty") { find("有未保存的修改") != null }
+            tap("返回阅读")
+            tap("取消")
+            tap("保存")
+            waitFor("saved") { find("已存手机 · 待回传") != null }
+            assertEquals("# 新标题\n手机编辑", doc.readText())
+            assertEquals("# original", documentOriginal(doc).readText())
+            assertTrue(repo.fetchedFiles().any { it.file == doc && it.pendingEdit })
+            assertEquals(doc, runBlocking { repo.currentCachedComputerFile(path) })
+            assertTrue(runCatching { runBlocking { repo.fetchComputerFile(path, force = true) } }.isFailure)
+            tap("返回阅读")
+            tap("待回传")
+            waitFor("reopened") { find("已存手机 · 待回传") != null }
+            if (InstrumentationRegistry.getArguments().getString("documentShot") == "1") screenshot("document-edit.png")
+            tap("回传电脑")
+            waitFor("correct path") { nodes().any { it.text?.contains(path) == true } }
+            tap("取消")
+            assertTrue(documentOriginal(doc).isFile)
+            tap("放弃手机修改")
+            tap("放弃修改")
+            waitFor("restored") { find("编辑") != null && !documentOriginal(doc).isFile }
+            assertEquals("# original", doc.readText())
+        } finally {
+            selected.value = was
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test fun markdownPreviewKeepsHomePathsAndRequestsTheRightFile() = exercise { activity ->
+        val doc = File(app.cacheDir, "home-path-check.md")
+        doc.writeText("""
+            行内 `~/Documents/说明.md`
+
+            `C:\PROGRA~1\TOOLS~2`
+
+            ~~旧名~~ 和 新名
+
+            | 位置 |
+            | --- |
+            | `~/Pictures/demo.png` |
+
+            [打开样例](~/Documents/test%20case.md)
+        """.trimIndent())
+        app.getSharedPreferences("markdown-reader", android.content.Context.MODE_PRIVATE)
+            .edit().putString("theme", MarkdownReaderTheme.PAPER.name).commit()
+        lateinit var vm: BridgeViewModel
+        inst.runOnMainSync {
+            vm = ViewModelProvider(activity)[BridgeViewModel::class.java]
+            vm.showFetchedFile(FetchedFile(doc, "/Users/demo/docs/example.md", 1, "demo-1"))
+        }
+        waitFor("visible home path, short filename, strike and table") {
+            val text = nodes().mapNotNull { it.text?.toString() }.joinToString("\n")
+            text.contains("~/Documents/说明.md") && text.contains("PROGRA~1") &&
+                text.contains("旧名") && !text.contains("~~旧名~~") && text.contains("~/Pictures/demo.png")
+        }
+        tap("打开样例")
+        waitFor("file request without a download") {
+            vm.computerFile.value?.let { !it.confirmed && it.path == "~/Documents/test case.md" } == true
+        }
     }
 
     @Test fun markdownSelectionCanBeDraggedAcrossParagraphs() = exercise { activity ->
@@ -1077,12 +1273,10 @@ class ReaderAndAnswerInstrumentedTest {
                 KhThemeState.select(app, KhLinkSkinCatalog.byId("warm_code"))
                 repo.saveShowPcLoad(true)
             }
-            val apply = BridgeRepository::class.java.getDeclaredMethod("applyFrame", JSONObject::class.java, String::class.java, String::class.java, JSONObject::class.java)
-            apply.isAccessible = true
             val load = JSONObject().put("cpu", 35).put("gpu", 12).put("mem", 58).put("at", System.currentTimeMillis())
             val meta = JSONObject().put("connectorId", DemoData.PC).put("agents", JSONObject().put("codex", true)).put("sentAt", System.currentTimeMillis())
                 .put("system", JSONObject().put("platform", "win32")).put("pcLoad", load)
-            apply.invoke(repo, JSONObject().put("sourceDeviceId", DemoData.PC), "connector.presence", null, meta)
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", DemoData.PC), "connector.presence", null, meta)
 
             tap("返回")
             waitFor("home list shown") { nodes().any { it.text?.toString()?.contains("清理旧的测试数据") == true } }
@@ -1205,8 +1399,6 @@ class ReaderAndAnswerInstrumentedTest {
             waitFor("antigravity thread open") { find("做一个番茄钟网页") != null }
 
             // Inject two desktop-originated Antigravity queued messages (like 小海 with background task)
-            val apply = BridgeRepository::class.java.getDeclaredMethod("applyFrame", JSONObject::class.java, String::class.java, String::class.java, JSONObject::class.java)
-            apply.isAccessible = true
             val connectorId = repo.selectedConnectorId.value
             val q1 = JSONObject()
                 .put("id", "ag-winq-1").put("requestId", "ag-winq-1").put("threadId", "demo-a1")
@@ -1218,11 +1410,30 @@ class ReaderAndAnswerInstrumentedTest {
                 .put("text", "声纹识别能做到了吗？").put("createdAt", System.currentTimeMillis() - 5_000)
                 .put("state", "desktop_queued").put("origin", "desktop").put("blocking", true)
                 .put("reason", "已进入反重力等待队列，当前任务完成后自动发送").put("backend", "antigravity")
-            apply.invoke(repo, JSONObject().put("sourceDeviceId", connectorId), "followup.queued", "demo-a1", q1)
-            apply.invoke(repo, JSONObject().put("sourceDeviceId", connectorId), "followup.queued", "demo-a1", q2)
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", connectorId), "followup.queued", "demo-a1", q1)
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", connectorId), "followup.queued", "demo-a1", q2)
 
+            // An unrelated row with an unresolved delivery is now the preview.
+            // A tap on its collapsed header must not promote the two later rows.
+            // A cancelled request is deliberately suppressed across process restarts.
+            val issueId = "review-" + java.util.UUID.randomUUID()
+            val issue = JSONObject(q1.toString()).put("id", issueId).put("requestId", issueId)
+                .put("text", "这条消息需要核对").put("state", "uncertain")
+                .put("createdAt", System.currentTimeMillis() - 60_000).put("reason", "请核对")
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", connectorId), "followup.queued", "demo-a1", issue)
+            waitFor("mixed queue preview hides actions targeting other rows") {
+                find("需确认 · 3 条") != null && find("这条消息需要核对") != null && find("全部立即发送") == null
+            }
+            shot("00-ag-queue-review")
+            tap("展开待发送")
+            waitFor("expanded mixed queue still permits batch delivery") {
+                find("全部立即发送") != null && find("收起待发送") != null
+            }
+            tap("收起待发送")
+            waitFor("back to mixed preview") { find("展开待发送") != null && find("全部立即发送") == null }
+            repo.applyDemoFrame(JSONObject().put("sourceDeviceId", connectorId), "followup.cancelled", "demo-a1", issue)
             waitFor("antigravity desktop queue card and send-now action visible") {
-                find("全部立即发送") != null && nodes().any { it.text?.toString()?.contains("电脑等待队列") == true }
+                find("全部立即发送") != null && find("电脑待发 · 2 条") != null
             }
             shot("01-ag-queue-collapsed")
 

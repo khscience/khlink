@@ -2061,15 +2061,29 @@ async fn connector_update_check() -> Result<Value, String> {
     Ok(info)
 }
 
+// A launched desktop installer replaces the connector as well. Keep the
+// slot closed until this process exits, including the 350ms UI hand-off.
+static WINDOWS_UPDATE: Mutex<bool> = Mutex::new(false);
+
+fn apply_windows_update(
+    slot: &Mutex<bool>,
+    apply: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mut launched = slot.try_lock().map_err(|err| match err {
+        std::sync::TryLockError::WouldBlock => "正在安装更新，请稍候",
+        std::sync::TryLockError::Poisoned(_) => "更新状态异常，请重新打开 khLink",
+    })?;
+    if *launched {
+        return Err("桌面端正在重启更新，请稍候".into());
+    }
+    let result = apply()?;
+    *launched = result["started"] == true;
+    Ok(result)
+}
+
 #[tauri::command]
 async fn connector_update_apply() -> Result<Value, String> {
-    // One update at a time; a second click waits for the first result.
-    static APPLYING: Mutex<()> = Mutex::new(());
-    run_blocking(|| {
-        let _guard = APPLYING.lock().map_err(|_| "更新状态异常".to_string())?;
-        connector_update::apply()
-    })
-    .await
+    run_blocking(|| apply_windows_update(&WINDOWS_UPDATE, connector_update::apply)).await
 }
 
 #[tauri::command]
@@ -2083,17 +2097,15 @@ async fn desktop_update_download() -> Result<Value, String> {
 
 #[tauri::command]
 async fn desktop_update_apply(app: tauri::AppHandle) -> Result<Value, String> {
-    static UPDATING_DESKTOP: Mutex<()> = Mutex::new(());
     let progress_app = app.clone();
-    let result = run_blocking(move || {
-        let _guard = UPDATING_DESKTOP.lock().map_err(|_| "更新状态异常".to_string())?;
+    let result = run_blocking(move || apply_windows_update(&WINDOWS_UPDATE, || {
         connector_update::apply_desktop_with_progress(|stage, percent| {
             let _ = progress_app.emit(
                 "desktop-update-progress",
                 json!({ "stage": stage, "percent": percent }),
             );
         })
-    })
+    }))
     .await?;
     if result.get("started") == Some(&Value::Bool(true)) {
         // Let the frontend receive the reply and show the restart toast before
@@ -2106,6 +2118,42 @@ async fn desktop_update_apply(app: tauri::AppHandle) -> Result<Value, String> {
         });
     }
     Ok(result)
+}
+
+// The only operation exposed to the webview is opening the local settings
+// dialog. No grant, app name, file path or command comes from JavaScript.
+#[tauri::command]
+async fn open_remote_controls() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    tauri::async_runtime::spawn_blocking(|| {
+        let unavailable = "未找到手机授权工具，请安装完整的 Windows 桌面版";
+        let install = std::env::current_exe().map_err(|_| unavailable)?;
+        let scripts = install.parent().ok_or(unavailable)?.join("connector").join("scripts");
+        let script = scripts.join("skydive-share.ps1");
+        if !script.is_file() {
+            return Err(unavailable);
+        }
+        let failed = "手机授权工具启动失败，请检查 Windows PowerShell 和连接器安装";
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or(failed)?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let result = Command::new(shell)
+            .args(desktop_startup::SKY_SCRIPT_ARGS)
+            .arg(script)
+            .arg("-ManageTrust")
+            .current_dir(scripts)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW, keep the native dialog visible.
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| failed)?;
+        if result.success() { Ok(()) } else { Err(failed) }
+    })
+    .await
+    .map_err(|_| "未能打开手机授权工具".to_owned())?
+    .map_err(str::to_owned)
 }
 
 #[tauri::command]
@@ -2386,6 +2434,7 @@ pub fn run() {
             workbench_terminal::terminal_resize,
             workbench_terminal::terminal_close,
             open_external,
+            open_remote_controls,
         ])
         .setup(move |app| {
             notifications::set_pending_focus_thread(focus_thread);
@@ -2553,6 +2602,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_and_connector_installations_share_one_slot_until_exit() {
+        let slot = std::sync::Mutex::new(false);
+        let install = || super::apply_windows_update(&slot, || Ok(json!({"updated":true})));
+        let failure = super::apply_windows_update(&slot, || {
+            assert!(install().unwrap_err().contains("正在安装"));
+            Err("download failed".into())
+        });
+        assert_eq!(failure.unwrap_err(), "download failed");
+        assert_eq!(install().unwrap()["updated"], true);
+        let result = super::apply_windows_update(&slot, || Ok(json!({"started":true})));
+        assert!(result.is_ok());
+        assert!(install().unwrap_err().contains("重启"));
+    }
+
 
     // 115 is only reachable through a VPN from China; the relay moved to khsci.vip.
     #[test]

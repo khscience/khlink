@@ -433,6 +433,7 @@
           h5Reset: q.codex.fiveHour?.resetsAt || null,
           d7,
           d7Reset: q.codex.sevenDay?.resetsAt || null,
+          monthly: q.codex.sevenDay?.windowMinutes >= 28 * 1440,
           plan: q.codex.plan || '',
           live: running.has('codex'),
           observedAt: q.codex.fiveHour?.observedAt || q.codex.sevenDay?.observedAt || null,
@@ -470,11 +471,11 @@
         content = `<span class="tb-quota-val ${cls}">${esc(p.currency)}${p.balance.toFixed(1)}</span>`;
       } else {
         const primary = p.h5 != null ? p.h5 : p.d7;
-        const primaryLabel = p.h5 != null ? `${p.h5}%` : `周${p.d7}%`;
+        const primaryLabel = p.h5 != null ? `${p.h5}%` : `${p.monthly ? '月' : '周'}${p.d7}%`;
         const showWeek = p.h5 != null && p.d7 != null;
         content =
           `<span class="tb-quota-val ${sevClass(primary)}">${primaryLabel}</span>` +
-          (showWeek ? `<span class="tb-quota-div">/</span><span class="tb-quota-wk ${sevClass(p.d7)}">周${p.d7}%</span>` : '');
+          (showWeek ? `<span class="tb-quota-div">/</span><span class="tb-quota-wk ${sevClass(p.d7)}">${p.monthly ? '月' : '周'}${p.d7}%</span>` : '');
       }
       return (
         `<button type="button" class="tb-quota-pill ${openCls}" data-quota-id="${esc(p.id)}" title="点击查看 ${esc(meta.name)} 5小时/周额度、重置时间与今日用量">` +
@@ -639,7 +640,7 @@
       }).join('');
     } else {
       if (item.h5 != null) rowsHtml += barRow('5 小时剩余额度', item.h5, item.h5Reset);
-      if (item.d7 != null) rowsHtml += barRow('7 天（周）剩余额度', item.d7, item.d7Reset);
+      if (item.d7 != null) rowsHtml += barRow(item.monthly ? '30 天（月）剩余额度' : '7 天（周）剩余额度', item.d7, item.d7Reset);
     }
 
     const pop = document.createElement('div');

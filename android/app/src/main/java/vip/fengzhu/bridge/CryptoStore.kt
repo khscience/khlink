@@ -640,27 +640,33 @@ class CryptoStore(private val context: Context) {
         val key = "selected_connector_id:${accountId() ?: "v1"}"
         if (value.isNullOrBlank()) prefs.edit().remove(key).apply() else prefs.edit().putString(key, value).apply()
     }
-    fun quotaSnapshot(): QuotaSnapshot? {
+    /** The long Codex quota (week or month) and the 5-hour one, as last read. */
+    fun quotaSnapshot(): Pair<QuotaSnapshot?, QuotaSnapshot?>? {
         val namespace = accountId() ?: return null
-        val value = prefs.getString("quota_snapshot:$namespace", null) ?: return null
-        return runCatching {
-            val json = JSONObject(value)
+        fun read(key: String): QuotaSnapshot? = runCatching {
+            val json = JSONObject(prefs.getString("$key:$namespace", null) ?: return null)
             QuotaSnapshot(
                 json.getInt("remainingPercent").coerceIn(0, 100),
                 json.optLong("resetAt").takeIf { it > 0 },
+                json.optInt("windowMins"),
             )
         }.getOrNull()
+        val long = read("quota_snapshot")
+        val short = read("quota_snapshot_short")
+        return if (long == null && short == null) null else long to short
     }
-    fun saveQuotaSnapshot(snapshot: QuotaSnapshot) {
+    fun saveQuotaSnapshot(long: QuotaSnapshot?, short: QuotaSnapshot?) {
         val namespace = accountId() ?: return
-        prefs.edit().putString("quota_snapshot:$namespace", JSONObject()
-            .put("remainingPercent", snapshot.remainingPercent.coerceIn(0, 100))
-            .put("resetAt", snapshot.resetAt ?: JSONObject.NULL)
-            .toString()).apply()
-    }
-    fun clearQuotaSnapshot() {
-        val namespace = accountId() ?: return
-        prefs.edit().remove("quota_snapshot:$namespace").apply()
+        prefs.edit().apply {
+            for ((key, snapshot) in listOf("quota_snapshot" to long, "quota_snapshot_short" to short)) {
+                if (snapshot == null) remove("$key:$namespace")
+                else putString("$key:$namespace", JSONObject()
+                    .put("remainingPercent", snapshot.remainingPercent.coerceIn(0, 100))
+                    .put("resetAt", snapshot.resetAt ?: JSONObject.NULL)
+                    .put("windowMins", snapshot.windowMins)
+                    .toString())
+            }
+        }.apply()
     }
     fun legalAccepted(version: String): Boolean = prefs.getString("legal_version", null)
         .let { it == version || (version == LegalCopy.VERSION && it in LegalCopy.STILL_ACCEPTED) }

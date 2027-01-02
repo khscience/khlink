@@ -6,6 +6,15 @@ import org.junit.Test
 
 class UpdatePolicyTest {
     @Test
+    fun packageIdentityIgnoresMirrorsButNeverReusesAnUnrelatedBuild() {
+        val update = UpdateInfo("1.2.3", 123, "https://a.invalid", "ab".repeat(32))
+        assertTrue(update.samePackageAs(update.copy(url = "https://b.invalid", sha256 = "AB".repeat(32))))
+        assertFalse(update.samePackageAs(update.copy(versionCode = 124)))
+        assertFalse(update.samePackageAs(update.copy(versionName = "1.2.4")))
+        assertFalse(update.samePackageAs(update.copy(sha256 = "cd".repeat(32))))
+    }
+
+    @Test
     fun offersOnlyNewerVersionsUnlessSkippedOrPostponed() {
         assertFalse(shouldOfferUpdate(240, 240, 0, emptySet()))
         assertTrue(shouldOfferUpdate(241, 240, 0, emptySet()))

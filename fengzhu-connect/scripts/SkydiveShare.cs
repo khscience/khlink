@@ -90,7 +90,6 @@ namespace KhLink {
                 else if (granted) UpdateBanner();
                 else UpdateCountdown(life.ElapsedMilliseconds);
             };
-            watchdog.Start();
             Microsoft.Win32.SystemEvents.SessionSwitch += SessionChanged;
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += EndSession;
             Microsoft.Win32.SystemEvents.PowerModeChanged += EndSession;
@@ -767,7 +766,69 @@ namespace KhLink {
                 return result!=requested ? "changed" : resume ? "resumed" : "retried";
             } catch { return retryAcknowledged ? "unavailable" : "retryUnavailable"; }
         }
+        [StructLayout(LayoutKind.Sequential)]
+        struct GuiThread {
+            public uint size, flags;
+            public IntPtr active, focus, capture, menu, move, caret;
+            public WindowBounds caretRect;
+        }
+        [DllImport("user32")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThread info);
+        [DllImport("user32")] static extern bool IsWindowEnabled(IntPtr window);
+        [DllImport("user32", EntryPoint="GetWindowLongW")] static extern int WindowStyle(IntPtr window, int index);
+
+        // Freefall 0.3.2 may fall back to posting characters to the outer
+        // window. Only accept a focused editor (or its caret), never that
+        // fallback. Do not activate windows or read any text.
+        static bool FreefallEditor(string app, Rectangle area) {
+            if (String.IsNullOrEmpty(app)) return false;
+            try {
+                var ids = new HashSet<int>();
+                foreach (var process in Process.GetProcessesByName(app)) {
+                    using (process) ids.Add(process.Id);
+                }
+                if (ids.Count==0) return false;
+                IntPtr top=IntPtr.Zero;
+                uint thread=0;
+                int owner=0;
+                // Keep the topmost visible window, refuse ambiguous instances.
+                if (!EnumWindows(delegate(IntPtr hwnd, IntPtr arg) {
+                    int pid;
+                    uint t=GetWindowThreadProcessId(hwnd,out pid);
+                    if (!ids.Contains(pid) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+                    if (top!=IntPtr.Zero) return owner==pid;
+                    top=hwnd; thread=t; owner=pid;
+                    return true;
+                },IntPtr.Zero) || thread==0) return false;
+                var gui=new GuiThread { size=(uint)Marshal.SizeOf(typeof(GuiThread)) };
+                if (!GetGUIThreadInfo(thread,ref gui) || gui.menu!=IntPtr.Zero || gui.move!=IntPtr.Zero) return false;
+                var edit=gui.focus!=IntPtr.Zero ? gui.focus : gui.caret;
+                int id;
+                WindowBounds r;
+                if (edit==IntPtr.Zero || edit==top || GetAncestor(edit,2)!=top ||
+                    GetWindowThreadProcessId(edit,out id)==0 || id!=owner ||
+                    !IsWindowVisible(edit) || !IsWindowEnabled(edit) || !GetWindowRect(edit,out r) ||
+                    r.right<=r.left || r.bottom<=r.top || !area.IntersectsWith(Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom)))
+                    return false;
+                var name=new StringBuilder(128);
+                if (GetClassName(edit,name,name.Capacity)==0) return false;
+                var cls=name.ToString().ToUpperInvariant();
+                if (cls=="EDIT" || cls.StartsWith("RICHEDIT") || cls.StartsWith("WINDOWSFORMS10.EDIT.")) {
+                    int style=WindowStyle(edit,-16); // GWL_STYLE, ES_READONLY | ES_PASSWORD
+                    return style!=0 && (style & (0x800 | 0x20))==0;
+                }
+                // Custom controls need an explicit writable editor on this HWND.
+                var field=AutomationElement.FromHandle(edit);
+                var info=field.Current;
+                object pattern;
+                return info.ProcessId==owner && info.HasKeyboardFocus && info.IsEnabled &&
+                    !info.IsPassword && !info.IsOffscreen &&
+                    (info.ControlType==ControlType.Edit || info.ControlType==ControlType.Document) &&
+                    field.TryGetCurrentPattern(ValuePattern.Pattern,out pattern) && !((ValuePattern)pattern).Current.IsReadOnly;
+            } catch { return false; }
+        }
+
         public sealed class Request {
+            public string typingApp;
             public string retryToken;
             public int maxEdge, piece;
             public bool listen;
@@ -840,6 +901,7 @@ namespace KhLink {
             var status = !control ? "view" : previous!=null && previous.edit!=null ? "ready" :
                 region!=null ? "visible" : panel.present ? "elsewhere" : "unknown";
             return new {state="sharing", preview.jpeg, preview.parts, preview.patch, preview.unchanged, allowed, receipt, targetToken,
+                typingReady=control && request.op=="frame" && FreefallEditor(request.typingApp,bounds),
                 helperMissing, pausedQuota=retryToken==Guid.Empty ? 0 : pausedQuota,
                 retryToken=retryToken==Guid.Empty ? null : retryToken.ToString("N"), status, region, voice, listen};
         }
@@ -859,6 +921,10 @@ namespace KhLink {
                     const int SW_SHOWNOACTIVATE = 4;
                     if (!IsWindowVisible(panel.Handle)) ShowWindow(panel.Handle, SW_SHOWNOACTIVATE);
                     if (!IsWindowVisible(panel.Handle)) { panel.Close(); return; }
+                    // Startup is not idle time. Keep the original consent deadline
+                    // and start the idle check when the visible form can take reads.
+                    panel.last = panel.life.ElapsedMilliseconds;
+                    panel.watchdog.Start();
                     var pipe = new Thread(delegate() {
                         SkydiveAudio audio=null;
                         int recipient=0;

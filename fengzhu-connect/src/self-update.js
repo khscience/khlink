@@ -86,6 +86,7 @@ function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8'))
 /** Why updating now would cut something the phone is waiting for, from a fresh status file. */
 function restartBlocker(status, now = Date.now()) {
   if (!status || !(now - Number(status.updatedAt || 0) <= 15_000)) return null;
+  if (status.desktopSharing === true) return '正在共享电脑画面，请先断开共享再更新';
   const inFlight = Array.isArray(status.inFlightCommands) ? status.inFlightCommands.length : Number(status.inFlightCommands) || 0;
   return status.restartSafe === false || inFlight > 0 ? '电脑上还有任务在运行或消息在发送，等它们结束后再更新' : null;
 }

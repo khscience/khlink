@@ -63,8 +63,12 @@ import org.json.JSONObject
 
 private data class SkyView(val id: String, val image: ImageBitmap, val buttons: Set<String>, val panel: SkyPanel?,
     val status: String, val seconds: Int, val elapsed: Long, val target: String, val voice: String,
-    val listen: String, val retryToken: String, val pausedQuota: Int) {
-    fun targetFor(op: String) = if (op == "retry" || op == "resume") retryToken else target
+    val listen: String, val retryToken: String, val pausedQuota: Int, val freefall: FreefallTarget?) {
+    fun targetFor(op: String) = when (op) {
+        "retry", "resume" -> retryToken
+        "freefall", "freefallStop" -> freefall?.token.orEmpty()
+        else -> target
+    }
 }
 
 /** Screen capture of the shared desktop stays blocked unless the user opts in (e.g. to record a demo). */
@@ -172,7 +176,7 @@ private fun skyView(value: JSONObject, started: Long, previous: ImageBitmap?): S
         SkyPanel.parse(value.optJSONObject("region"), image.width, image.height),
         value.optString("status"), value.optInt("remaining"), SystemClock.elapsedRealtime() - started,
         value.optString("targetToken"), value.optString("voice"), skyListenCause(value), value.optString("retryToken"),
-        value.optInt("pausedQuota"))
+        value.optInt("pausedQuota"), FreefallTarget.parse(value.optJSONObject("freefall")))
 }
 
 @Composable
@@ -227,13 +231,18 @@ private val skyReceipts = mapOf(
     "visible" to "已看到 Skydive 面板，未重复打开",
     "present" to "Skydive 面板已经打开，未重复启动",
     "draft" to "草稿已送到电脑共享窗，尚未交给 Skydive",
+    "freefallStarted" to "已请求 Freefall 处理，请查看任务状态",
+    "freefallNotReceived" to "电脑未收到指令，未自动重发。请核对后重新提交",
+    "freefallStopNotReceived" to "电脑未收到停止请求，请核对任务状态",
+    "freefallStopped" to "已请求停止 Freefall",
+    "freefallFailed" to "未能启动 Freefall，请检查电脑上的安装",
     "filled" to "已填入输入框，请核对内容再发送",
     "submitted" to "已点击发送，请在画面中核对回复",
     "stop_requested" to "已请求停止，请核对电脑上的任务和麦克风",
     "retried" to "已点击电脑上的重试，请查看 Skydive 状态",
     "resumed" to "已点击电脑上的继续，请核对当前状态",
     "retryUnavailable" to "未确认电脑按钮，没有执行点击",
-    "changed" to "面板或输入内容已变化，未执行操作",
+    "changed" to "画面已过期或内容有变化，操作未执行。请核对后重试",
     "unavailable" to "无法确认操作结果，请查看电脑，未自动重发"
 )
 
@@ -242,7 +251,8 @@ private val skyReceipts = mapOf(
 internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> SkydiveLink,
     temporary: (String) -> SkydiveLink, dismiss: () -> Unit, autoStart: Boolean = false,
     listenOnConnect: Boolean = false, quota: SkyQuota? = null, openRequest: Int = 0,
-    allowCapture: Boolean = false) {
+    allowCapture: Boolean = false, dictationSource: DictationSource? = null, mac: Boolean = false,
+    startFreefall: Boolean = false) {
     var minimized by remember { mutableStateOf(false) }
     val bubblePosition = remember { mutableStateOf(androidx.compose.ui.geometry.Offset(1f, .62f)) }
     LaunchedEffect(openRequest) { minimized = false }
@@ -257,17 +267,39 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
     var canRemember by remember { mutableStateOf(false) }
     var returningPhone by remember(attempt) { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    var draft by remember { mutableStateOf("") }
+    var freefallDraft by remember { mutableStateOf(FreefallDraft()) }
+    var draftCopy by remember { mutableStateOf<FreefallDraftCopy?>(null) }
+    // A switch to Freefall cancels automatic listening for this dialog,
+    // including new leases. Do not change the computer's saved launch mode.
+    var switchedToFreefall by remember { mutableStateOf(false) }
+    val launchMode = remember(attempt) {
+        SkyLaunch(viaAccount, mac, startFreefall || switchedToFreefall, listenOnConnect)
+    }
+    var showFreefall by remember(attempt) { mutableStateOf(launchMode.freefall) }
+    var cancellingAutoListen by remember(attempt) { mutableStateOf(false) }
     var filledText by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf("") }
     var confirmTarget by remember { mutableStateOf("") }
+    var review by remember { mutableStateOf<FreefallReview?>(null) }
+    val shownReview = review
+    val asLiteral = shownReview?.literal != null
     var sending by remember { mutableStateOf(false) }
+    LaunchedEffect(confirm, sending) {
+        if (confirm != "freefall" && !sending) review = null
+    }
     var quality by remember { mutableStateOf(SkyQuality.Auto) }
     var details by remember(attempt) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var connection by remember { mutableStateOf<SkydiveLink?>(null) }
+    val closeScope = rememberCoroutineScope()
+    var frameJob by remember { mutableStateOf<Job?>(null) }
+    var voiceJob by remember { mutableStateOf<Job?>(null) }
+    // A reconnect can point to another computer (e.g. via a temporary QR).
+    // Late IME callbacks can only touch the old lease's state.
+    var draft by remember(connection) { mutableStateOf("") }
     var askingMic by remember { mutableStateOf(false) }
+    var freefallPermission by remember { mutableStateOf(false) }
     var permissionLink by remember { mutableStateOf<SkydiveLink?>(null) }
     var micIntent by remember { mutableStateOf(SkyMicIntent.Idle) }
     var talking by remember { mutableStateOf(false) }
@@ -276,15 +308,19 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         askingMic = false
         if (permissionLink != null && permissionLink === connection && screen != null) {
-            if (granted) micIntent = SkyMicIntent.Start
+            if (freefallPermission) {
+                message = if (granted) "已授权麦克风，请再次点击听写" else "未授权麦克风，仍可打字"
+            } else if (granted) micIntent = SkyMicIntent.Start
             else voiceMessage = "未授权麦克风，仍可键入文字"
         }
         permissionLink = null
+        freefallPermission = false
     }
     val voiceReady = screen?.voice == "ready"
     val meter = remember(connection, talking, voiceReady) { SkyMeter() }
     var live by remember(meter) { mutableStateOf(false) }
     fun toggleVoice() {
+        if (showFreefall || cancellingAutoListen) return
         voiceMessage = ""
         if (talking) talking = false
         else if (micIntent.pending) micIntent = SkyMicIntent.Cancel
@@ -314,6 +350,7 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
             live = false
             return@LaunchedEffect
         }
+        voiceJob = coroutineContext.job
         try {
             link.streamVoiceRecovering(
                 enabled = { connection === link && talking && screen?.voice == "ready" && context.hasSkyMicrophone() },
@@ -372,7 +409,21 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
     }
 
     fun leave(reason: String) {
+        val active = connection
         connection = null
+        // Do not wait for another composition to cancel the recorder and poll.
+        // For an established lease close marks it ended synchronously, then
+        // sends the one end request on IO. An opening direct peer is still
+        // owned by the frame job and must finish unwinding before release.
+        if (active != null && screen != null) {
+            closeScope.launch(start = CoroutineStart.UNDISPATCHED) { active.close() }
+        }
+        voiceJob?.cancel()
+        voiceJob = null
+        frameJob?.cancel()
+        frameJob = null
+        freefallPermission = false
+        askingMic = false
         permissionLink = null
         micIntent = SkyMicIntent.Idle
         talking = false
@@ -383,24 +434,63 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
         screen = null
         code = ""
         filledText = null
+        confirmTarget = ""
+        review = null
+        showFreefall = false
+        draftCopy = null
+        freefallDraft = FreefallDraft()
         confirm = ""
         expanded = false
         sending = false
         message = reason
     }
 
+    // Only drain the tap while leaving. A poll can fail while the tap is
+    // still queued. Once dequeued, delivery must be treated as uncertain.
+    fun unsentFreefallNotice(): String? {
+        if (!showFreefall || !sending) return null
+        return when (actions.tryReceive().getOrNull()?.op) {
+            "freefall" -> "Freefall 指令尚未发出。"
+            "freefallStop" -> "停止请求尚未发出，请在电脑上核对任务状态。"
+            else -> null
+        }
+    }
+    fun disconnectShare(background: Boolean) {
+        val title = if (background) "手机离开了共享页，已断开。" else "已断开共享。"
+        val target = screen?.freefall
+        val note = unsentFreefallNotice() ?: when {
+            target?.mac ?: mac -> "已提交的 Freefall 任务可能继续运行，请在 Mac 上核对。"
+            target?.canStop == true || target?.state == "stopping" || (showFreefall && sending) ->
+                if (target?.preview == true) "Windows 会尝试停止本次 Freefall 演练，演练不会点击或输入。"
+                else "Windows 会尝试停止本次 Freefall 任务，请先核对电脑，避免重复操作。"
+            showFreefall && screen?.voice != "ready" -> ""
+            else -> "电脑启用了开麦助手时，会自动停止 Skydive。"
+        }
+        leave(title + note)
+    }
+    fun leaveAfterFailure(detail: String) {
+        val target = screen?.freefall
+        val note = unsentFreefallNotice() ?: when {
+            target == null || !target.running || target.state == "waitingClient" -> detail
+            target.mac -> "连接中断，已提交的 Freefall 任务可能继续运行，请先在 Mac 上核对。"
+            target.preview -> "连接中断，未能确认 Freefall 演练结果。演练不会点击或输入。"
+            else -> "连接中断，未能确认 Freefall 任务是否已停止。请先核对电脑，避免重复操作。"
+        }
+        leave(note)
+    }
     LifecycleResumeEffect(Unit) {
         onPauseOrDispose {
-            if (!askingMic && attempt != 0) leave("手机离开了共享页，已断开。电脑启用了开麦助手时，会自动停止 Skydive。")
+            if (!askingMic && attempt != 0) disconnectShare(background = true)
         }
     }
     LifecycleStartEffect(Unit) {
         onStopOrDispose {
-            if (attempt != 0) leave("手机离开了共享页，已断开。电脑启用了开麦助手时，会自动停止 Skydive。")
+            if (attempt != 0) disconnectShare(background = true)
         }
     }
     LaunchedEffect(attempt) {
         if (attempt == 0) return@LaunchedEffect
+        frameJob = coroutineContext.job
         var link: SkydiveLink? = null
         var action: SkyAction? = null
         try {
@@ -410,7 +500,7 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
             offer = ""
             while (isActive && connection === active) {
                 val started = SystemClock.elapsedRealtime()
-                val reply = active.next(action, listenOnConnect && viaAccount, if (minimized) SkyQuality.Low else quality)
+                val reply = active.next(action, launchMode.autoListen, if (minimized) SkyQuality.Low else quality)
                 if (connection !== active) break
                 if (reply.getString("state") == "pending") {
                     canRemember = reply.optBoolean("canRemember")
@@ -420,11 +510,31 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                 }
                 else {
                     val previous = screen?.image
-                    val view = withContext(Dispatchers.Default) { skyView(reply, started, previous) }
+                    val view = try {
+                        withContext(Dispatchers.Default) { skyView(reply, started, previous) }
+                    } catch (e: Exception) {
+                        throw skyImageFailure(action?.op, reply.optString("receipt"), e)
+                    }
                     // A disconnect clears the lease before Compose disposes this effect.
                     // Never put an in-flight frame back into the disconnected UI.
                     if (connection !== active) break
+                    val oldTarget = screen?.freefall
+                    if (oldTarget?.draftOwner != view.freefall?.draftOwner) {
+                        if (freefallDraft.text.isNotEmpty() && view.freefall != null && showFreefall)
+                            message = "电脑上的 Freefall 授权已变化，原草稿已清空"
+                        freefallDraft = FreefallDraft()
+                    }
+                    if (view.freefall?.lastReply != null && oldTarget?.lastReply != view.freefall.lastReply) message = ""
+                    if (oldTarget?.question != view.freefall?.question) {
+                        message = if (freefallDraft.text.isNotEmpty() && action?.op != "freefall")
+                            "问题状态已变化，草稿已保留，请重新核对"
+                        else ""
+                    }
                     screen = view
+                    // Never silently switch input destinations if the PC
+                    // withdraws its grant or is still checking the client.
+                    if (view.freefall == null && oldTarget != null && showFreefall) message = ""
+                    if (view.freefall?.mac == true) showFreefall = true
                     // A late tap may have been consumed as a read-only refresh.
                     // Even a concurrent "ready" must not start phone capture.
                     if (action?.op == "listen" && reply.optString("receipt") == "changed" &&
@@ -432,17 +542,48 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                         micIntent = SkyMicIntent.Idle
                         voiceMessage = "画面已刷新，请重新点「开启语音」"
                     }
+                    if (action?.op == "cancelListen") cancellingAutoListen = false
                     if (action != null && action.op != "listen" && action.op != "cancelListen") {
                         if (action.op == "fill") filledText = action.text.takeIf { reply.optString("receipt") == "filled" }
                         if (action.op == "submit") filledText = null
-                        message = skyReceipts[reply.optString("receipt")] ?: "未能确认操作结果"
+                        val receipt = reply.optString("receipt")
+                        if (action.op == "freefall" && receipt == "freefallStarted") {
+                            draftCopy = review?.let {
+                                FreefallDraftCopy.keep(oldTarget, view.freefall, it.sentDraft, it.literal != null)
+                            }
+                            freefallDraft = FreefallDraft()
+                        }
+                        message = when {
+                            // The card reports the specific failure and keeps the unsent draft.
+                            action.op == "freefall" && receipt == "freefallFailed" &&
+                                view.freefall?.reason == "inputFocus" -> ""
+                            action.op == "freefall" && receipt == "changed" -> "画面或授权已变化，请核对后再提交"
+                            // The live status owns stop feedback, including a failed
+                            // request followed by a later exit. Don't pin stale text.
+                            action.op == "freefallStop" && view.freefall != null &&
+                                (receipt == "freefallStopped" || receipt == "freefallStopFailed") -> ""
+                            else -> skyReceipts[receipt] ?: "未能确认操作结果"
+                        }
                         sending = false
+                    }
+                    if (view.freefall?.running != true && message == skyReceipts["freefallStarted"]) message = ""
+                    draftCopy?.let { copy ->
+                        val target = view.freefall
+                        if (!copy.matches(target) || freefallDraft.text.isNotEmpty()) draftCopy = null
+                        else if (target != null && copy.blocked(target)) {
+                            freefallDraft = copy.draft
+                            draftCopy = null
+                        }
                     }
                     if (confirm == "submit" && (view.target != confirmTarget || "submit" !in view.buttons)) {
                         confirm = ""
                         message = "输入目标已改变，请重新核对"
                     }
                     if (confirm == "open" && "open" !in view.buttons) confirm = ""
+                    if (confirm == "freefall" && ("freefall" !in view.buttons || view.freefall?.token != confirmTarget)) {
+                        confirm = ""
+                        message = "Freefall 目标已变化，请重新核对"
+                    }
                 }
                 val interval = when {
                     micIntent == SkyMicIntent.Start || micIntent == SkyMicIntent.Cancel -> 0L
@@ -460,7 +601,10 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                 }
                 if (connection !== active) break
                 action = click?.let { tap -> screen?.let { tap.onFrame(it.id, it.buttons, it.targetFor(tap.op)) } }
-                if (click != null && action == null) {
+                // The panel may already have completed or abandoned an automatic
+                // request during this pull. A stale cancellation is a no-op.
+                if (click?.op == "cancelListen" && action == null) cancellingAutoListen = false
+                else if (click != null && action == null) {
                     sending = false
                     message = "操作目标已改变，请重新核对"
                 }
@@ -476,21 +620,51 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
             }
         } catch (e: CancellationException) {
             ensureActive()
-            if (connection === link) leave("连接已断开，请在电脑上核对任务状态")
+            if (connection === link) leaveAfterFailure("连接已断开，请在电脑上核对任务状态")
         }
         catch (e: Exception) {
-            if (connection === link) leave(e.message?.take(120) ?: "共享连接中断")
+            if (connection === link) {
+                val detail = e.message?.take(120) ?: "共享连接中断"
+                if (e is SkyActionNotice) leave(detail) else leaveAfterFailure(detail)
+            }
         } finally { link?.close() }
+    }
+    fun selectFreefall() {
+        val current = screen ?: return
+        // Recheck live state in case two taps arrive before recomposition.
+        if (showFreefall || current.freefall == null || sending || askingMic || talking || micIntent != SkyMicIntent.Idle) return
+        val cancel = cancelListenOnFreefallSwitch(current.id, current.voice, current.buttons)
+        if (cancel != null) {
+            if (actions.trySend(cancel).isFailure) return
+            cancellingAutoListen = true
+        }
+        switchedToFreefall = true
+        showFreefall = true
+        message = ""
     }
     fun send(op: String) {
         confirm = ""
+        // A button from the previous tab can still be dispatched in this frame.
+        if (cancellingAutoListen || showFreefall != (op == "freefall" || op == "freefallStop")) return
         val current = screen ?: return
+        val text = if (op != "freefall") draft else review?.commandFor(freefallDraft) ?: run {
+            message = "草稿已变化，请重新核对"
+            return
+        }
+        if (op in setOf("draft", "fill", "submit", "freefall") && !validSkyText(text)) {
+            message = "请移除制表符或其他控制字符后再发送"
+            return
+        }
+        if (op == "freefall" && confirmTarget != current.freefall?.token) {
+            message = "Freefall 目标已变化，未发送"
+            return
+        }
         if (op == "submit" && (draft != filledText || confirmTarget != current.target)) {
             message = "内容或目标已改变，未发送"
             return
         }
         if (!sending && op in current.buttons) {
-            sending = actions.trySend(SkyAction(op, current.id, if (op == "retry" || op == "resume") "" else draft, current.targetFor(op))).isSuccess
+            sending = actions.trySend(SkyAction(op, current.id, if (op in setOf("retry", "resume", "freefallStop")) "" else text, current.targetFor(op))).isSuccess
             if (sending) message = "正在等待电脑确认…"
         }
     }
@@ -504,7 +678,7 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
             }
         } else {
             KeepSkyScreenOn()
-            SkyRestoreButton(bubblePosition, talking, talking && live) { minimized = false }
+            SkyRestoreButton(bubblePosition, talking, talking && live, showFreefall) { minimized = false }
         }
         return
     }
@@ -522,8 +696,8 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
         if (view != null) KeepSkyScreenOn()
         Surface(Modifier.fillMaxSize(), color = colors.surface) {
             Column(if (expanded) Modifier.fillMaxSize() else Modifier.safeDrawingPadding().imePadding()) {
-                if (!expanded) SkyHeader(targetName.ifBlank { computer }, view != null, attempt != 0, ::collapseOrClose) {
-                    leave("已断开共享。电脑启用了开麦助手时，会自动停止 Skydive")
+                if (!expanded) SkyHeader(targetName.ifBlank { computer }, view != null, attempt != 0, ::collapseOrClose, showFreefall) {
+                    disconnectShare(background = false)
                 }
                 if (view == null) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 30.dp),
@@ -543,10 +717,13 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                         }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                         if (code.isNotEmpty()) Text(code.chunked(3).joinToString("  "), style = MaterialTheme.typography.displaySmall, color = colors.primary)
                         Text(when {
+                            mac && code.isNotEmpty() -> "请在 Mac 上核对数字，按 Freefall 的当前模式允许本次共享。"
                             code.isNotEmpty() -> skyConsentNote(returningPhone, canRemember)
-                            attempt != 0 && listenOnConnect && viaAccount -> "正在连接已授权的电脑，并尝试开启 Skydive 听音。"
+                            mac -> "请在 Mac 上打开 Freefall，选择演练或后台模式。连接后可输入或听写指令。"
+                            launchMode.freefall -> "连接后打开 Freefall，不会自动开启 Skydive 听音。"
+                            attempt != 0 && launchMode.autoListen -> "正在连接已授权的电脑，并尝试开启 Skydive 听音。"
                             attempt != 0 -> "正在向当前电脑申请共享屏幕。"
-                            else -> if (listenOnConnect && viaAccount) "重连后会尝试开启电脑听音。手机麦克风由你手动开启。"
+                            else -> if (launchMode.autoListen) "重连后会尝试开启电脑听音。手机麦克风由你手动开启。"
                                 else "请保持电脑解锁。共享时手机保持亮屏，麦克风默认关闭。"
                         }, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         if (message.isNotEmpty()) Text(message, color = colors.primary, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
@@ -556,10 +733,10 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                         }
                         if (viaAccount && attempt == 0) Text("账号连接会使用中转流量。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        if (attempt == 0 && !direct) TextButton({ manual = !manual }) {
+                        if (attempt == 0 && !direct && !mac) TextButton({ manual = !manual }) {
                             Text(if (manual) "收起其他连接方式" else "其他连接方式")
                         }
-                        if (attempt == 0 && !direct && manual) {
+                        if (attempt == 0 && !direct && !mac && manual) {
                             Text("仅限同一局域网内的临时直连。不会更换账号或绑定设备。")
                             Button(onClick = {
                                 offer = ""
@@ -573,7 +750,7 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                                 OutlinedButton({ request(offer) }, Modifier.fillMaxWidth(), enabled = offer.isNotBlank()) { Text("申请共享屏幕") }
                             } else TextButton({ enterCode = true }, Modifier.align(Alignment.CenterHorizontally)) { Text("输入直连码") }
                         }
-                        if (manual) Text("语音需要在电脑上允许传音，并将 Skydive 输入设为 CABLE Output。",
+                        if (!mac && manual) Text("语音需要在电脑上允许传音，并将 Skydive 输入设为 CABLE Output。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 } else {
@@ -610,7 +787,7 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                     }
                     Box(previewSize.fillMaxWidth()) {
                         SkyPreview(preview, expanded) { expanded = !expanded }
-                        if (expanded && (panelAction != null || canStart || talking || connecting || voiceFeedback.isNotBlank() || message.isNotEmpty())) {
+                        if (expanded && !showFreefall && (panelAction != null || canStart || talking || connecting || voiceFeedback.isNotBlank() || message.isNotEmpty())) {
                             Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (panelAction == null && voiceFeedback.isNotBlank()) Text(voiceFeedback, Modifier
@@ -640,53 +817,136 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                                     if (details) "收起连接详情" else "连接详情", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
                             }
                         }
+                        val ff = view.freefall?.takeIf { viaAccount }
+                        if (showFreefall && !mac && ff?.mac != true && voiceReady) {
+                            Text("Skydive 仍在听音，手机未向它传音", Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                        // Keep permission and submission feedback visible even when the
+                        // dictation controls extend past the bottom of a short screen.
+                        if (ff != null && (showFreefall || ff.mac) && message.isNotEmpty()) {
+                            Text(message, Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.bodySmall, color = colors.primary)
+                        }
                         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
                             .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (panelAction != null) SkyPanelAction(sending, remaining, Modifier.fillMaxWidth()) { send(panelAction) }
-                            if ((panelAction == null && !keyboard) || talking || connecting)
-                                SkyVoiceDock(canStart, talking || connecting, talking && live, meter, voiceNote, ::toggleVoice,
-                                    Modifier.fillMaxWidth(), retry = reconnecting)
-                            if (panelAction == null && voiceFeedback.isNotBlank()) Text(voiceFeedback, style = MaterialTheme.typography.bodySmall)
-                            if (talking && connection?.recentlySkipped() == true)
-                                Text("网络波动，传音继续", style = MaterialTheme.typography.bodySmall)
-                            val canType = view.buttons.any { it in setOf("draft", "fill", "submit") }
-                            if (canType) {
-                                Surface(shape = skyPanelShape, color = colors.surfaceContainerLow,
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f))) {
-                                    Column(Modifier.fillMaxWidth().padding(6.dp)) {
-                                        TextField(value = draft, onValueChange = { if (it.length <= 1200) draft = it },
-                                            modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 4, enabled = !sending,
-                                            textStyle = MaterialTheme.typography.bodyMedium,
-                                            colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent,
-                                                unfocusedContainerColor = Color.Transparent, disabledContainerColor = Color.Transparent,
-                                                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                                                disabledIndicatorColor = Color.Transparent),
-                                            placeholder = { Text("输入文字…", style = MaterialTheme.typography.bodyMedium) })
-                                        if (draft.isNotEmpty() || "submit" in view.buttons)
-                                            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            if ("draft" in view.buttons) TextButton({ send("draft") }, enabled = !sending && draft.isNotBlank()) {
-                                                Icon(Icons.Default.ContentPaste, null, Modifier.size(16.dp))
-                                                Spacer(Modifier.width(5.dp))
-                                                Text("发到电脑草稿", fontSize = 13.sp)
-                                            }
-                                            Spacer(Modifier.weight(1f))
-                                            if ("fill" in view.buttons) Button({ send("fill") }, enabled = !sending && draft.isNotBlank()) { Text("填入") }
-                                            if ("submit" in view.buttons) Button({ confirmTarget = view.target; confirm = "submit" }, enabled = !sending && draft == filledText) { Text("发送") }
+                            if ((ff != null || showFreefall) && !mac && ff?.mac != true && !talking && !connecting) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    FilterChip(!showFreefall, {
+                                        if (showFreefall) message = ""
+                                        switchedToFreefall = false
+                                        showFreefall = false
+                                    }, { Text("Skydive") }, enabled = !sending && !cancellingAutoListen && ff?.running != true)
+                                    Spacer(Modifier.width(8.dp))
+                                    FilterChip(showFreefall, ::selectFreefall, { Text("Freefall") }, enabled = !sending)
+                                }
+                            }
+                            if (cancellingAutoListen) {
+                                Text("正在取消 Skydive 的听音请求…", style = MaterialTheme.typography.bodySmall)
+                            } else if (ff == null && showFreefall) {
+                                Text("电脑尚未提供 Freefall", style = MaterialTheme.typography.titleMedium)
+                                Text(if (mac) "请检查 Mac 上的 Freefall 连接和本次共享授权。"
+                                    else "请在 Windows 的 khLink 设置中打开「账户与设备 → 远控授权 → Freefall 设置」。授权生效后这里会自动更新。若无此选项，请先更新电脑端。",
+                                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                            } else if (ff != null && (showFreefall || ff.mac)) {
+                                val ownerLink = connection
+                                key(ownerLink, ff.draftOwner) {
+                                    fun keepDraft(value: FreefallDraft, hiding: Boolean) {
+                                        if (ownerLink == null || ownerLink !== connection || sending ||
+                                            screen?.freefall?.acceptsEditFrom(ff) != true) return
+                                        // Allow only the snapshot taken when this visible editor leaves.
+                                        // A late recognition callback must never write to a hidden tab.
+                                        if (hiding != (!showFreefall || minimized || expanded)) return
+                                        freefallDraft = value
+                                        draftCopy = null
+                                        if (confirm == "freefall" && review?.source != value) {
+                                            confirm = ""
+                                            review = null
+                                            message = "草稿已变化，请重新核对"
+                                        } else if (!hiding) message = ""
+                                    }
+                                    FreefallCard(ff, sending, "freefall" in view.buttons, freefallDraft,
+                                        { keepDraft(it, hiding = false) }, { keepDraft(it, hiding = true) }, {
+                                        if (ownerLink == null || ownerLink !== connection || sending || confirm.isNotEmpty() ||
+                                            screen?.freefall?.token != ff.token || it.source != freefallDraft) return@FreefallCard
+                                        confirmTarget = ff.token
+                                        review = it
+                                        confirm = "freefall"
+                                    }, {
+                                        if (ownerLink != null && ownerLink === connection &&
+                                            screen?.freefall?.acceptsStopFrom(ff) == true) send("freefallStop")
+                                    }, connection, dictationSource, onListen = { message = "" },
+                                        recovery = draftCopy, recover = { copy ->
+                                            if (draftCopy === copy && copy.matches(screen?.freefall) && freefallDraft.text.isEmpty())
+                                                keepDraft(copy.draft, hiding = false)
+                                        }) {
+                                        if (!askingMic && connection != null) {
+                                            permissionLink = connection
+                                            freefallPermission = true
+                                            askingMic = true
+                                            microphone.launch(android.Manifest.permission.RECORD_AUDIO)
                                         }
                                     }
                                 }
-                                if ("submit" in view.buttons && draft != filledText)
-                                    Text("文字与电脑输入框不同，请核对后再发送。", style = MaterialTheme.typography.bodySmall)
-                            }
-                            if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall, color = colors.primary)
-                            if ("open" in view.buttons || "stop" in view.buttons) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if ("open" in view.buttons) FilledTonalButton({ confirm = "open" }, enabled = !sending) { Text("打开 Skydive") }
-                                    if ("stop" in view.buttons) OutlinedButton({ send("stop") }, enabled = !sending) { Text("请求停止", color = colors.error) }
+                            } else {
+                                if (panelAction != null) SkyPanelAction(sending, remaining, Modifier.fillMaxWidth()) { send(panelAction) }
+                                if ((panelAction == null && !keyboard) || talking || connecting)
+                                    SkyVoiceDock(canStart, talking || connecting, talking && live, meter, voiceNote, ::toggleVoice,
+                                        Modifier.fillMaxWidth(), retry = reconnecting)
+                                if (panelAction == null && voiceFeedback.isNotBlank()) Text(voiceFeedback, style = MaterialTheme.typography.bodySmall)
+                                if (talking && connection?.recentlySkipped() == true)
+                                    Text("网络波动，传音继续", style = MaterialTheme.typography.bodySmall)
+                                val canType = view.buttons.any { it in setOf("draft", "fill", "submit") }
+                                if (canType) {
+                                    Surface(shape = skyPanelShape, color = colors.surfaceContainerLow,
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f))) {
+                                        Column(Modifier.fillMaxWidth().padding(6.dp)) {
+                                            TextField(value = draft, onValueChange = { value ->
+                                                val updated = skyEditorText(value)
+                                                if (updated == null) message = SKY_TEXT_TOO_LONG
+                                                else {
+                                                    if (message == SKY_TEXT_TOO_LONG) message = ""
+                                                    draft = updated
+                                                }
+                                            },
+                                                modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 4, enabled = !sending,
+                                                textStyle = MaterialTheme.typography.bodyMedium,
+                                                colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent,
+                                                    unfocusedContainerColor = Color.Transparent, disabledContainerColor = Color.Transparent,
+                                                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                                                    disabledIndicatorColor = Color.Transparent),
+                                                placeholder = { Text("输入文字…", style = MaterialTheme.typography.bodyMedium) })
+                                            if (draft.isNotEmpty() || "submit" in view.buttons)
+                                                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                if ("draft" in view.buttons) TextButton({ send("draft") }, enabled = !sending && draft.isNotBlank()) {
+                                                    Icon(Icons.Default.ContentPaste, null, Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("发到电脑草稿", fontSize = 13.sp)
+                                                }
+                                                Spacer(Modifier.weight(1f))
+                                                if ("fill" in view.buttons) Button({ send("fill") }, enabled = !sending && draft.isNotBlank()) { Text("填入") }
+                                                if ("submit" in view.buttons) Button({ confirmTarget = view.target; confirm = "submit" }, enabled = !sending && draft == filledText) { Text("发送") }
+                                            }
+                                        }
+                                    }
+                                    if ("submit" in view.buttons && draft != filledText)
+                                        Text("文字与电脑输入框不同，请核对后再发送。", style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall, color = colors.primary)
+                                if ("open" in view.buttons || "stop" in view.buttons) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if ("open" in view.buttons) FilledTonalButton({ confirm = "open" }, enabled = !sending) { Text("打开 Skydive") }
+                                        if ("stop" in view.buttons) OutlinedButton({ send("stop") }, enabled = !sending) { Text("请求停止", color = colors.error) }
+                                    }
                                 }
                             }
-                            if (!keyboard && details) {
+                            if (!keyboard && details && showFreefall) {
+                                SkyMetrics(viaAccount, view.elapsed, view.seconds)
+                                if (ff != null) Text(if (ff.mac) "画面来自 Mac 上的 Freefall，可能包含整个屏幕。断开共享不会停止已提交的任务。"
+                                    else "Freefall 只操作 Windows 指定的应用。断开共享会请求停止本次启动的客户端。",
+                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            } else if (!keyboard && details) {
                                 SkyMetrics(viaAccount, view.elapsed, view.seconds)
                                 val reference = if (viaAccount) quota?.label(System.currentTimeMillis()) else null
                                 Column(Modifier.padding(horizontal = 5.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -717,11 +977,31 @@ internal fun SkydiveDialog(computer: String, direct: Boolean, connect: () -> Sky
                 }
             }
         }
-        if (confirm.isNotEmpty()) AlertDialog(onDismissRequest = { confirm = "" },
+        val shownAction = confirm
+        if (shownAction.isNotEmpty()) AlertDialog(onDismissRequest = { confirm = "" },
             properties = DialogProperties(securePolicy = skySecurePolicy(allowCapture)),
-            title = { Text(if (confirm == "open") "打开电脑上的 Skydive？" else "发送给 Skydive？") },
-            text = { Text(if (confirm == "open") "可能开始读取屏幕、使用电脑麦克风并消耗额度。断开共享后，已启用开麦助手的电脑会自动停止它。" else draft, Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton({ send(confirm) }, enabled = confirm in screen?.buttons.orEmpty()) { Text("确认") } },
+            title = { Text(when (confirm) {
+                "open" -> "打开电脑上的 Skydive？"
+                "freefall" -> when {
+                    shownReview?.let { it.text != it.source.text } == true ->
+                        if (screen?.freefall?.preview == true) "演练输入选区？" else "仅在 " + screen?.freefall?.app.orEmpty() + " 输入选中文字？"
+                    asLiteral && screen?.freefall?.preview == true -> "演练输入原文？"
+                    asLiteral && screen?.freefall?.mac == true -> "在 Mac 上输入原文？"
+                    asLiteral -> "在 " + screen?.freefall?.app.orEmpty() + " 输入原文？"
+                    screen?.freefall?.question != null -> "将回答交给 Mac 上的 Freefall？"
+                    screen?.freefall?.mac == true -> "交给 Mac 上的 Freefall？"
+                    else -> "交给 Freefall · " + screen?.freefall?.app.orEmpty() + "？"
+                }
+                else -> "发送给 Skydive？"
+            }) },
+            text = { Text(if (confirm == "open") "可能开始读取屏幕、使用电脑麦克风并消耗额度。断开共享后，已启用开麦助手的电脑会自动停止它。" else if (confirm == "freefall")
+                shownReview?.source?.warning.orEmpty().let { if (it.isEmpty()) "" else it + "\n\n" } + shownReview?.text.orEmpty() + "\n\n" +
+                (if (asLiteral) "请先核对光标位置。将使用 Freefall 的 type 命令输入上方文字，不附加回车。\n\n" else "") +
+                screen?.freefall?.confirmation.orEmpty()
+                else draft, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton({
+                if (confirm == shownAction && (shownAction != "freefall" || review === shownReview)) send(shownAction)
+            }, enabled = shownAction in screen?.buttons.orEmpty()) { Text("确认") } },
             dismissButton = { TextButton({ confirm = "" }) { Text("取消") } })
     }
 }

@@ -50,6 +50,8 @@ __pycache__/
 releases/*.dmg
 releases/local-trials/
 releases/screens-*/
+/fengzhu-connect/scripts/khLink-Freefall.exe
+/fengzhu-connect/scripts/khLink-Freefall.LICENSE.txt
 /fengzhu-connect/scripts/khLink-SkydiveMic.exe
 /fengzhu-connect/scripts/khLink-SkydiveShare.dll
 /fengzhu-connect/scripts/khLink-SkydiveShare.dll.sha256

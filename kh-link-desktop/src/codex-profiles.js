@@ -51,7 +51,8 @@
         const quota = profile.record?.usage?.[key];
         if (key === 'fiveHour' && !quota) continue;
         const model = quota ? {...quota, stale: !!profile.record.error} : profile.record?.usage && !profile.record.error ? { unavailable:true } : null;
-        limits.append(root.KhProfiles.quota(model,label,true));
+        const monthly = quota?.windowDurationMins >= 28 * 1440;
+        limits.append(root.KhProfiles.quota(model,monthly ? '本月额度' : label,true));
       }
       if (limits.children.length === 1) limits.classList.add('single-window');
       const footer = el('div','profile-footer'), open = el('button','primary profile-switch codex-open',profile.running ? '切到窗口' : '打开账号');

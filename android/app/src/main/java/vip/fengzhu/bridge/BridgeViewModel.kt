@@ -58,7 +58,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val agentOrder: StateFlow<List<String>> = _agentOrder
     val customThreadOrders: StateFlow<Map<String, CustomThreadOrder>> = repository.customThreadOrders
     val queuedInstructions = repository.queuedInstructions
-    val items = repository.items
+    val openHistory = repository.openHistory
     val historyLoadState = repository.historyLoadState
     val approval = repository.approval
     val statusText = repository.statusText
@@ -388,7 +388,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         if (olderHistoryJob?.isActive == true) return
         val state = historyLoadState.value
         if (state.threadId != threadId || state.loading || (!state.hasMore && state.error == null)) return
-        val before = state.beforeOrder(items.value) ?: return
+        val before = state.beforeOrder(openHistory.value.items) ?: return
         olderHistoryJob = viewModelScope.launch {
             try {
                 repository.loadOlderThread(threadId, before)
@@ -407,6 +407,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }.onFailure { error(it.message ?: "加入待发送失败") }.isSuccess
     val retryingQueuedIds = repository.retryingQueuedIds
     fun removeQueued(threadId: String, instructionId: String) {
+        if (instructionId in _steeringQueuedIds.value) return
         runCatching { repository.removeQueuedInstruction(threadId, instructionId) }
             .onFailure { error(it.message ?: "取消待发送失败") }
     }
@@ -437,7 +438,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         replaceDesktopDraft: Boolean = false,
     ) = viewModelScope.launch {
         runCatching { repository.retryQueuedInstruction(threadId, title, instruction, preferQueue, replaceDesktopDraft) }
-            .onSuccess { sent -> if (sent) onDispatched() }
+            .onSuccess { sent ->
+                if (sent) onDispatched()
+                else if (instruction.id !in repository.retryingQueuedIds.value) showToast("消息状态已变化，请查看最新队列")
+            }
             .onFailure { reportFailure(it, "重新发送失败") }
     }
     private val _steeringQueuedIds = MutableStateFlow<Set<String>>(emptySet())
@@ -550,9 +554,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun openOnDesktop(threadId: String) = runCatching { repository.command("claude.desktop.open", threadId, JSONObject().put("threadId", threadId)) }.onFailure { error(it.message ?: "没能在电脑上打开") }
     fun stop(threadId: String) = runCatching { repository.stop(threadId) }.onFailure { error(it.message ?: "停止失败") }
-    fun compact(threadId: String) = action("thread.compact", threadId)
-    fun fork(threadId: String) = action("thread.fork", threadId)
-    fun rollback(threadId: String) = action("thread.rollback", threadId)
+    fun compact(threadId: String) = runCatching { repository.compact(threadId) }.onFailure { error(it.message ?: "操作失败") }
+    fun fork(threadId: String) = action("thread.fork", threadId).onSuccess { showToast("正在分叉…") }
     fun rename(threadId: String, name: String) = runCatching { repository.command("thread.rename", threadId, JSONObject().put("threadId", threadId).put("name", name)) }.onFailure { error(it.message ?: "重命名失败") }
     fun pin(threadId: String, pinned: Boolean) = runCatching { repository.command("thread.pin", threadId, JSONObject().put("threadId", threadId).put("pinned", pinned)) }.onFailure { error(it.message ?: if (pinned) "置顶失败" else "取消置顶失败") }
     fun reorderPinnedThreads(connectorId: String?, tab: String, move: PinReorderMove) =
@@ -661,13 +664,15 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             val cached = withContext(Dispatchers.IO) { repository.cachedComputerFile(path, threadId) }
             if (generation != computerFileGeneration) return@launch
             // A copy fetched before an agent edited the file is fetched again.
-            val current = cached?.let { repository.currentCachedComputerFile(path, threadId) }
+            var gone = false
+            val current = cached?.let { repository.currentCachedComputerFile(path, threadId) { gone = true } }
             if (generation != computerFileGeneration) return@launch
             if (cached != null && current == null) {
                 openComputerFile(path, threadId, force = true)
             } else if (current != null) {
                 _computerFile.value = null
                 _computerFileView.value = ComputerFileView(path, current, threadId)
+                if (gone) android.widget.Toast.makeText(getApplication<Application>(), "电脑上已经没有这个文件，打开的是手机里存的旧副本", android.widget.Toast.LENGTH_LONG).show()
             } else {
                 val legacy = withContext(Dispatchers.IO) { repository.legacyComputerFile(path) }
                 if (generation != computerFileGeneration) return@launch
@@ -1118,18 +1123,18 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun downloadUpdate(update: UpdateInfo) {
         if (updateJob?.isActive == true) return
         // Already downloaded in the background: install it.
-        if (repository.updateReadyFor(update)) { repository.installDownloadedUpdate(); return }
+        if (repository.updateReadyFor(update)) { installDownloadedUpdate(update); return }
         // Being downloaded in the background: show it and install when done.
         if (repository.promoteBackgroundDownload(update)) {
             updateJob = viewModelScope.launch {
                 val end = repository.updateDownload.first { state -> state !is UpdateDownloadState.Downloading }
-                if (end is UpdateDownloadState.Ready && end.versionName == update.versionName) repository.installDownloadedUpdate()
+                if (end is UpdateDownloadState.Ready) repository.installDownloadedUpdate(update)
             }
             return
         }
         updateJob = viewModelScope.launch {
             runCatching { repository.downloadUpdate(update) }
-                .onSuccess { repository.installDownloadedUpdate() }
+                .onSuccess { repository.installDownloadedUpdate(update) }
         }
     }
     fun cancelUpdateDownload() {
@@ -1137,7 +1142,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         updateJob = null
         repository.resetUpdateDownload()
     }
-    fun installDownloadedUpdate() = repository.installDownloadedUpdate()
+    fun installDownloadedUpdate(update: UpdateInfo) {
+        if (updateJob?.isActive == true) return
+        updateJob = viewModelScope.launch { repository.installDownloadedUpdate(update) }
+    }
     fun checkForUpdate(manual: Boolean = false) = viewModelScope.launch {
         runCatching { repository.checkForUpdate(manual = manual) }
             .onSuccess { if (manual && it == null) repository.showToast("当前已是最新版") }

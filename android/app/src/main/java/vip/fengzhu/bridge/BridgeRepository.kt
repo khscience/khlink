@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -281,7 +282,7 @@ class BridgeRepository(private val context: Context) {
                 else {
                     updateDownloadGeneration++
                     quietDownloadGeneration = -1L
-                    backgroundDownloadVersion = -1
+                    backgroundDownloadUpdate = null
                     updateDownloadCall.also { updateDownloadCall = null }
                 }
             }
@@ -295,13 +296,19 @@ class BridgeRepository(private val context: Context) {
      */
     fun restoreDownloadedUpdate(update: UpdateInfo): Boolean {
         val target = File(File(context.cacheDir, "updates"), "fengzhu-codex-${update.versionCode}.apk")
+        val generation = synchronized(updateDownloadLock) {
+            if (_updateDownload.value is UpdateDownloadState.Downloading || quietDownloadGeneration == updateDownloadGeneration) return false
+            if (_updateDownload.value is UpdateDownloadState.Ready) return updateReadyFor(update)
+            updateDownloadGeneration
+        }
         if (!target.isFile) return false
-        if (!fileSha256(target).equals(update.sha256, ignoreCase = true)) { target.delete(); return false }
+        val verified = runCatching { fileSha256(target).equals(update.sha256, ignoreCase = true) }.getOrDefault(false)
         synchronized(updateDownloadLock) {
-            // Never over a download in progress: it owns the state.
-            if (_updateDownload.value is UpdateDownloadState.Downloading) return false
+            // Hashing is off-lock. A new download or another restore may now own the file.
+            if (generation != updateDownloadGeneration || _updateDownload.value is UpdateDownloadState.Ready) return updateReadyFor(update)
+            if (!verified) { target.delete(); return false }
             downloadedUpdate = target
-            _updateDownload.value = UpdateDownloadState.Ready(update.versionName)
+            _updateDownload.value = UpdateDownloadState.Ready(update)
         }
         return true
     }
@@ -613,7 +620,11 @@ class BridgeRepository(private val context: Context) {
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
     @Volatile private var socket: WebSocket? = null
-    private val accountSky = AccountSkydive()
+    private val accountSky = AccountSkydive {
+        // A dedicated relay worker can be delivering previews while the
+        // main connector is busy. These results return before the file handler.
+        if (connectorHeartbeatAt > 0L) connectorHeartbeatAt = System.currentTimeMillis()
+    }
     private var reconnect = true
     @Volatile private var relayConnected = false
     private val connectInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -636,6 +647,9 @@ class BridgeRepository(private val context: Context) {
     )
     private val pendingActions = java.util.concurrent.ConcurrentHashMap<String, PendingAction>()
     private val pendingInstructionRetries = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // Held under sessionSnapshotGuard. Presence remains live during replay,
+    // but must not resend a command ahead of its buffered receipt.
+    private var retryAfterReplay: MutableSet<String?>? = null
     private val pendingInstructionRetryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val pendingInstructionTimeouts = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val pendingRequests = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
@@ -771,8 +785,16 @@ class BridgeRepository(private val context: Context) {
     val queuedInstructions: StateFlow<Map<String, List<QueuedInstruction>>> = _queuedInstructions
     private val _retryingQueuedIds = MutableStateFlow<Set<String>>(emptySet())
     val retryingQueuedIds: StateFlow<Set<String>> = _retryingQueuedIds
-    private val _items = MutableStateFlow<List<HistoryItem>>(emptyList())
-    val items: StateFlow<List<HistoryItem>> = _items
+    // The rows and the conversation they belong to change together: while one
+    // conversation replaces another, both of their screens are composed, and
+    // neither may show (or fetch pictures for) the other's rows.
+    private val _openHistory = MutableStateFlow(OpenHistory())
+    val openHistory: StateFlow<OpenHistory> = _openHistory
+    private val _items = object {
+        var value: List<HistoryItem>
+            get() = _openHistory.value.items
+            set(items) { _openHistory.value = OpenHistory(activeThreadId, items) }
+    }
     private val _historyLoadState = MutableStateFlow(HistoryLoadState())
     val historyLoadState: StateFlow<HistoryLoadState> = _historyLoadState
     private val _approval = MutableStateFlow<ApprovalRequest?>(null)
@@ -780,10 +802,13 @@ class BridgeRepository(private val context: Context) {
     private val _statusText = MutableStateFlow(if (configured()) "正在连接电脑" else "电脑离线")
     val statusText: StateFlow<String> = _statusText
     private val _capabilities = MutableStateFlow(
-        crypto.quotaSnapshot()?.current(System.currentTimeMillis())?.let { cached ->
+        crypto.quotaSnapshot()?.let { (long, short) ->
+            val cached = long?.current(System.currentTimeMillis())
             CapabilityState(
-                weeklyRemainingPercent = cached.remainingPercent,
-                weeklyResetAt = cached.resetAt,
+                weeklyRemainingPercent = cached?.remainingPercent,
+                weeklyResetAt = cached?.resetAt,
+                quotaWindowMins = cached?.windowMins ?: 0,
+                quotaShort = short?.current(System.currentTimeMillis()),
                 quotaState = "cached",
             )
         } ?: CapabilityState()
@@ -814,6 +839,7 @@ class BridgeRepository(private val context: Context) {
     private val _computerScreens = MutableStateFlow<Map<String, ComputerScreenState>>(emptyMap())
     val computerScreens: StateFlow<Map<String, ComputerScreenState>> = _computerScreens
     private val computerScreenLock = Any()
+    private val computerScreenOrder = ComputerScreenOrder()
     private val computerScreenNames = mutableMapOf<String, String>()
 
     fun setComputerKeepAwake(enabled: Boolean) {
@@ -843,11 +869,17 @@ class BridgeRepository(private val context: Context) {
             ?: payload.optString("connectorId").takeIf { it.isNotBlank() && it != "null" } ?: return
         val state = parseComputerScreen(payload.optJSONObject("screen")) ?: return
         synchronized(computerScreenLock) {
+            if (!computerScreenOrder.accept(source, payload.optLong("sentAt"), android.os.SystemClock.elapsedRealtime())) return
             val name = payload.optString("deviceName").takeIf { it.isNotBlank() && it != "null" }
                 ?: _devices.value.firstOrNull { it.id == source }?.name
             if (!name.isNullOrBlank()) computerScreenNames[source] = name
-            _computerScreens.value = _computerScreens.value + (source to state)
-            notifyComputerScreen(source, state)
+            val previous = _computerScreens.value[source]
+            if (previous != state) _computerScreens.value = _computerScreens.value + (source to state)
+            // Repeat locked samples can retry a previously denied notification.
+            // Don't cancel an already cleared notification on every slim beat.
+            if (state.locked != false || previous?.locked != false || payload.has("agents")) {
+                notifyComputerScreen(source, state)
+            }
         }
     }
     private fun parseClaudeUsage(value: JSONObject?) {
@@ -1047,8 +1079,10 @@ class BridgeRepository(private val context: Context) {
     var notificationSink: ((String, String, Boolean) -> Unit)? = null
     var computerLockNotificationSink: ((String, String, Boolean) -> Unit)? = null
         set(value) {
-            field = value
-            if (value != null) _computerScreens.value.forEach { (source, state) -> notifyComputerScreen(source, state) }
+            synchronized(computerScreenLock) {
+                field = value
+                if (value != null) _computerScreens.value.forEach { (source, state) -> notifyComputerScreen(source, state) }
+            }
         }
     // A question Codex just asked without stopping, offered on the phone right away.
     private val _codexQuestionStates = MutableStateFlow<Map<String, CodexQuestionState>>(emptyMap())
@@ -1195,7 +1229,8 @@ class BridgeRepository(private val context: Context) {
     private fun persistPendingAction(id: String, pending: PendingAction) {
         if (!isDurableInstructionAction(pending.action) || !configured()) return
         runCatching {
-            val encrypted = crypto.encrypt("outbound.command", pending.threadId, id, JSONObject(pending.args.toString()))
+            val encrypted = crypto.encrypt("outbound.command", pending.threadId, id,
+                pendingInstructionPayload(pending.args, pending.targetConnector))
             runBlocking(Dispatchers.IO) {
                 database.cache().putPendingCommand(
                     PendingCommandEntry(id, pending.action, pending.threadId, encrypted.first, encrypted.second, pending.createdAt),
@@ -1218,7 +1253,7 @@ class BridgeRepository(private val context: Context) {
                 // cache. Skip them individually, so they cannot be retried or
                 // prevent this account's later rows from being restored.
                 val args = runCatching { crypto.decrypt("outbound.command", row.threadId, row.id, row.nonce, row.ciphertext) }.getOrNull() ?: return@forEach
-                val pending = PendingAction(row.action, row.threadId, args, row.createdAt)
+                val pending = PendingAction(row.action, row.threadId, args, row.createdAt, takePendingInstructionTarget(args))
                 val threadId = row.threadId ?: args.optString("threadId").takeIf { it.isNotBlank() }
                 sessionSnapshotGuard.publish(sessionTicket) {
                     if (threadId != null) {
@@ -1226,11 +1261,10 @@ class BridgeRepository(private val context: Context) {
                         val attachments = queuedAttachments(args.optJSONArray("attachments"), local = true)
                         upsertOptimisticFollowup(
                             threadId,
-                            QueuedInstruction(row.id, text.ifBlank { "图片附件" }, row.createdAt, if (row.action == "followup.enqueue") "pending" else "sending", attachments = attachments, blocking = row.action == "followup.enqueue", historyAfterOrder = if (args.has("historyAfterOrder")) args.optLong("historyAfterOrder") else null, queueRequested = row.action == "followup.enqueue"),
+                            QueuedInstruction(row.id, text.ifBlank { "图片附件" }, row.createdAt, if (row.action == "followup.enqueue") "pending" else "sending", attachments = attachments, blocking = row.action == "followup.enqueue", historyAfterOrder = if (args.has("historyAfterOrder")) args.optLong("historyAfterOrder") else null, queueRequested = row.action == "followup.enqueue", awaitingEnqueueAck = row.action == "followup.enqueue"),
                         )
                     }
-                    pendingActions.putIfAbsent(row.id, pending)
-                    pendingInstructionRetries += row.id
+                    if (pendingActions.putIfAbsent(row.id, pending) == null) pendingInstructionRetries += row.id
                 }
             }
         }.onFailure { Log.w(LOG_TAG, "pending command restore failed", it) }
@@ -1239,7 +1273,7 @@ class BridgeRepository(private val context: Context) {
     fun configured(): Boolean = sessionConfigured(crypto.protocolVersion(), crypto.accountKey() != null, crypto.directMode(), crypto.refresh() != null, crypto.accountId())
     fun directMode(): Boolean = crypto.directMode()
     @Volatile private var directPeer: DirectTransport? = null
-    @Volatile private var skyNonce: String? = null
+    @Volatile private var directSky: DirectSkydive? = null
 
     internal fun temporarySkydive(payload: String): SkydiveLink =
         TemporarySkydive(context.applicationContext, crypto, payload).link()
@@ -1253,9 +1287,9 @@ class BridgeRepository(private val context: Context) {
         val phone = crypto.deviceId()
         check(!usingV2() || _account.value?.canWrite == true) { readOnlyReason() }
         return accountSky.link(target, phone, current = {
-            !directMode() && socket === bound && relayConnected && skydiveTarget() == target &&
+            !directMode() && socket === bound && relayConnected &&
                 (!usingV2() || _account.value?.canWrite == true)
-        }) { request ->
+        }, selected = { skydiveTarget() == target }) { request ->
             sendFrame("file.command", null, request, target, bound)
         }
     }
@@ -1263,21 +1297,9 @@ class BridgeRepository(private val context: Context) {
     internal fun skydiveLink(): SkydiveLink {
         val peer = directPeer
         check(directMode() && peer != null) { "请先通过二维码直连 Windows 电脑" }
-        val nonce = checkNotNull(skyNonce) { "这台电脑未提供 Skydive 直连预览，请检查连接器版本" }
-        return SkydiveLink { payload ->
-            // Pin to the authenticated channel, never fall back to the account socket.
-            val id = UUID.randomUUID().toString()
-            val kind = "direct.skydive"
-            val request = CompletableDeferred<JSONObject>()
-            directReads[id] = request
-            try {
-                check(directPeer === peer && skyNonce == nonce && directMode()) { "直连已切换" }
-                val encrypted = crypto.encrypt(kind, null, id, payload.put("nonce", nonce).put("requestId", id))
-                val raw = JSONObject().put("id", id).put("kind", kind)
-                    .put("nonce", encrypted.first).put("ciphertext", encrypted.second).toString()
-                check(peer.send(raw)) { "直连已断开" }
-                request.await()
-            } finally { directReads.remove(id) }
+        val channel = checkNotNull(directSky) { "这台电脑未提供 Skydive 直连预览，请检查连接器版本" }
+        return channel.link(peer, directReads, crypto::encrypt) {
+            directPeer === peer && directSky === channel && directMode()
         }
     }
     @Volatile private var directPairing = false
@@ -1336,7 +1358,9 @@ class BridgeRepository(private val context: Context) {
     private fun fromOtherConnector(frame: JSONObject): Boolean {
         val source = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" } ?: return false
         val selected = _selectedConnectorId.value?.takeIf { it.isNotBlank() } ?: return false
-        return source != selected && _devices.value.any { it.id == source && it.type.equals("connector", true) }
+        // The account device list is populated after reconnect replay. An
+        // explicit source on a connector event is already sufficient here.
+        return source != selected
     }
     fun selectConnector(deviceId: String) {
         if (deviceId.isBlank()) return
@@ -1427,6 +1451,21 @@ class BridgeRepository(private val context: Context) {
         if (remembered != current) selectConnector(remembered)
     }
     fun clearCreatedThreadId() { _createdThreadId.value = null }
+
+    /** The computer made the copy: open it as a new conversation, as soon as its row is here. */
+    private fun openForkedThread(id: String?) {
+        if (id == null) { showToast("已分叉，新对话会出现在列表里"); return }
+        showToast("已分叉，正在打开新对话")
+        scope.launch {
+            // An older connector lists the copy at its next look, some seconds later.
+            for (attempt in 0 until 10) {
+                runCatching { refreshThreads() }
+                if (_threads.value.any { it.id == id }) { _createdThreadId.value = id; return@launch }
+                delay(1_500)
+            }
+            showToast("新对话还没同步过来，稍后在列表里查看")
+        }
+    }
 
     private suspend fun restoreCachedThreads() {
         val sessionTicket = sessionSnapshotGuard.capture()
@@ -1528,7 +1567,7 @@ class BridgeRepository(private val context: Context) {
             )
         }.onFailure { Log.w(LOG_TAG, "Claude workspace trust cancellation could not reach connector", it) }
         _claudeWorkspaceTrust.value = null
-        _message.value = "已取消 Claude 工作区信任，新任务没有发送"
+        showToast("已取消 Claude 工作区信任，新任务没有发送")
     }
 
     /** Demo build only: show the made-up sessions as an online computer, offline. */
@@ -1846,7 +1885,7 @@ class BridgeRepository(private val context: Context) {
      * key and keep the cached view.
      */
     private suspend fun joinDirect(offer: JSONObject, key: ByteArray, resumed: Boolean, via: DirectVia = DirectVia.WebRtc) {
-        skyNonce = null
+        directSky = null
         if (resumed) offer.put("key", CryptoStore.b64(key))
         directPairing = true
         val pcId = offer.getString("pcId"); val pcName = offer.optString("pcName", "电脑")
@@ -1870,7 +1909,9 @@ class BridgeRepository(private val context: Context) {
                     check(kind == "direct.welcome") { "直连握手顺序错误" }
                     val value = crypto.decryptWithKey(key, kind, null, frame.getString("id"), frame.getString("nonce"), frame.getString("ciphertext"))
                     check(value.getString("pcId") == pcId) { "电脑身份与连接码不匹配" }
-                    skyNonce = value.optString("skyNonce").takeIf { it.isNotBlank() }
+                    directSky = value.optString("skyNonce").takeIf { it.isNotBlank() }?.let {
+                        DirectSkydive(it, value.opt("skyCancelOpening") == true)
+                    }
                     if (!resumed) {
                         val transitionGeneration = accountCleanup.nextGeneration()
                         resetSessionView()
@@ -1909,11 +1950,7 @@ class BridgeRepository(private val context: Context) {
                     welcome.complete(Unit)
                 } else if (kind == "direct.response") {
                     val value = crypto.decrypt(kind, null, frame.getString("id"), frame.getString("nonce"), frame.getString("ciphertext"))
-                    val result = value.optJSONObject("result")
-                    unpackSkyImage(result, frame, crypto::decryptBlob)
-                    val request = directReads.remove(value.getString("requestId"))
-                    if (value.optBoolean("ok")) request?.complete(value.getJSONObject("result"))
-                    else request?.completeExceptionally(IllegalStateException(value.optString("error", "直连读取失败")))
+                    completeDirectReply(directReads, value, frame, "直连读取失败", crypto::decryptBlob)
                 } else if (kind != "direct.pong") handleFrameSafely(raw, "direct")
             }.onFailure { error -> welcome.completeExceptionally(error); directFailed(error.message ?: "直连数据验证失败") }
         }
@@ -2215,7 +2252,7 @@ class BridgeRepository(private val context: Context) {
     private fun stopBackgroundDownload(versionCode: Int) {
         cancelledBackgroundVersions += versionCode
         val call = synchronized(updateDownloadLock) {
-            if (quietDownloadGeneration != updateDownloadGeneration || backgroundDownloadVersion > versionCode) return
+            if (quietDownloadGeneration != updateDownloadGeneration || (backgroundDownloadUpdate?.versionCode ?: -1) > versionCode) return
             updateDownloadGeneration++
             quietDownloadGeneration = -1L
             updateDownloadCall.also { updateDownloadCall = null }
@@ -2241,7 +2278,7 @@ class BridgeRepository(private val context: Context) {
     // ready: progress, failure and cancellation stay out of the update dialog,
     // which would otherwise turn into an undismissable "downloading" modal.
     private var quietDownloadGeneration = -1L
-    @Volatile private var backgroundDownloadVersion = -1
+    private var backgroundDownloadUpdate: UpdateInfo? = null
     private val backgroundUpdateMutex = Mutex()
     private fun publishUpdateDownload(generation: Long, state: UpdateDownloadState): Boolean = synchronized(updateDownloadLock) {
         if (generation != updateDownloadGeneration) false
@@ -2264,15 +2301,16 @@ class BridgeRepository(private val context: Context) {
     private val backgroundFailedAt = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     /** The package of [update] is downloaded, checked and ready to install. */
-    fun updateReadyFor(update: UpdateInfo): Boolean =
-        (_updateDownload.value as? UpdateDownloadState.Ready)?.versionName == update.versionName && downloadedUpdate?.isFile == true
+    fun updateReadyFor(update: UpdateInfo): Boolean = synchronized(updateDownloadLock) {
+        (_updateDownload.value as? UpdateDownloadState.Ready)?.update?.samePackageAs(update) == true && downloadedUpdate?.isFile == true
+    }
 
     /**
      * A background download of this version is running: show it from here on
      * (the user tapped download) instead of starting again from zero.
      */
     fun promoteBackgroundDownload(update: UpdateInfo): Boolean = synchronized(updateDownloadLock) {
-        if (quietDownloadGeneration != updateDownloadGeneration || backgroundDownloadVersion != update.versionCode) return@synchronized false
+        if (quietDownloadGeneration != updateDownloadGeneration || backgroundDownloadUpdate?.samePackageAs(update) != true) return@synchronized false
         quietDownloadGeneration = -1L
         _updateDownload.value = UpdateDownloadState.Downloading(0, 0, "", connecting = true)
         true
@@ -2318,8 +2356,6 @@ class BridgeRepository(private val context: Context) {
             } catch (error: Exception) {
                 Log.w(LOG_TAG, "background update download failed: ${error.message}")
                 false
-            } finally {
-                backgroundDownloadVersion = -1
             }
         }
     }
@@ -2461,22 +2497,19 @@ class BridgeRepository(private val context: Context) {
         // manual check, or report that visible prompt as a new automatic alert.
         // A lagging mirror's older manifest, while a newer package is already
         // downloaded: keep that package and its prompt, and change nothing.
-        val downloadedCode = synchronized(updateDownloadLock) {
-            downloadedUpdate?.name?.let { Regex("""fengzhu-codex-(\d+)\.apk""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: -1
-        }
-        if (offered != null && downloadedCode > offered.versionCode) return@withContext null
         if (offered != null) {
-            // A package of an older version must not be installed under this one's name.
             synchronized(updateDownloadLock) {
                 val ready = _updateDownload.value as? UpdateDownloadState.Ready
-                // Older only: a lagging mirror must not throw away a newer package.
-                val readyCode = downloadedUpdate?.name?.let { Regex("""fengzhu-codex-(\d+)\.apk""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: -1
-                if (ready != null && ready.versionName != offered.versionName && readyCode < offered.versionCode) {
-                    downloadedUpdate?.delete(); downloadedUpdate = null
-                    _updateDownload.value = UpdateDownloadState.Idle
+                if (ready != null) {
+                    if (ready.update.versionCode > offered.versionCode) return@withContext null
+                    if (!ready.update.samePackageAs(offered) || downloadedUpdate?.isFile != true) {
+                        downloadedUpdate?.delete()
+                        downloadedUpdate = null
+                        _updateDownload.value = UpdateDownloadState.Idle
+                    }
                 }
             }
-            if (_updateDownload.value !is UpdateDownloadState.Ready) restoreDownloadedUpdate(offered)
+            if (!updateReadyFor(offered)) restoreDownloadedUpdate(offered)
             if (shouldPromptUpdateImmediately(_autoDownloadUpdates.value, manual, updateReadyFor(offered))) {
                 _updateAvailable.value = offered
             } else if (_updateDownload.value !is UpdateDownloadState.Downloading &&
@@ -2512,11 +2545,14 @@ class BridgeRepository(private val context: Context) {
         val temporary = File(directory, "$name.${UUID.randomUUID()}.part")
         val target = File(directory, name)
         val (generation, previousCall) = synchronized(updateDownloadLock) {
+            // A delayed check must not evict a newer package or join a different build.
+            val ready = _updateDownload.value as? UpdateDownloadState.Ready
+            if (ready != null && ready.update.versionCode > update.versionCode) throw CancellationException("已下载更高版本")
             // The user's own download (shown) is never replaced by a background one.
             if (quiet && _updateDownload.value is UpdateDownloadState.Downloading) throw CancellationException("用户正在下载")
             updateDownloadGeneration++
             quietDownloadGeneration = if (quiet) updateDownloadGeneration else -1L
-            backgroundDownloadVersion = if (quiet) update.versionCode else -1
+            backgroundDownloadUpdate = if (quiet) update else null
             val previous = updateDownloadGeneration to updateDownloadCall
             updateDownloadCall = null
             downloadedUpdate?.delete()
@@ -2562,7 +2598,7 @@ class BridgeRepository(private val context: Context) {
                 if (generation != updateDownloadGeneration) throw CancellationException("下载已取消")
                 check(temporary.renameTo(target)) { "无法保存更新包" }
                 downloadedUpdate = target
-                _updateDownload.value = UpdateDownloadState.Ready(update.versionName)
+                _updateDownload.value = UpdateDownloadState.Ready(update)
                 // Under the same lock: a tap on download now installs, never joins it.
                 if (quietDownloadGeneration == generation) quietDownloadGeneration = -1L
             }
@@ -2579,7 +2615,7 @@ class BridgeRepository(private val context: Context) {
             // Ended: a tap on download now starts or installs, never joins it.
             synchronized(updateDownloadLock) {
                 if (quietDownloadGeneration == generation) quietDownloadGeneration = -1L
-                if (quiet && generation == updateDownloadGeneration) backgroundDownloadVersion = -1
+                if (quiet && generation == updateDownloadGeneration) backgroundDownloadUpdate = null
             }
         }
     }
@@ -2673,12 +2709,33 @@ class BridgeRepository(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun installDownloadedUpdate(): Boolean {
-        val file = downloadedUpdate?.takeIf { it.isFile }
-        if (file == null) {
-            _updateDownload.value = UpdateDownloadState.Failed("更新包不存在，请重新下载")
-            return false
+    suspend fun installDownloadedUpdate(update: UpdateInfo): Boolean {
+        val (file, generation) = synchronized(updateDownloadLock) {
+            val ready = _updateDownload.value as? UpdateDownloadState.Ready
+            val target = downloadedUpdate
+            if (ready == null || !ready.update.samePackageAs(update) || target == null) {
+                showToast("更新包已变化，请重新检查更新")
+                return false
+            }
+            target to updateDownloadGeneration
         }
+        val verified = withContext(Dispatchers.IO) {
+            runCatching { fileSha256(file).equals(update.sha256, ignoreCase = true) }.getOrDefault(false)
+        }
+        return synchronized(updateDownloadLock) {
+            if (generation != updateDownloadGeneration || downloadedUpdate != file ||
+                (_updateDownload.value as? UpdateDownloadState.Ready)?.update?.samePackageAs(update) != true) return false
+            if (!verified) {
+                file.delete()
+                downloadedUpdate = null
+                _updateDownload.value = UpdateDownloadState.Failed("更新包校验失败，请重新下载")
+                return false
+            }
+            openUpdateInstaller(file)
+        }
+    }
+
+    private fun openUpdateInstaller(file: File): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
             runCatching {
                 context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
@@ -3460,7 +3517,12 @@ class BridgeRepository(private val context: Context) {
         val requestId = UUID.randomUUID().toString()
         // Freeze the destination so a late reply from an old computer cannot
         // replace the model list after the user switches computers.
-        val target = if (action in setOf("backends.capabilities", "screen.keepAwake")) targetConnectorForThread(threadId) else null
+        val target = when (action) {
+            "followup.cancel" -> pendingActions[args.optString("id")]?.takeIf { it.threadId == threadId }?.targetConnector
+                ?: targetConnectorForThread(threadId)
+            "backends.capabilities", "screen.keepAwake" -> targetConnectorForThread(threadId)
+            else -> null
+        }
         sendCommand(requestId, action, threadId, args, targetConnector = target)
         return requestId
     }
@@ -3544,6 +3606,7 @@ class BridgeRepository(private val context: Context) {
         attachments: List<AttachmentUpload>,
         state: String,
         replaceDesktopDraft: Boolean = false,
+        targetConnector: String? = targetConnectorForThread(threadId),
     ) {
         // Persist the local row before sending the frame. A fast connector
         // response can otherwise arrive before the optimistic row exists,
@@ -3557,24 +3620,22 @@ class BridgeRepository(private val context: Context) {
         val boundary = if (activeThreadId == threadId) queuedInstructionHistoryBoundary(
             threadId, _items.value, _historyLoadState.value, syncing = threadId in _historySyncing.value,
         ) else null
-        upsertOptimisticFollowup(threadId, QueuedInstruction(requestId, value.ifBlank { "图片附件" }, System.currentTimeMillis(), state, attachments = attachmentsPreview, blocking = state != "sending", historyAfterOrder = boundary, queueRequested = action == "followup.enqueue", sentAt = System.currentTimeMillis()))
+        upsertOptimisticFollowup(threadId, QueuedInstruction(requestId, value.ifBlank { "图片附件" }, System.currentTimeMillis(), state, attachments = attachmentsPreview, blocking = state != "sending", historyAfterOrder = boundary, queueRequested = action == "followup.enqueue", sentAt = System.currentTimeMillis(), awaitingEnqueueAck = action == "followup.enqueue"))
         if (state == "sending") markTurnStarted(threadId, System.currentTimeMillis())
         val args = JSONObject().put("threadId", threadId).put("title", title).put("text", value).put("attachments", attachmentJson(attachments))
         if (boundary != null) args.put("historyAfterOrder", boundary)
         // The user chose to clear the draft left in the Claude desktop composer.
         if (replaceDesktopDraft) args.put("replaceDesktopDraft", true)
         try {
-            sendCommand(requestId, action, threadId, args)
-            if (state == "sending") {
-                scheduleInstructionAckTimeout(requestId, threadId)
-            }
+            sendCommand(requestId, action, threadId, args, targetConnector)
+            scheduleInstructionAckTimeout(requestId, threadId)
         } catch (error: Exception) {
             if (isTransientTransportError(error)) {
                 // Keep the optimistic row and pending action alive while the
                 // websocket reconnects. A temporary transport gap should not
                 // force the user to retype the message.
                 pendingInstructionRetries += requestId
-                _message.value = "电脑连接恢复后将自动重试发送"
+                showToast("电脑连接恢复后将自动重试发送")
             } else {
                 pendingInstructionRetries.remove(requestId)
                 pendingActions.remove(requestId)
@@ -3597,6 +3658,8 @@ class BridgeRepository(private val context: Context) {
         val namespace = "${crypto.server()}|${crypto.accountId() ?: "v1"}|${connector.orEmpty()}|$threadId"
         return MessageDigest.getInstance("SHA-256").digest(namespace.toByteArray()).joinToString("") { "%02x".format(it) }
     }
+
+    private fun turnStopKey(cacheKey: String) = "turn-stop:$cacheKey"
 
     private fun completionTimeKey(threadId: String) = "completion-sort:${usageCacheKey(threadId)}"
 
@@ -3795,42 +3858,53 @@ class BridgeRepository(private val context: Context) {
                 _agentUsage.update { if (it?.requestKey == requestKey) it.copy(loading = false, reason = "电脑未连接，暂时无法读取用量") else it }
                 return@launch
             }
-            val refreshError = runCatching { refreshThreads(full = true) }.exceptionOrNull()
-            if (!sessionSnapshotGuard.isCurrent(ticket)) return@launch
-            val computers = _devices.value.count { !it.revoked && it.type.equals("connector", true) }
-            val threads = agentUsageThreads(_threads.value, backend, connector, computers, _phoneArchivedIds.value, _archivingIds.value)
-            _agentUsage.update { if (it?.requestKey == requestKey) it.copy(threads = threads,
-                reason = if (refreshError != null) "对话列表暂未更新，以下为已同步的记录" else null) else it }
+            fun listed(): List<ThreadSummary> {
+                val computers = _devices.value.count { !it.revoked && it.type.equals("connector", true) }
+                return agentUsageThreads(_threads.value, backend, connector, computers, _phoneArchivedIds.value, _archivingIds.value)
+            }
             val gate = kotlinx.coroutines.sync.Semaphore(2)
-            kotlinx.coroutines.coroutineScope {
-                threads.map { thread -> async {
-                    gate.withPermit {
-                        if (_agentUsage.value?.requestKey != requestKey) return@withPermit
-                        val live = _threads.value.firstOrNull { it.id == thread.id && it.connectorId == thread.connectorId }
-                        if (live == null || agentUsageIsArchived(live, _phoneArchivedIds.value, _archivingIds.value)) return@withPermit
-                        val args = JSONObject().put("threadId", thread.id).put("periods", JSONObject()
-                            .put("todayFrom", today).put("monthFrom", month).put("requestKey", requestKey))
-                        try {
-                            val response = requestCommand("thread.usage.read", thread.id, args, 25_000, connector)
-                            val value = commandResult(response)
-                            // An old connector ignores periods and cannot deliver this statistic.
-                            if (value.optString("requestKey") != requestKey) {
-                                setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "请更新这台电脑的连接器"))
-                            } else {
-                                applyAgentUsage(thread.id, value)
-                                if (value.optString("status") == "scanning") {
-                                    val finished = withTimeoutOrNull(180_000) {
-                                        _agentUsage.first { state -> state?.requestKey != requestKey || state.entries[thread.id]?.status != "scanning" }
-                                    }
-                                    if (finished == null) setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "读取用量超时，请稍后重试"))
+            suspend fun read(thread: ThreadSummary) {
+                gate.withPermit {
+                    if (_agentUsage.value?.requestKey != requestKey) return@withPermit
+                    val live = _threads.value.firstOrNull { it.id == thread.id && it.connectorId == thread.connectorId }
+                    if (live == null || agentUsageIsArchived(live, _phoneArchivedIds.value, _archivingIds.value)) return@withPermit
+                    val args = JSONObject().put("threadId", thread.id).put("periods", JSONObject()
+                        .put("todayFrom", today).put("monthFrom", month).put("requestKey", requestKey))
+                    try {
+                        val response = requestCommand("thread.usage.read", thread.id, args, 25_000, connector)
+                        val value = commandResult(response)
+                        // An old connector ignores periods and cannot deliver this statistic.
+                        if (value.optString("requestKey") != requestKey) {
+                            setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "请更新这台电脑的连接器"))
+                        } else {
+                            applyAgentUsage(thread.id, value)
+                            if (value.optString("status") == "scanning") {
+                                val finished = withTimeoutOrNull(180_000) {
+                                    _agentUsage.first { state -> state?.requestKey != requestKey || state.entries[thread.id]?.status != "scanning" }
                                 }
+                                if (finished == null) setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "读取用量超时，请稍后重试"))
                             }
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) {
-                            setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "暂时无法读取此对话的用量"))
                         }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) {
+                        setAgentUsageEntry(requestKey, thread.id, AgentUsageEntry("unavailable", reason = "暂时无法读取此对话的用量"))
                     }
-                } }.awaitAll()
+                }
+            }
+            // The full list can take half a minute: count what the phone already
+            // lists at once, and add what only the full list brings when it is in.
+            kotlinx.coroutines.coroutineScope {
+                // Newest first: today's and this month's totals settle early.
+                val known = listed().sortedByDescending { it.updatedAt }
+                _agentUsage.update { if (it?.requestKey == requestKey) it.copy(threads = known) else it }
+                known.forEach { thread -> launch { read(thread) } }
+                val refreshError = runCatching { refreshThreads(full = true) }.exceptionOrNull()
+                if (refreshError is CancellationException) throw refreshError
+                if (!sessionSnapshotGuard.isCurrent(ticket)) return@coroutineScope
+                val threads = agentUsageWithKnown(known, listed())
+                _agentUsage.update { if (it?.requestKey == requestKey) it.copy(threads = threads,
+                    reason = if (refreshError != null) "对话列表暂未更新，以下为已同步的记录" else null) else it }
+                threads.drop(known.size).forEach { thread -> launch { read(thread) } }
             }
             _agentUsage.update { if (it?.requestKey == requestKey) it.copy(loading = false) else it }
         }
@@ -3931,23 +4005,48 @@ class BridgeRepository(private val context: Context) {
         preferQueue: Boolean,
         replaceDesktopDraft: Boolean = false,
     ): Boolean {
-        val current = _queuedInstructions.value[threadId].orEmpty().firstOrNull { it.id == instruction.id } ?: instruction
-        if (!canRetryQueuedInstruction(current)) return false
-        val isClaude = _threads.value.any { it.id == threadId && it.backend == "claude" }
-        if (isClaude) {
-            check(_claudeConsent.value.enabled) { "请先确认开启 Claude 远程控制" }
-            check(_agentAccounts.value["claude"]?.switching != true) { "电脑正在切换 Claude 账号，请稍后发送" }
+        return retryFailure(threadId, title, instruction.id, preferQueue, replaceDesktopDraft, original = instruction)
+    }
+
+    private suspend fun retryFailure(
+        threadId: String, title: String, id: String, preferQueue: Boolean, replaceDesktopDraft: Boolean,
+        original: QueuedInstruction? = null, workbenchConnector: String? = null,
+    ): Boolean {
+        val ticket = sessionSnapshotGuard.capture()
+        val connector = workbenchConnector ?: targetConnectorForThread(threadId)
+        fun localRow() = _queuedInstructions.value[threadId].orEmpty().firstOrNull { it.id == id }
+        fun validRoute(): Boolean {
+            val target = targetConnectorForThread(threadId)
+            return sessionSnapshotGuard.isCurrent(ticket) &&
+                (target == connector || (workbenchConnector != null && target == null))
         }
+        val initial = localRow()
+        if (original != null && !sameRetryableFailure(original, initial)) return false
         var acquired = false
-        _retryingQueuedIds.update { existing ->
-            if (current.id in existing) existing
-            else {
-                acquired = true
-                existing + current.id
-            }
+        sessionSnapshotGuard.publish(ticket) {
+            acquired = id !in _retryingQueuedIds.getAndUpdate { it + id }
         }
         if (!acquired) return false
         return try {
+            if (!validRoute()) return false
+            // A workbench member may not be present in the native thread list.
+            // Only the owning computer can attest to a remote-only failure.
+            val remote = workbenchConnector?.let { readWorkbenchFailure(it, threadId, id) }
+            if (remote != null && !canRetryWorkbenchInstruction(connector, targetConnectorForThread(threadId), remote, initial)) return false
+            val current = initial ?: remote ?: return false
+            fun stillFailed(): Boolean {
+                if (!validRoute() || isDismissedFailure(threadId, current, connector)) return false
+                val latest = localRow()
+                return if (initial == null && latest == null) remote != null
+                else sameRetryableFailure(current, latest)
+            }
+            if (!stillFailed()) return false
+            if (usingV2() && _account.value?.canWrite != true) error(readOnlyReason())
+            if (_threads.value.any { it.id == threadId && it.backend == "claude" }) {
+                check(_claudeConsent.value.enabled) { "请先确认开启 Claude 远程控制" }
+                check(_agentAccounts.value["claude"]?.switching != true) { "电脑正在切换 Claude 账号，请稍后发送" }
+            }
+            var reuploaded = false
             val resolved = withContext(Dispatchers.IO) {
                 resolveRetryAttachments(
                     attachments = current.attachments,
@@ -3955,35 +4054,51 @@ class BridgeRepository(private val context: Context) {
                         !BuildConfig.DEMO && runCatching { canOpenLocalAttachment(Uri.parse(raw)) }.getOrDefault(false)
                     },
                     reupload = { attachment, raw ->
+                        reuploaded = true
                         uploadAttachmentDirect(
                             uri = Uri.parse(raw),
                             threadId = threadId,
                             fallbackName = attachment.name,
                             fallbackMimeType = attachment.mimeType,
+                            targetConnector = connector,
+                            isCurrent = ::stillFailed,
                         )
                     },
                 )
             }
-            val value = retryInstructionText(current)
-            check(value.isNotBlank() || resolved.attachments.any { it.state == "uploaded" }) { "没有可重新发送的内容" }
-            if (preferQueue && !replaceDesktopDraft) queueInstruction(threadId, title, value, resolved.attachments)
-            else sendInstruction(threadId, title, value, resolved.attachments, replaceDesktopDraft)
-            if (current.state == "failed") rememberClosedInstruction(threadId, current.id)
-            removeFollowup(threadId, current.id)
-            if (resolved.reusedExistingAttachmentId) {
-                // Delay cancelling the old failed row slightly when reusing an existing
-                // connector attachmentId so the new send resolves it before Codex's
-                // cancelFollowup releases the registry entry.
-                scope.launch {
-                    delay(800L)
-                    runCatching { command("followup.cancel", threadId, JSONObject().put("threadId", threadId).put("id", current.id)) }
-                }
-            } else {
-                runCatching { command("followup.cancel", threadId, JSONObject().put("threadId", threadId).put("id", current.id)) }
+            if (reuploaded && workbenchConnector != null && remote != null) {
+                if (!stillFailed() || !sameRetryableFailure(remote, readWorkbenchFailure(workbenchConnector, threadId, id))) return false
             }
+            currentCoroutineContext().ensureActive()
+            val value = retryInstructionText(current).trim()
+            check(value.isNotBlank() || resolved.attachments.any { it.state == "uploaded" }) { "没有可重新发送的内容" }
+            val queue = preferQueue && !replaceDesktopDraft
+            var dispatched = false
+            sessionSnapshotGuard.publish(ticket) {
+                if (!stillFailed()) return@publish
+                if (usingV2() && _account.value?.canWrite != true) error(readOnlyReason())
+                sendInstructionWithOptimisticState(
+                    if (queue) "followup.enqueue" else "turn.start", threadId, title, value, resolved.attachments,
+                    if (queue) "pending" else "sending", replaceDesktopDraft, connector,
+                )
+                rememberClosedInstruction(threadId, id, connector)
+                removeFollowup(threadId, id)
+                dispatched = true
+            }
+            if (!dispatched) return false
+            fun cancelOldRow() {
+                sessionSnapshotGuard.publish(ticket) {
+                    if (!validRoute() || (usingV2() && _account.value?.canWrite != true)) return@publish
+                    val args = JSONObject().put("threadId", threadId).put("id", id)
+                    runCatching { sendCommand(UUID.randomUUID().toString(), "followup.cancel", threadId, args, connector) }
+                }
+            }
+            // Give the new request time to claim a reused attachment before cancel releases it.
+            if (resolved.reusedExistingAttachmentId) scope.launch { delay(800L); cancelOldRow() }
+            else cancelOldRow()
             true
         } finally {
-            _retryingQueuedIds.update { it - current.id }
+            sessionSnapshotGuard.publish(ticket) { _retryingQueuedIds.update { it - id } }
         }
     }
 
@@ -3994,8 +4109,10 @@ class BridgeRepository(private val context: Context) {
         require(!connector.isNullOrBlank() && threadId.isNotBlank() && instructionId.isNotBlank()) { "会话信息不完整，请刷新后重试" }
         val expected = targetConnectorForThread(threadId)
         check(expected == null || expected == connector) { "该会话属于另一台电脑，请刷新后重试" }
-        // Recheck the owning computer immediately before sending. In particular,
-        // never turn an unconfirmed delivery into a duplicate message.
+        return retryFailure(threadId, title, instructionId, preferQueue, false, workbenchConnector = connector)
+    }
+
+    private suspend fun readWorkbenchFailure(connector: String, threadId: String, instructionId: String): QueuedInstruction {
         val route = "/workbench/threads/${Uri.encode(threadId)}/items?limit=1"
         val value = JSONObject(mobileWorkbench(connector, "GET", route, JSONObject())).getJSONObject("value")
         val followups = value.optJSONArray("followups") ?: throw IllegalStateException("暂时无法核对待发送消息")
@@ -4004,10 +4121,7 @@ class BridgeRepository(private val context: Context) {
             val entry = followups.optJSONObject(index) ?: continue
             if (entry.optString("id") == instructionId) { snapshot = parseFollowup(entry); break }
         }
-        val item = snapshot ?: throw IllegalStateException("消息已不在队列中，请刷新后查看")
-        val local = _queuedInstructions.value[threadId].orEmpty().firstOrNull { it.id == instructionId }
-        check(canRetryWorkbenchInstruction(connector, expected, item, local)) { "消息状态已变化，无法安全重发" }
-        return retryQueuedInstruction(threadId, title, item, preferQueue)
+        return snapshot ?: throw IllegalStateException("消息已不在队列中，请刷新后查看")
     }
 
     /** Batch steering uses the same connector command as the single-agent screen. */
@@ -4055,7 +4169,7 @@ class BridgeRepository(private val context: Context) {
                 // Opening the task in the window and checking it can take 40 seconds.
                 timeoutMs = if (viaCodexWindow) 60_000 else 30_000, targetConnector = connector)
             val receipt = QueueSteerReceipt(commandResult(response), threadId, ids)
-            if (receipt.missing) refreshQueue(connector)
+            if (receipt.needsRefresh && sessionSnapshotGuard.isCurrent(ticket)) refreshQueue(connector)
             return receipt.feedback
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -4093,24 +4207,33 @@ class BridgeRepository(private val context: Context) {
             pending.targetConnector ?: targetConnectorForThread(pending.threadId))
     }
 
-    private fun retryPendingInstructionActions() {
+    private fun retryPendingInstructionActions(onlineConnector: String?) {
         val now = System.currentTimeMillis()
         pendingActions.entries
-            .filter { pendingInstructionRetries.contains(it.key) }
-            .filter { it.value.action in setOf("turn.start", "turn.steer", "followup.enqueue") }
+            .filter { pendingInstructionRetries.contains(it.key) && isDurableInstructionAction(it.value.action) }
+            .filter {
+                val target = it.value.targetConnector ?: targetConnectorForThread(it.value.threadId)
+                target == null || target == onlineConnector
+            }
             .filter { now - (pendingInstructionRetryAt[it.key] ?: 0L) >= 1_000L }
+            .sortedBy { it.value.createdAt }
             .forEach { (requestId, pending) ->
+                if (pendingActions[requestId] !== pending || requestId !in pendingInstructionRetries) return@forEach
                 pendingInstructionRetryAt[requestId] = now
                 runCatching { sendPendingAction(requestId, pending) }
                     .onSuccess {
                         pendingInstructionRetries.remove(requestId)
                         pendingInstructionRetryAt.remove(requestId)
-                        if (pending.action in setOf("turn.start", "turn.steer")) {
-                            pending.threadId?.let { scheduleInstructionAckTimeout(requestId, it) }
-                        }
+                        pending.threadId?.let { scheduleInstructionAckTimeout(requestId, it) }
                     }
                     .onFailure { pendingInstructionRetryAt.remove(requestId) }
             }
+    }
+
+    private fun matchesPendingRoute(id: String, source: String?, thread: String?, reported: String? = null): Boolean {
+        val pending = pendingActions[id] ?: return true
+        if (!isDurableInstructionAction(pending.action) && pending.action !in setOf("followup.cancel", "followup.steer", "followup.steer_all")) return true
+        return matchesInstructionReceipt(pending.targetConnector, pending.threadId, source, thread, reported)
     }
 
     private fun acknowledgePendingInstruction(requestId: String) {
@@ -4124,16 +4247,26 @@ class BridgeRepository(private val context: Context) {
     }
 
     private fun scheduleInstructionAckTimeout(requestId: String, threadId: String) {
+        val ticket = sessionSnapshotGuard.capture()
+        val pending = pendingActions[requestId] ?: return
         pendingInstructionTimeouts.remove(requestId)?.cancel()
         pendingInstructionTimeouts[requestId] = scope.launch {
             val antigravity = _threads.value.firstOrNull { it.id == threadId }?.backend == "antigravity"
             delay(if (antigravity) 90_000L else SEND_ACK_TIMEOUT_MS)
-            pendingInstructionTimeouts.remove(requestId)
-            // A disconnected socket keeps the optimistic row pending; the
-            // next connector.online event will retry it instead of failing it.
-            if (pendingInstructionRetries.contains(requestId)) return@launch
-            val pending = pendingActions.remove(requestId)
-            if (pending != null) {
+            val timer = checkNotNull(coroutineContext[Job])
+            sessionSnapshotGuard.publish(ticket) {
+                // A replacement timer starts at the actual retry, not at the
+                // original tap. Never expire an offline send or an accepted ID.
+                if (!pendingInstructionTimeouts.remove(requestId, timer) ||
+                    requestId in pendingInstructionRetries || pendingActions[requestId] !== pending) return@publish
+                // The link and the ACK can expire on the same tick. A paused
+                // dispatcher may run this timer before the socket watchdog.
+                if (!relayConnected || connectorHeartbeatExpired()) {
+                    pendingInstructionRetries += requestId
+                    pendingInstructionRetryAt.remove(requestId)
+                    return@publish
+                }
+                if (!pendingActions.remove(requestId, pending)) return@publish
                 deletePendingAction(requestId)
                 val state = instructionAckTimeoutState(pending.action)
                 val reason = if (state == "uncertain") "发送回执尚未确认，正在核对对话；请勿重复发送" else "电脑端响应超时"
@@ -4143,9 +4276,10 @@ class BridgeRepository(private val context: Context) {
         }
     }
 
-    private fun markPendingInstructionRetries() {
+    private fun markPendingInstructionRetries(offlineConnector: String? = null) {
         pendingActions.entries
-            .filter { it.value.action in setOf("turn.start", "turn.steer", "followup.enqueue") }
+            .filter { isDurableInstructionAction(it.value.action) }
+            .filter { offlineConnector == null || it.value.targetConnector == offlineConnector }
             .forEach {
                 pendingInstructionRetries += it.key
                 pendingInstructionRetryAt.remove(it.key)
@@ -4178,6 +4312,7 @@ class BridgeRepository(private val context: Context) {
         val dao = database.cache()
         val context = currentCoroutineContext()
         var done = 0
+        var withoutText = 0
         val hits = mutableMapOf<String, ConversationTextHit>()
         // A single old thread may be hundreds of MB. Show the most recent
         // results without waiting for a full batch of such conversations.
@@ -4200,7 +4335,7 @@ class BridgeRepository(private val context: Context) {
                         if (id in batch) hits[id] = ConversationTextHit(hit.getString("snippet"),
                             hit.optBoolean("user"), hit.optInt("count", 1).coerceAtLeast(1))
                     }
-                    if (missing.isNotEmpty() && fallback == null) fallback = "部分对话缺少正文，已补查手机缓存"
+                    withoutText += missing.size
                 } catch (error: Exception) {
                     context.ensureActive()
                     if (!current()) return@withContext
@@ -4231,7 +4366,7 @@ class BridgeRepository(private val context: Context) {
             }
             if (!current()) return@withContext
             done += batch.size
-            publish(ConversationSearchPage(hits.toMap(), done, fallback))
+            publish(ConversationSearchPage(hits.toMap(), done, fallback ?: searchWithoutTextNote(withoutText), canRetry = fallback != null))
         }
     }
 
@@ -4502,10 +4637,12 @@ class BridgeRepository(private val context: Context) {
      * The cached copy if the computer's file has not changed since it was
      * fetched, or if the computer cannot be asked right now (the copy is still
      * readable offline); null when it has changed and must be fetched again.
-     * One 1-byte read reports the file's size and modification time.
+     * One 1-byte read reports the file's size and modification time. [onGone]:
+     * the computer answered that the file is no longer there; the copy is all that is left.
      */
-    suspend fun currentCachedComputerFile(path: String, threadId: String? = null): File? = withContext(Dispatchers.IO) {
+    suspend fun currentCachedComputerFile(path: String, threadId: String? = null, onGone: () -> Unit = {}): File? = withContext(Dispatchers.IO) {
         val cached = cachedComputerFile(path, threadId) ?: return@withContext null
+        if (editableDocument(cached.name) && documentOriginal(cached).isFile) return@withContext cached
         val meta = runCatching { JSONObject(File(cached.parentFile, FETCHED_META).readText()) }.getOrNull()
         val remote = runCatching {
             val response = requestCommand("file.read", threadId, JSONObject().put("path", path).put("offset", 0).put("size", 1).put("binary", true),
@@ -4513,6 +4650,7 @@ class BridgeRepository(private val context: Context) {
             commandResult(response)
         }.getOrElse { error ->
             Log.i(LOG_TAG, "cached file kept, computer not asked: ${error.message}")
+            if (computerFileGone(error.message)) onGone()
             return@withContext cached
         }
         val current = fetchedCopyIsCurrent(
@@ -4561,6 +4699,9 @@ class BridgeRepository(private val context: Context) {
         val lock = fetchedLocks[(key.hashCode() and Int.MAX_VALUE) % fetchedLocks.size]
         lock.withLock {
             check(fetchedScope(threadId) == scope && fetchedAccountScope() == accountScope) { "电脑或账号已切换，请重新打开文件" }
+            if (force && editableDocument(path)) check(!documentBackup(File(fetchedRoot(), key)).isFile) {
+                "手机有未回传的修改，请先回传或在编辑页放弃手机修改"
+            }
             if (!force) cachedComputerFile(path, threadId)?.let {
                 check(it.length() <= maxBytes) { "图片过大，无法在文档中预览" }
                 return@withLock it
@@ -4644,6 +4785,61 @@ class BridgeRepository(private val context: Context) {
         }
     }
 
+    private suspend fun <T> withDocument(
+        view: ComputerFileView, block: suspend (String, JSONObject) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val connector = fetchedConnector(view.threadId) ?: error("请切回文档所属电脑")
+        val scope = fetchedScope(view.threadId) ?: error("无法确认文档所属电脑")
+        val key = fetchedFileKey(scope, view.path)
+        fetchedLocks[(key.hashCode() and Int.MAX_VALUE) % fetchedLocks.size].withLock {
+            val file = view.file
+            check(file.parentFile == File(fetchedRoot(), key) && editableDocument(file.name) &&
+                connector == fetchedConnector(view.threadId) && scope == fetchedScope(view.threadId)) {
+                "请切回文档所属账号和电脑，或重新从电脑取回"
+            }
+            val meta = JSONObject(File(file.parentFile, FETCHED_META).readText())
+            check(meta.optString("accountScope") == fetchedAccountScope() && meta.optString("name") == file.name &&
+                fetchedFileMatches(view.path, scope, meta.optString("path"), meta.optString("scope"))) {
+                "无法确认文档来源，请重新取回"
+            }
+            block(connector, meta)
+        }
+    }
+
+    internal suspend fun openDocumentEdit(view: ComputerFileView) =
+        withDocument(view) { _, _ -> readDocumentEdit(view.file) }
+
+    internal suspend fun saveDocumentEdit(view: ComputerFileView, edit: DocumentEdit, text: String) =
+        withDocument(view) { _, _ -> saveLocalDocument(view.file, edit, text) }
+
+    internal suspend fun discardDocumentEdit(view: ComputerFileView, edit: DocumentEdit) =
+        withDocument(view) { _, _ -> restoreDocument(view.file, edit) }
+
+    internal suspend fun uploadDocumentEdit(view: ComputerFileView, edit: DocumentEdit) =
+        withDocument(view) { connector, meta ->
+            fun checkOwner() {
+                check(fetchedAccountScope() == meta.optString("accountScope") &&
+                    fetchedFileScope(fetchedAccountScope(), connector) == meta.optString("scope") &&
+                    fetchedConnector(view.threadId) == connector &&
+                    _selectedConnectorId.value?.takeIf { it.isNotBlank() }?.let { it == connector } != false) {
+                    "请切回文档所属账号和电脑再回传"
+                }
+            }
+            val reply = returnDocument(view.file, view.path, connector, edit) { packet ->
+                checkOwner()
+                check(_connection.value == ConnectionState.Online) { "电脑未连接，修改已保存在手机，连接后再回传" }
+                val response = requestCommand("file.document.save", null, packet, 30_000, connector)
+                val error = response.optString("error")
+                if (!response.optBoolean("ok", true) && (error.contains("unsupported", true) ||
+                        error.contains("不支持的操作") || error.contains("file.document.save"))) {
+                    error("电脑连接器暂不支持回传，请更新电脑端。手机副本已保留")
+                }
+                commandResult(response)
+            }
+            checkOwner()
+            finishDocumentReturn(view.file, edit, File(view.file.parentFile, FETCHED_META), meta, reply)
+        }
+
     /** Reuse only the document's own account/computer cache, even after the selected computer changes. */
     suspend fun fetchDocumentResource(document: File, path: String, threadId: String?): File = withContext(Dispatchers.IO) {
         check(document.isFile && document.parentFile?.parentFile == fetchedRoot()) { "文档来源无法确认，请重新取回文档" }
@@ -4711,7 +4907,8 @@ class BridgeRepository(private val context: Context) {
         if (name.isBlank() || name in setOf(".", "..", FETCHED_META) || name != computerFileName(name)) return@mapNotNull null
         val file = File(folder, name).takeIf { it.isFile } ?: return@mapNotNull null
         FetchedFile(file, meta.optString("path"), meta.optLong("fetchedAt", file.lastModified()),
-            meta.optString("threadId").takeIf { it.isNotBlank() && it != "null" }, meta.optString("scope").isBlank())
+            meta.optString("threadId").takeIf { it.isNotBlank() && it != "null" }, meta.optString("scope").isBlank(),
+            editableDocument(name) && documentOriginal(file).isFile)
     }.sortedByDescending { it.fetchedAt }
 
     fun legacyComputerFile(path: String): File? = fetchedFiles().firstOrNull { it.legacy && it.path == path }?.file
@@ -4741,7 +4938,8 @@ class BridgeRepository(private val context: Context) {
     fun deleteFetched(file: File) { file.parentFile?.takeIf { it.parentFile == fetchedRoot() }?.deleteRecursively() }
 
     fun clearFetched() {
-        fetchedRoot().deleteRecursively()
+        // Saved local changes are user data, not disposable downloads.
+        fetchedRoot().listFiles().orEmpty().filterNot { documentBackup(it).isFile }.forEach { it.deleteRecursively() }
         File(context.cacheDir, "opened").deleteRecursively()
     }
 
@@ -4827,7 +5025,15 @@ class BridgeRepository(private val context: Context) {
         id: String = UUID.randomUUID().toString(),
         fallbackName: String? = null,
         fallbackMimeType: String? = null,
+        targetConnector: String? = targetConnectorForThread(threadId),
+        isCurrent: () -> Boolean = { true },
     ): AttachmentUpload = withContext(Dispatchers.IO) {
+        val ticket = sessionSnapshotGuard.capture()
+        suspend fun uploadCommand(action: String, args: JSONObject, timeout: Long): JSONObject {
+            check(sessionSnapshotGuard.isCurrent(ticket)) { "账号已切换，请重新上传附件" }
+            if (action != "file.upload.abort") check(isCurrent()) { "消息状态已变化，已停止上传" }
+            return requestCommand(action, threadId, args, timeout, targetConnector)
+        }
         val (name, size, mimeType) = readAttachmentMetadata(uri, fallbackName, fallbackMimeType)
         require(size <= MAX_ATTACHMENT_BYTES) { "附件超过 25 MB 限制" }
         Log.i(LOG_TAG, "attachment upload start name=$name size=$size thread=$threadId")
@@ -4836,7 +5042,7 @@ class BridgeRepository(private val context: Context) {
             repeat(2) { attempt ->
                 val uploadId = UUID.randomUUID().toString()
                 try {
-                    val begun = requestCommand("file.upload.begin", threadId, JSONObject().put("uploadId", uploadId)
+                    val begun = uploadCommand("file.upload.begin", JSONObject().put("uploadId", uploadId)
                         .put("threadId", threadId).put("name", name).put("mimeType", mimeType), 20_000)
                     Log.i(LOG_TAG, "attachment upload session accepted thread=$threadId")
                     check(begun.optBoolean("ok")) { begun.optString("error", "上传失败") }
@@ -4869,14 +5075,14 @@ class BridgeRepository(private val context: Context) {
                             if (count < 0) break
                             enforceAttachmentChunkLimit(offset, count, MAX_ATTACHMENT_BYTES)
                             val data = Base64.encodeToString(buffer.copyOf(count), Base64.NO_WRAP)
-                            val chunk = requestCommand("file.upload.chunk", threadId,
+                            val chunk = uploadCommand("file.upload.chunk",
                                 JSONObject().put("uploadId", uploadId).put("offset", offset).put("data", data), 20_000)
                             check(chunk.optBoolean("ok")) { chunk.optString("error", "上传失败") }
                             offset += count
                         }
                     }
                     check(offset > 0) { "附件内容为空" }
-                    val done = requestCommand("file.upload.finish", threadId, JSONObject().put("uploadId", uploadId).put("omitLocalPath", true), 20_000)
+                    val done = uploadCommand("file.upload.finish", JSONObject().put("uploadId", uploadId).put("omitLocalPath", true), 20_000)
                     check(done.optBoolean("ok")) { done.optString("error", "上传失败") }
                     val result = done.optJSONObject("result") ?: JSONObject()
                     val uploaded = AttachmentUpload(
@@ -4894,18 +5100,18 @@ class BridgeRepository(private val context: Context) {
                 } catch (cancelled: CancellationException) {
                     if (relayConnected && _connection.value == ConnectionState.Online) {
                         scope.launch {
-                            runCatching { requestCommand("file.upload.abort", threadId, JSONObject().put("uploadId", uploadId), 5_000) }
+                            runCatching { uploadCommand("file.upload.abort", JSONObject().put("uploadId", uploadId), 5_000) }
                         }
                     }
                     throw cancelled
                 } catch (error: Exception) {
                     lastError = error
                     if (attempt == 0 && isRetryableTransferFailure(error)) {
-                        runCatching { requestCommand("file.upload.abort", threadId, JSONObject().put("uploadId", uploadId), 10_000) }
+                        runCatching { uploadCommand("file.upload.abort", JSONObject().put("uploadId", uploadId), 10_000) }
                         reconnectForTransfer()
                     } else {
                         if (relayConnected && _connection.value == ConnectionState.Online) {
-                            runCatching { requestCommand("file.upload.abort", threadId, JSONObject().put("uploadId", uploadId), 5_000) }
+                            runCatching { uploadCommand("file.upload.abort", JSONObject().put("uploadId", uploadId), 5_000) }
                         }
                         throw error
                     }
@@ -5114,7 +5320,7 @@ class BridgeRepository(private val context: Context) {
         }
     }
 
-    private fun resetSessionView() {
+    private fun resetSessionView(withdrawAlerts: Boolean = true) {
         fileTransfers.cancelAll()
         activeUploadJobs.entries.forEach { (key, job) ->
             if (activeUploadJobs.remove(key, job)) {
@@ -5132,7 +5338,12 @@ class BridgeRepository(private val context: Context) {
             _threads.value = emptyList(); _threadsLoaded.value = false; _items.value = emptyList(); _historyLoadState.value = HistoryLoadState()
             _liveStatuses.value = emptyMap(); _queuedInstructions.value = emptyMap(); _retryingQueuedIds.value = emptySet(); _historySyncing.value = emptySet(); stopFeedback.clear()
             _threadOwners.value = emptyMap(); _connectorSeenAt.value = emptyMap(); _selectedConnectorId.value = null
-            _approval.value = null; _claudeUsage.value = null; _dshUsage.value = null; _antigravityUsage.value = null; _pcLoad.value = null; _computerScreens.value = emptyMap(); computerScreenNames.clear(); _account.value = null
+            _approval.value = null; _claudeUsage.value = null; _dshUsage.value = null; _antigravityUsage.value = null; _pcLoad.value = null; _account.value = null
+            synchronized(computerScreenLock) {
+                _computerScreens.value = emptyMap()
+                computerScreenNames.clear()
+                computerScreenOrder.clear()
+            }
             _agentAccounts.value = emptyMap(); _accountReadErrors.value = emptyMap(); _accountsAvailable.value = false; _accountRequestPending.value = false
             _agentOpenStates.value = emptyMap(); _agentOpenStatesByConnector.value = emptyMap(); _agentInstalledByConnector.value = emptyMap(); agentSnapshots.clear()
             _dshCatalog.value = null; _hermesCatalog.value = null; _antigravityCatalog.value = null; _dshPending.value = null; _dshPendingLoading.value = false
@@ -5143,6 +5354,7 @@ class BridgeRepository(private val context: Context) {
             _files.value = emptyList(); _filePath.value = ""; _createdThreadId.value = null; _claudeWorkspaceTrust.value = null
             waitingSeenAt.clear(); lightModeSentAt.clear()
             _capabilities.value = CapabilityState(); threadsCursor = null; itemsCursors.clear(); lastSequence = 0L
+            retryAfterReplay = null
             pendingActions.clear(); pendingInstructionRetries.clear(); pendingInstructionRetryAt.clear()
             pendingInstructionTimeouts.values.forEach { it.cancel() }; pendingInstructionTimeouts.clear()
             pendingRequests.values.forEach { it.cancel() }; pendingRequests.clear()
@@ -5164,6 +5376,7 @@ class BridgeRepository(private val context: Context) {
         desktopAntigravityPinsAt.clear()
         desktopPinOwnershipRefresh?.cancel()
         desktopPinOwnershipRefresh = null
+        if (withdrawAlerts) clearSessionNotices(context)
         historyCachePrefs.edit().remove(FULL_THREAD_SYNC_DONE_KEY).apply()
     }
 
@@ -5258,6 +5471,7 @@ class BridgeRepository(private val context: Context) {
         target?.let { frame.put("targetDeviceId", it) }
         val sent = if (bound != null) socket === bound && !directMode() && bound.send(frame.toString())
             else if (directMode()) directPeer?.send(frame.toString()) else socket?.send(frame.toString())
+        if (sent != true && bound != null) throw SkyPacketNotSent()
         check(sent == true) { "电脑连接当前不可用" }
     }
 
@@ -5271,7 +5485,11 @@ class BridgeRepository(private val context: Context) {
         private val sessionTicket = sessionSnapshotGuard.capture()
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (socket !== webSocket) { webSocket.cancel(); return }
+            val online = mutableSetOf<String?>()
+            val currentSession = sessionSnapshotGuard.publish(sessionTicket) {
+                if (socket === webSocket) retryAfterReplay = online
+            }
+            if (!currentSession || socket !== webSocket) { webSocket.cancel(); return }
             Log.i(LOG_TAG, "websocket open")
             connectWatchdogJob?.cancel(); connectWatchdogJob = null
             offlineTimerJob?.cancel(); offlineTimerJob = null
@@ -5306,6 +5524,11 @@ class BridgeRepository(private val context: Context) {
                     val replaySource = if (lastSequence > 0L) "replay" else "initial-replay"
                     replayEvents(snapshotSequence, replayBuffer, webSocket) { applyCurrentFrame(webSocket, it, replaySource) }
                     if (!replayBuffer.finish { applyCurrentFrame(webSocket, it, "websocket") }) return@launch
+                    sessionSnapshotGuard.publish(sessionTicket) {
+                        if (socket !== webSocket || retryAfterReplay !== online) return@publish
+                        retryAfterReplay = null
+                        online.forEach(::retryPendingInstructionActions)
+                    }
                 } catch (error: Exception) {
                     replayBuffer.abort()
                     if (socket === webSocket) {
@@ -5502,14 +5725,17 @@ class BridgeRepository(private val context: Context) {
         scheduleReconnect(10_000L)
     }
 
+    private fun connectorHeartbeatExpired(): Boolean {
+        val lastSeen = connectorHeartbeatAt.takeIf { it > 0L } ?: connectorConnectedAt
+        return lastSeen > 0L && System.currentTimeMillis() - lastSeen >= CONNECTOR_HEARTBEAT_TIMEOUT_MS
+    }
+
     private fun startConnectorWatchdog() {
         connectorWatchdogJob?.cancel()
         connectorWatchdogJob = scope.launch {
             while (relayConnected) {
                 delay(1_000)
-                val lastSeen = connectorHeartbeatAt
-                val baseline = if (lastSeen == 0L) connectorConnectedAt else lastSeen
-                if (baseline > 0L && System.currentTimeMillis() - baseline > CONNECTOR_HEARTBEAT_TIMEOUT_MS) {
+                if (connectorHeartbeatExpired()) {
                     Log.w(LOG_TAG, "connector heartbeat timed out; restarting websocket")
                     restartTransport("电脑连接器心跳已中断")
                 }
@@ -5614,7 +5840,8 @@ class BridgeRepository(private val context: Context) {
                 Log.i(LOG_TAG, "the computer uses a new account key; switching to it")
                 try {
                     val transitionGeneration = accountCleanup.nextGeneration()
-                    disconnect(); resetSessionView()
+                    // This is still the same account. Keep its pending prompts.
+                    disconnect(); resetSessionView(withdrawAlerts = false)
                     clearAccountLocalData(expectedGeneration = transitionGeneration)
                     crypto.saveAccountKey(fresh)
                     crypto.saveSequence(0L)
@@ -5645,6 +5872,9 @@ class BridgeRepository(private val context: Context) {
         if (frame.has("type")) {
             if (frame.optString("type") == "error") {
                 if (frame.optString("code") == "membership_read_only") {
+                    // No file.result follows a relay refusal. Wake the current
+                    // share immediately even if its account notice is throttled.
+                    accountSky.disconnect(IllegalStateException(readOnlyReason()))
                     // The relay refused a remote action (a used-up free month):
                     // refresh the account so the usage card and read-only state
                     // catch up, say why in Chinese, and only once a minute.
@@ -5688,6 +5918,19 @@ class BridgeRepository(private val context: Context) {
 
     /** The decrypted part of [handleFrame]; the demo build feeds it made-up frames too. */
     private fun applyFrame(frame: JSONObject, kind: String, threadId: String?, payload: JSONObject, allowRecovery: Boolean = true) {
+        // Request IDs alone are insufficient when several computers replay
+        // their own queues. A foreign receipt must not retire our local row.
+        val receiptId = when (kind) {
+            "command.result", "file.result" -> payload.optString("requestId")
+            "followup.queued", "followup.started", "followup.failed", "followup.cancelled" -> payload.optString("id")
+            "steer.accepted" -> payload.optString("queuedItemId").ifBlank { payload.optString("requestId") }
+            "steer.deferred" -> payload.optJSONObject("item")?.optString("id")
+            else -> null
+        }
+        if (!receiptId.isNullOrBlank()) {
+            if (kind == "file.result" && pendingActions[receiptId]?.let { isDurableInstructionAction(it.action) } == true) return
+            if (!matchesPendingRoute(receiptId, frame.optString("sourceDeviceId"), threadId, payload.optString("threadId"))) return
+        }
         when (kind) {
             "approval.request" -> {
                 if (!_claudeConsent.value.enabled && (payload.optString("backend") == "claude" || _threads.value.any { it.id == threadId && it.backend == "claude" })) return
@@ -5762,10 +6005,9 @@ class BridgeRepository(private val context: Context) {
                 if (matchesApproval(current, rpcId, threadId)) _approval.value = null
             }
             "connector.online", "connector.presence" -> {
-                (frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
-                    ?: payload.optString("connectorId").takeIf { it.isNotBlank() && it != "null" })?.let { source ->
-                    _connectorSeenAt.value = _connectorSeenAt.value + (source to System.currentTimeMillis())
-                }
+                val source = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
+                    ?: payload.optString("connectorId").takeIf { it.isNotBlank() && it != "null" }
+                if (source != null) _connectorSeenAt.value = _connectorSeenAt.value + (source to System.currentTimeMillis())
                 noteConnectorOnline(
                     frame.optLong("createdAt", payload.optLong("sentAt")),
                     livePresence = kind == "connector.presence",
@@ -5773,7 +6015,6 @@ class BridgeRepository(private val context: Context) {
                 if (kind == "connector.presence") {
                     if (payload.has("agents") && isFreshConnectorPresence(payload.optLong("sentAt"))) {
                         val version = connectorPackageVersion(payload)
-                        val source = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" } ?: payload.optString("connectorId")
                         noteCompatibility(source) { prior ->
                             if (version == prior.version) prior else ConnectorCompatibility(version = version)
                         }
@@ -5784,10 +6025,8 @@ class BridgeRepository(private val context: Context) {
                     reconcileDesktopClaudePins(payload)
                     reconcileDesktopAntigravityPins(payload)
                     reconcileComputerScreen(frame, payload)
-                    val presenceSource = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
-                        ?: payload.optString("connectorId").takeIf { it.isNotBlank() && it != "null" }
-                    reconcileLightMode(presenceSource, payload)
-                    reconcileMutedThreads(presenceSource, payload)
+                    reconcileLightMode(source, payload)
+                    reconcileMutedThreads(source, payload)
                     if (!fromOtherConnector(frame)) parsePcLoad(payload.optJSONObject("pcLoad"), System.currentTimeMillis())?.let { _pcLoad.value = it }
                     // Only a full presence (with agents) carries it; null there clears it.
                     if (!fromOtherConnector(frame) && payload.has("agents")) {
@@ -5806,27 +6045,38 @@ class BridgeRepository(private val context: Context) {
                         }
                         _threadOwners.value = owners
                     }
-                    // A resume can replay presence without a second
-                    // connector.online frame. Presence is sufficient to
-                    // safely retry mobile instructions that hit a transport
-                    // gap.
-                    retryPendingInstructionActions()
                 } else {
                     // Refresh the queue once when the authenticated connector
                     // session comes online. Do not issue a request for every
                     // presence heartbeat; at a 1s heartbeat that would flood
                     // the relay and delay real command acknowledgements.
-                    retryPendingInstructionActions()
                     runCatching { command("followup.list") }
                     // A worker upgrade does not reconnect the phone's relay
                     // socket. Refresh capabilities once on connector online.
                     runCatching { command("capabilities", null, capabilitiesArgs()) }
                     runCatching { command("backends.capabilities") }
                 }
+                if (kind == "connector.presence" || isFreshConnectorPresence(frame.optLong("createdAt", payload.optLong("sentAt")))) {
+                    val ready = source ?: _selectedConnectorId.value
+                    val waiting = retryAfterReplay.takeUnless { directMode() || socket == null }
+                    if (waiting == null) retryPendingInstructionActions(ready) else waiting.add(ready)
+                }
             }
             // Another computer's agent going down must not take this phone's
             // socket (and the selected computer) offline.
-            "connector.offline" -> if (!fromOtherConnector(frame)) markConnectorOffline()
+            "connector.offline" -> {
+                val selected = _selectedConnectorId.value
+                val source = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
+                    ?: payload.optString("connectorId").takeIf { it.isNotBlank() && it != "null" } ?: selected
+                retryAfterReplay?.remove(source)
+                if (selected.isNullOrBlank() || source == selected) {
+                    markConnectorOffline()
+                } else if (source != null) {
+                    // A send can still be in flight on the computer we left.
+                    // Keep that outbox alive without disconnecting this socket.
+                    markPendingInstructionRetries(source)
+                }
+            }
             "history.updated" -> {
                 threadId?.let { markHistorySyncing(it, false) }
                 if (threadId != null && payload.optBoolean("fullHistory")) {
@@ -5944,6 +6194,7 @@ class BridgeRepository(private val context: Context) {
             "context.compaction" -> {
                 val status = payload.optString("status", "started")
                 threadId?.let { id ->
+                    if (status == "completed" || status == "failed") requestedCompactions.remove(id)
                     // A failed compaction lifts the line but does not fail the turn:
                     // the turn's own terminal event says how it ended.
                     compactionLiveStatus(status)?.let { live ->
@@ -6021,7 +6272,11 @@ class BridgeRepository(private val context: Context) {
                     if (threadId != null) payload.optJSONObject("result")?.let { applyAgentUsage(threadId, it) }
                     return
                 }
-                val requestId = payload.optString("requestId"); pendingInstructionRetries.remove(requestId); pendingInstructionRetryAt.remove(requestId); pendingInstructionTimeouts.remove(requestId)?.cancel(); val pending = pendingActions.remove(requestId)
+                val requestId = payload.optString("requestId")
+                pendingInstructionRetries.remove(requestId)
+                pendingInstructionRetryAt.remove(requestId)
+                pendingInstructionTimeouts.remove(requestId)?.cancel()
+                val pending = pendingActions.remove(requestId)
                 // File replies are ephemeral; they never had a durable command row to delete.
                 if (kind != "file.result") deletePendingAction(requestId)
                 pendingRequests.remove(requestId)?.complete(payload)
@@ -6049,6 +6304,7 @@ class BridgeRepository(private val context: Context) {
                             it.copy(unsupportedAction = pending.action)
                         }
                     }
+                    if (pending?.action == "thread.compact") pending.threadId?.let(requestedCompactions::remove)
                     if (pending?.action == "turn.stop" && pending.threadId != null && !stopFeedback.rejected(pending.threadId, requestId)) return
                     if (pending?.action == "thread.pin.reorder") {
                         val reason = if (error.startsWith("Unsupported action")) "电脑连接器需升级到 0.3.7 及以上" else error
@@ -6077,7 +6333,7 @@ class BridgeRepository(private val context: Context) {
                             "Codex 后台正在恢复，消息和图片已保存，稍后会自动重试"
                         else if (error.contains("thread not found", true))
                             "这个任务已不在电脑的任务索引中，请返回任务列表并刷新后重试。"
-                        else error
+                        else commandFailureText(error)
                     }
                     if (pending?.action == "history.sync" && pending.threadId != null) {
                         historyBackfillRequestedAt.remove(pending.threadId)
@@ -6095,6 +6351,7 @@ class BridgeRepository(private val context: Context) {
                         if (it.unsupportedAction == pending.action) it.copy(unsupportedAction = null) else it
                     }
                 }
+                if (pending?.action == "thread.fork") openForkedThread(forkedThreadId(result as? JSONObject, pending.threadId))
                 if (pending?.action == "thread.archive") showToast(archiveDoneMessage(pending.args.optBoolean("archived"), pending.args.optString("title"), (result as? JSONObject)?.optString("reason")))
                 if (result is JSONObject && pending?.action == "followup.list") {
                     val sourceConnector = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
@@ -6110,7 +6367,12 @@ class BridgeRepository(private val context: Context) {
                         else -> row?.takeIf { it.optString("state") == "cancelled" }?.optString("id")
                     }
                     if (target != null && !closedId.isNullOrBlank()) {
-                        rememberClosedInstruction(target, closedId)
+                        val source = frame.optString("sourceDeviceId").takeIf { it.isNotBlank() && it != "null" }
+                            ?: pending?.targetConnector
+                        if (!matchesPendingRoute(closedId, source, target, row?.optString("threadId"))) return
+                        // The separate followup.cancelled event may never arrive.
+                        if (pendingActions[closedId]?.threadId == target) acknowledgePendingInstruction(closedId)
+                        rememberClosedInstruction(target, closedId, source ?: targetConnectorForThread(target))
                         removeFollowup(target, closedId)
                         return
                     }
@@ -6333,7 +6595,7 @@ class BridgeRepository(private val context: Context) {
                     // A delayed Desktop repaint is not a failed answer and
                     // must not open a contradictory global error dialog.
                     val text = pendingActions[requestId]?.args?.optString("text").orEmpty()
-                    if (parseQuestionReplies(text).isEmpty()) _message.value = "当前阶段不能调整方向，已改为同一任务的下一条指令"
+                    if (parseQuestionReplies(text).isEmpty()) showToast("当前阶段不能调整方向，已改为同一任务的下一条指令")
                 }
             }
             "steer.uncertain" -> {
@@ -6358,35 +6620,24 @@ class BridgeRepository(private val context: Context) {
         }
     }
 
-    // The longest Codex window (the weekly one) as remaining share and reset time.
-    private fun weeklyQuotaFrom(limits: JSONObject?): QuotaSnapshot? {
-        val weekly = limits?.optJSONObject("weekly") ?: listOfNotNull(limits?.optJSONObject("primary"), limits?.optJSONObject("secondary"))
-            .maxByOrNull { it.optInt("windowDurationMins", 0) } ?: return null
-        val remaining = weekly.optDouble("remainingPercent", Double.NaN)?.takeUnless(Double::isNaN)?.let { it.coerceIn(0.0, 100.0).toInt() }
-            ?: weekly.optDouble("usedPercent", Double.NaN)?.takeUnless(Double::isNaN)?.let { (100.0 - it).coerceIn(0.0, 100.0).toInt() }
-            ?: return null
-        val resetRaw = weekly.optLong("resetsAt", weekly.optLong("resetAt", 0L))
-        return QuotaSnapshot(remaining, resetRaw.takeIf { it > 0 }?.let { if (it < 10_000_000_000L) it * 1000 else it })
-    }
-
     // Pushed by the connector whenever Codex's quota changes (also from turns
     // run on the desktop), so the bar follows use instead of the last app open.
     private fun applyCodexUsage(payload: JSONObject) {
         val limits = payload.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex") ?: payload.optJSONObject("rateLimits")
-        val quota = weeklyQuotaFrom(limits)
+        val (short, quota) = codexQuotaWindows(limits)
         val at = payload.optLong("snapshotAt", 0)
         // Old connectors may omit a window on a transient error. New snapshots
         // explicitly clear it, including logout/no-quota/account-read failure.
-        if (at == 0L && quota == null) return
+        if (at == 0L && quota == null && short == null) return
         val before = _capabilities.value
         val next = before.withCodexQuota(CodexQuotaUpdate(quota, at,
             payload.optString("accountFingerprint").takeIf { it.isNotBlank() && it != "null" },
             payload.optString("accountState").takeIf { it.isNotBlank() && it != "null" },
             payload.optString("error").takeIf { it.isNotBlank() && it != "null" },
-            limits?.optString("planType")?.uppercase().orEmpty()))
+            limits?.optString("planType")?.uppercase().orEmpty(), short))
         if (next == before) return
         _capabilities.value = next
-        if (quota != null) crypto.saveQuotaSnapshot(quota) else crypto.clearQuotaSnapshot()
+        crypto.saveQuotaSnapshot(quota, short)
         if (next.quotaAccountFingerprint != before.quotaAccountFingerprint) refreshAfterAgentAccountChange("codex")
     }
 
@@ -6430,8 +6681,8 @@ class BridgeRepository(private val context: Context) {
         val limitsRoot = result.optJSONObject(1)
         val limits = limitsRoot?.optJSONObject("rateLimits")
         val quotaError = limitsRoot?.optString("error")?.takeIf { it.isNotBlank() }
-        val liveQuota = weeklyQuotaFrom(limits)
-        if (liveQuota != null || quotaError == null) {
+        val (shortQuota, longQuota) = codexQuotaWindows(limits)
+        if (shortQuota != null || longQuota != null || quotaError == null) {
             capabilitiesRetryCount = 0
             capabilitiesRetryJob?.cancel()
         } else if (capabilitiesRetryCount < 3) {
@@ -6692,14 +6943,17 @@ class BridgeRepository(private val context: Context) {
                 cursor = sequence
                 processed += 1
             }
-            if (replayPageFinished(array.length(), pageLimit, cursor, snapshotSequence)) { completed(); return }
+            val hasMore = response.opt("hasMore") as? Boolean
+            if (replayPageFinished(array.length(), pageLimit, cursor, snapshotSequence, hasMore)) { completed(); return }
             yield()
         }
     }
 
     private fun decodeThread(row: JSONObject, readSnapshot: ThreadReadSnapshot): ThreadSummary? = runCatching {
         val id = row.getString("id"); val value = crypto.decrypt("history.thread", id, id, row.getString("nonce"), row.getString("ciphertext"))
-        val activityAt = if (value.has("activityAt") && !value.isNull("activityAt")) value.optLong("activityAt").coerceAtLeast(0L) else null
+        // 0: nothing said in it yet (a fresh fork); it still began at a known time.
+        val activityAt = if (value.has("activityAt") && !value.isNull("activityAt"))
+            value.optLong("activityAt").takeIf { it > 0L } ?: value.optLong("createdAt").coerceAtLeast(0L) else null
         val updatedAt = activityAt ?: value.optLong("updatedAt")
         ThreadSummary(id, value.optString("title", "Codex task"), value.optString("cwd"), value.opt("status")?.toString() ?: "idle",
             updatedAt, value.optBoolean("archived"), row.optString("connectorId"),
@@ -6713,13 +6967,17 @@ class BridgeRepository(private val context: Context) {
             readSnapshot.readAt(id),
             activityAt, codexQuestions = parseCodexQuestionState(id, value.optJSONObject("codexQuestions")),
             desktopId = value.optString("desktopId").takeIf { it != "null" }.orEmpty())
-            .let { if (isRunningThreadStatus(it.status)) it.copy(status = storedThreadStatus(it.status, it.updatedAt, lastSeenCompletion(it))) else it }
+            .let { if (isRunningThreadStatus(it.status)) it.copy(status = settledStatus(it)) else it }
     }.getOrNull()
 
     /** Rows stored on the phone carry no computer: those were seen on the selected one. */
-    private fun lastSeenCompletion(thread: ThreadSummary): Long {
-        val connector = thread.connectorId.ifBlank { _selectedConnectorId.value.orEmpty() }
-        return historyCachePrefs.getLong("completion-sort:${usageCacheKey(thread.id, connector)}", 0L)
+    private fun settledStatus(thread: ThreadSummary): String {
+        val cacheKey = usageCacheKey(thread.id, thread.connectorId.ifBlank { _selectedConnectorId.value.orEmpty() })
+        val stopKey = turnStopKey(cacheKey)
+        return storedThreadStatus(thread.status, thread.updatedAt,
+            completedAt = historyCachePrefs.getLong("completion-sort:$cacheKey", 0L),
+            stoppedAt = historyCachePrefs.getLong(stopKey, 0L),
+            stoppedStatus = historyCachePrefs.getString("$stopKey:status", null) ?: "failed")
     }
 
     private fun parseDesktopWaiting(value: JSONObject?): DesktopWaiting? = value?.let { w ->
@@ -6829,7 +7087,16 @@ class BridgeRepository(private val context: Context) {
     // computer's (seen: 6 s), and a guess stamped with it made the computer's
     // own "completed" for a quick turn look stale: the task stayed "running"
     // and no reminder came.
-    private fun setLiveStatus(threadId: String, status: String, updatedAt: Long? = null, turnId: String? = null, quiet: Boolean = false, fromEvent: Boolean = false) {
+    private val requestedCompactions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun compact(threadId: String) {
+        command("thread.compact", threadId, JSONObject().put("threadId", threadId))
+        requestedCompactions[threadId] = System.currentTimeMillis()
+    }
+
+    private fun setLiveStatus(threadId: String, reportedStatus: String, updatedAt: Long? = null, turnId: String? = null, quiet: Boolean = false, fromEvent: Boolean = false) {
+        if (!isTurnBusyStatus(reportedStatus) && !isCompactingThreadStatus(reportedStatus)) requestedCompactions.remove(threadId)
+        val status = statusDuringRequestedCompaction(reportedStatus, requestedCompactions[threadId], System.currentTimeMillis())
         if (updatedAt == null) {
             updateTurnDuration(threadId, status, System.currentTimeMillis(), turnId, quiet)
             if (_liveStatuses.value[threadId] != status) _liveStatuses.value = _liveStatuses.value + (threadId to status)
@@ -6878,6 +7145,12 @@ class BridgeRepository(private val context: Context) {
                     historyCachePrefs.edit().putLong(key, eventAt).putString("$key:turn", turnId.orEmpty()).apply()
                     _completionTimes.update { it + (threadId to maxOf(eventAt, it[threadId] ?: 0L)) }
                 }
+            }
+        }
+        if (isConfirmedTurnStop(status, quiet, updatedAt)) {
+            val key = turnStopKey(usageCacheKey(threadId))
+            if (eventAt > historyCachePrefs.getLong(key, 0L)) {
+                historyCachePrefs.edit().putLong(key, eventAt).putString("$key:status", status.lowercase()).apply()
             }
         }
         if (!quiet && status.lowercase() in setOf("completed", "failed", "cancelled", "canceled", "aborted", "interrupted")) {
@@ -7315,6 +7588,10 @@ class BridgeRepository(private val context: Context) {
         for (i in 0 until rows.length()) rows.optJSONObject(i)?.let { row ->
             parseFollowup(row)?.let { item ->
                 val tid = row.optString("threadId")
+                if (tid.isBlank() || tid == "null" || !matchesPendingRoute(item.id, sourceConnector, tid)) return@let
+                // A positive match in the owning computer's persisted queue
+                // is also a receipt. An omitted ID proves nothing.
+                if (item.origin != "desktop" && pendingActions[item.id]?.threadId == tid) acknowledgePendingInstruction(item.id)
                 val connector = sourceConnector ?: targetConnectorForThread(tid)
                 if (isDismissedFailure(tid, item, connector)) {
                     if (row.optString("backend") == "codex" || _threads.value.any { it.id == tid && it.backend == "codex" }) {
@@ -7341,6 +7618,7 @@ class BridgeRepository(private val context: Context) {
                 val staleOmittedQueued = authoritativeForThread &&
                     item.state in setOf("pending", "desktop_queued") &&
                     item.id !in seenInSnapshot &&
+                    !item.awaitingEnqueueAck &&
                     item.id !in pendingInstructionRetries &&
                     now - item.createdAt >= 15_000L
                 !staleOmittedQueued
@@ -7371,13 +7649,13 @@ class BridgeRepository(private val context: Context) {
         upsertFollowup(threadId, item)
     }
 
-    private fun upsertFollowup(threadId: String, item: QueuedInstruction) {
+    private fun upsertFollowup(threadId: String, item: QueuedInstruction, acknowledge: Boolean = true) {
         if (isDismissedFailure(threadId, item)) return
         confirmStartFeedback(threadId, item.id, item.state, item.startedAt)
         // The queued event is emitted at the desktop persistence boundary,
         // before UI dispatch. It is therefore a valid acknowledgement even
         // when the command.result frame is delayed or lost during reconnect.
-        acknowledgePendingInstruction(item.id)
+        if (acknowledge) acknowledgePendingInstruction(item.id)
         val previous = _queuedInstructions.value[threadId].orEmpty().firstOrNull { it.id == item.id }
         val merged = previous?.let { mergeQueuedInstruction(it, item) } ?: item
         val current = _queuedInstructions.value[threadId].orEmpty().filterNot { it.id == item.id } + merged
@@ -7386,7 +7664,7 @@ class BridgeRepository(private val context: Context) {
 
     private fun upsertOptimisticFollowup(threadId: String, item: QueuedInstruction) {
         if (_queuedInstructions.value[threadId].orEmpty().any { it.id == item.id }) return
-        upsertFollowup(threadId, item)
+        upsertFollowup(threadId, item, acknowledge = false)
     }
 
     private fun markFollowupState(
@@ -7406,6 +7684,7 @@ class BridgeRepository(private val context: Context) {
         val updated = item.copy(
             state = state,
             reason = reason,
+            awaitingEnqueueAck = item.awaitingEnqueueAck && state == "uncertain",
             blocking = if (state in setOf("started", "steered")) false else item.blocking,
             startedAt = if (state in setOf("started", "steered")) startedAt else item.startedAt,
         )

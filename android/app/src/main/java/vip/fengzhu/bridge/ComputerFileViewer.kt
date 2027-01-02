@@ -138,6 +138,19 @@ private class ViewerText(val text: String, val truncated: Boolean)
 internal fun ComputerFileViewer(vm: BridgeViewModel) {
     val view by vm.computerFileView.collectAsState()
     val current = view ?: return
+    var editing by remember(current) { mutableStateOf(false) }
+    if (editing) {
+        val devices by vm.devices.collectAsState()
+        val selected by vm.selectedConnectorId.collectAsState()
+        val name = devices.firstOrNull { it.id == selected }?.name?.takeIf { it.isNotBlank() } ?: "原电脑"
+        DocumentEditor(current, name,
+            load = { vm.repository.openDocumentEdit(current) },
+            save = { snapshot, text -> vm.repository.saveDocumentEdit(current, snapshot, text) },
+            upload = { vm.repository.uploadDocumentEdit(current, it) },
+            discard = { vm.repository.discardDocumentEdit(current, it) },
+            close = { editing = false; vm.refreshFetchedFiles() })
+        return
+    }
     val saving by vm.savingFile.collectAsState()
     val kind = remember(current.file) { computerFileKind(current.file.name) }
     val context = LocalContext.current
@@ -277,6 +290,7 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                                         maxLines = 1,
                                     )
                                 }
+                                DocumentEditButton(current, chromeInk) { editing = true }
                                 IconButton({ vm.saveToDownloads(current.file) }, Modifier.size(38.dp), enabled = !saving) {
                                     if (saving) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = chromeAccent)
                                     else Icon(Icons.Default.Download, "保存到手机", Modifier.size(20.dp), tint = chromeInk.copy(alpha = 0.78f))
@@ -381,6 +395,7 @@ internal fun ComputerFileViewer(vm: BridgeViewModel) {
                             Text(current.file.name, color = ViewerPalette.ink, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("手机上的副本 · ${imageSizeLabel(current.file.length())}", color = ViewerPalette.muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
+                        DocumentEditButton(current, ViewerPalette.accent) { editing = true }
                         IconButton({ vm.saveToDownloads(current.file) }, enabled = !saving) {
                             if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = ViewerPalette.accent)
                             else Icon(Icons.Default.Download, "保存到手机", tint = ViewerPalette.ink)
@@ -759,9 +774,9 @@ internal fun FetchedFilesPage(vm: BridgeViewModel, close: () -> Unit) {
     }
     if (clearAll) AlertDialog(
         onDismissRequest = { clearAll = false },
-        title = { Text("清除全部取回的文件？") },
-        text = { Text("只删除手机上的副本，电脑上的文件不受影响；已经保存到「下载」文件夹的也会保留。") },
-        confirmButton = { TextButton({ clearAll = false; vm.clearFetchedFiles() }) { Text("全部清除", color = ViewerPalette.danger) } },
+        title = { Text("清理已取回的文件？") },
+        text = { Text("保留待回传的修改和「下载」里的文件，清除其余手机副本。电脑上的文件不受影响。") },
+        confirmButton = { TextButton({ clearAll = false; vm.clearFetchedFiles() }) { Text("清除", color = ViewerPalette.danger) } },
         dismissButton = { TextButton({ clearAll = false }) { Text("取消") } },
     )
 }
@@ -769,6 +784,14 @@ internal fun FetchedFilesPage(vm: BridgeViewModel, close: () -> Unit) {
 @Composable
 private fun FetchedFileRow(item: FetchedFile, vm: BridgeViewModel) {
     var menu by remember { mutableStateOf(false) }
+    var confirmDelete by remember(item) { mutableStateOf(false) }
+    if (confirmDelete) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("删除待回传的修改？") },
+        text = { Text("删除手机副本后，尚未回传的修改会丢失。电脑上的文件不受影响。") },
+        confirmButton = { TextButton({ confirmDelete = false; vm.deleteFetchedFile(item) }) { Text("删除", color = ViewerPalette.danger) } },
+        dismissButton = { TextButton({ confirmDelete = false }) { Text("取消") } },
+    )
     val time = remember(item.fetchedAt) { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.ROOT).format(java.util.Date(item.fetchedAt)) }
     Row(
         Modifier.fillMaxWidth().clickable { vm.showFetchedFile(item) }.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
@@ -778,7 +801,7 @@ private fun FetchedFileRow(item: FetchedFile, vm: BridgeViewModel) {
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(item.file.name, color = ViewerPalette.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${imageSizeLabel(item.file.length()).ifBlank { "0 KB" }} · $time 取回", color = ViewerPalette.muted, style = MaterialTheme.typography.labelSmall)
+            Text("${imageSizeLabel(item.file.length()).ifBlank { "0 KB" }} · $time ${if (item.pendingEdit) "待回传" else "取回"}", color = if (item.pendingEdit) ViewerPalette.accent else ViewerPalette.muted, style = MaterialTheme.typography.labelSmall)
             Text(item.path, color = ViewerPalette.muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
         }
         Box {
@@ -787,7 +810,7 @@ private fun FetchedFileRow(item: FetchedFile, vm: BridgeViewModel) {
                 DropdownMenuItem({ Text("保存到手机") }, { menu = false; vm.saveToDownloads(item.file) }, leadingIcon = { Icon(Icons.Default.Download, null) })
                 DropdownMenuItem({ Text("用其他应用打开") }, { menu = false; vm.openWithOtherApp(item.file) }, leadingIcon = { Icon(Icons.Default.OpenInNew, null) })
                 DropdownMenuItem({ Text("重新从电脑取回") }, { menu = false; vm.openComputerFile(item.path, item.threadId, force = true) }, leadingIcon = { Icon(Icons.Default.Refresh, null) })
-                DropdownMenuItem({ Text("删除", color = ViewerPalette.danger) }, { menu = false; vm.deleteFetchedFile(item) }, leadingIcon = { Icon(Icons.Default.Delete, null, tint = ViewerPalette.danger) })
+                DropdownMenuItem({ Text("删除", color = ViewerPalette.danger) }, { menu = false; if (item.pendingEdit) confirmDelete = true else vm.deleteFetchedFile(item) }, leadingIcon = { Icon(Icons.Default.Delete, null, tint = ViewerPalette.danger) })
             }
         }
     }

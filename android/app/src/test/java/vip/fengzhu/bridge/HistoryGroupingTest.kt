@@ -5,6 +5,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HistoryGroupingTest {
+    @Test fun aCommandTheUserTurnedDownIsNotAnError() {
+        fun step(id: String, status: String) = HistoryItem(id, 1, "commandExecution", "dir", status, false)
+        for (status in listOf("failed_declined", "declined")) {
+            assertEquals("declined", aggregateStatus(listOf(step("a", "completed"), step("b", status))))
+            assertEquals("已拒绝", itemStatusLabel(status))
+        }
+        assertEquals("failed", aggregateStatus(listOf(step("a", "failed_declined"), step("b", "failed"))))
+        assertEquals("partial", aggregateStatus(listOf(step("a", "failed"), step("b", "failed_declined"))))
+        assertEquals("running", aggregateStatus(listOf(step("a", "failed_declined")), forceRunning = true))
+    }
     @Test
     fun runningStateTargetsTheLatestActivityGroupEvenWhenAReplyFollowsIt() {
         val blocks = groupHistoryItems(listOf(
@@ -153,6 +163,14 @@ class HistoryGroupingTest {
         assertEquals("持续", reasoningEffortLabel("persistent"))
         assertEquals("跟随 Claude 的默认模型，当前是 Opus 5.6", claudeDefaultModelNote("Use the default model (currently Opus 5.6)"))
         assertEquals("桌面会话", claudeDefaultModelNote("桌面会话"))
+        assertEquals("当前 ChatGPT 账号不能用 gpt-6.3-astra，请在模型设置里换一个", knownTurnError("The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."))
+        assertEquals("Codex 额度已用完，恢复后再发", knownTurnError("You've hit your usage limit. Try again at 3:00 PM."))
+        assertEquals(null, knownTurnError("stream disconnected before completion"))
+        assertEquals("默认 · Opus 5.6", claudeDefaultModelShort("默认 · Use the default model (currently Opus 5.6)"))
+        assertEquals("默认", claudeDefaultModelShort("默认 · Use the default model"))
+        assertEquals("Opus 5.6", claudeDefaultModelShort("Opus 5.6"))
+        assertEquals(true, computerFileGone("电脑上找不到这个文件，可能已移动、改名或删除"))
+        assertEquals(false, computerFileGone("电脑没有回应"))
     }
 
     @Test
@@ -205,4 +223,18 @@ class HistoryGroupingTest {
 
     private fun item(id: String, type: String, text: String = id) = HistoryItem(id, 0, type, text, "completed", false)
     private fun orderedItem(id: String, order: Long) = HistoryItem(id, order, "agentMessage", id, "completed", false)
+
+    @Test
+    fun aScreenShowsOnlyItsOwnConversationsRows() {
+        fun row(id: String) = HistoryItem(id, 1L, "agentMessage", id, null, false)
+        val leaving = ThreadRows("a")
+        val opening = ThreadRows("b")
+        val a = OpenHistory("a", listOf(row("a1")))
+        assertEquals(listOf("a1"), leaving.from(a).map { it.id })
+        assertTrue(opening.from(a).isEmpty())
+        val b = OpenHistory("b", listOf(row("b1")))
+        assertEquals(listOf("a1"), leaving.from(b).map { it.id })
+        assertEquals(listOf("b1"), opening.from(b).map { it.id })
+        assertTrue(opening.from(OpenHistory("b")).isEmpty())
+    }
 }

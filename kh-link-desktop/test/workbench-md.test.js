@@ -197,3 +197,27 @@ test('paths on a Mac become file links, including external disks', () => {
   for (const path of ['/Users/me/图表 1.png', 'I:/a/图表 1.png']) assert.match(md.renderMarkdown(`\`${path}\``), /wb-path-pill/, path);
   for (const text of ['/home/me/my folder', 'C:/Program Files']) assert.doesNotMatch(md.renderMarkdown(`\`${text}\``), /wb-path-pill/, text);
 });
+
+test('mobile group links keep remote home filenames intact without linking folders', () => {
+  const file = require.resolve('../src/workbench-md.js');
+  const mobile = { document: { body: { classList: { contains: name => name === 'mobile-wb' } } },
+    markdownit: require('../src/vendor/markdown-it-15.0.3.min.js') };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(file, 'utf8'), { window: mobile });
+  const render = text => mobile.KhWorkbenchMd.renderMarkdown('`' + text + '`');
+  for (const path of ['~/Documents/图表 1.png', '~/Desktop/a.pdf', '~/.config/notes.md', '~/README']) {
+    assert.ok(render(path).includes('data-open-path="' + path + '"'), path);
+  }
+  for (const path of ['~/', '~/Documents', '~//share/a.txt', '~other/home.md', '~/MyApp.app']) {
+    assert.doesNotMatch(render(path), /data-open-path/, path);
+  }
+});
+
+test('attachmentNotes names sent files and leaves the user\'s own paths alone', () => {
+  const id = '3c1c407c-2155-4b43-a761-ed68203b1b0f';
+  assert.equal(md.attachmentNotes(`看看\n\n[风筑附件] 清单.txt (59 bytes)\n附件编号：${id}`), '看看\n\n附件：清单.txt（59 B）');
+  assert.equal(md.attachmentNotes(`[风筑附件] 清单.txt (2048 bytes)\r\n路径：C:\\Temp\\FengzhuAgentBridge\\uploads\\t\\${id}-清单.txt`), '附件：清单.txt（2.0 KB）');
+  assert.equal(md.attachmentNotes(`[khLink 图片附件] a.jpg\n附件编号：${id}\n\n[khLink 图片附件] b.jpg\n附件编号：${id}`), '图片：a.jpg\n\n图片：b.jpg');
+  const own = '[附件] 说明.txt\n路径：C:\\Users\\test\\说明.txt';
+  assert.equal(md.attachmentNotes(own), own);
+  assert.equal(md.attachmentNotes(undefined), '');
+});

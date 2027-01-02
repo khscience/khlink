@@ -1240,6 +1240,8 @@ test('a stale window row or an unavailable button does not fail the remaining An
   const result = await self.antigravityCommand({ action: 'followup.steer_all', args: { threadId: id, ids: [...ids, ids[2]] } });
   assert.deepEqual(calls, queue.map((text) => ['steer', text]));
   assert.equal(result.count, 1);
+  assert.deepEqual(result.requestIds, [ids[2]]);
+  assert.equal(result.acceptedCount, 1);
   assert.deepEqual(result.items.map((item) => item.state), ['desktop_queued', 'started']);
   assert.deepEqual(self.antigravityQueueItems(id).map((item) => item.text), ['第一条']);
 });

@@ -30,6 +30,12 @@ internal fun agentUsageThreads(threads: List<ThreadSummary>, backend: String, co
             !agentUsageIsArchived(thread, phoneArchived, archiving)
     }.distinctBy { it.id }
 
+/** What is already being counted, in its order, followed by what only the full list brought. */
+internal fun agentUsageWithKnown(known: List<ThreadSummary>, listed: List<ThreadSummary>): List<ThreadSummary> {
+    val seen = known.mapTo(HashSet()) { it.id }
+    return known + listed.filter { it.id !in seen }
+}
+
 /** Recheck loaded sessions as the live list or local archive state changes. */
 internal fun agentUsageLiveThreads(loaded: List<ThreadSummary>, live: List<ThreadSummary>,
     phoneArchived: Set<String>, archiving: Map<String, Boolean>): List<ThreadSummary> {

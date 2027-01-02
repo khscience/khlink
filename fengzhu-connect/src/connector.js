@@ -38,7 +38,7 @@ const { MacCodexDesktopSteer } = require('./mac-codex-desktop-steer');
 const { CodexDesktopAnswer, canAnswerDesktopQuestion, desktopQuestionAnswer, questionRolloutState, questionAnswerMatches, pendingDesktopQuestion } = require('./codex-desktop-answer');
 const { resolveCodexStateFile, openCodexStateDb, tableColumns } = require('./codex-state');
 const { AttachmentStore, isImageAttachment } = require('./attachment-store');
-const { FollowupStore, normalizeText, publicItem, waitingForCodexWriter } = require('./followup-store');
+const { FollowupStore, normalizeText, publicItem, waitingForCodexWriter, selectedQueueIds } = require('./followup-store');
 const { runSidebarScript, sidebarError, waitUntil, isPinAlreadyInPosition, pinReorderApplied, pinOrderMap } = require('./desktop-sidebar');
 const { ThreadOwnershipStore } = require('./thread-ownership-store');
 const { CodexSettingsStore } = require('./codex-settings-store');
@@ -104,6 +104,7 @@ const HISTORY_BATCH_MAX_ITEMS = 100;
 // ceiling as a last-resort guard for pathological files, while the normal
 // multi-gigabyte sessions are allowed to finish in the background after the
 // newest tail has been published.
+const FORK_BASE_MAX_BYTES = 64 * 1024 * 1024;
 const HISTORY_FULL_REPLAY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 // A full historical replay must not consume a current pending mobile message
 // merely because an old turn has the same text. Follow-up reconciliation is
@@ -178,6 +179,13 @@ function clipClaudeItemInput(input, maxBytes = 32 * 1024) {
   } catch {
     return undefined;
   }
+}
+
+// A live preview does not run through the command queue. Protect the entire
+// lease (including consent and gaps between frames) on all three transports.
+function desktopSharing(connector) {
+  return !!(connector.ws?.desktopSharing || connector.accountSky?.share?.active ||
+    connector.direct?.session?.skyShare?.active);
 }
 
 class Connector {
@@ -638,10 +646,13 @@ class Connector {
   }
 
   createWebSocket(url, options) {
-    if (process.platform === 'win32' && this.config?.protocolVersion === 2 &&
+    if ((process.platform === 'win32' || process.platform === 'darwin') && this.config?.protocolVersion === 2 &&
         this.config.accountId && this.config.deviceId && this.config.accountKey) {
       const { RelaySocket } = require('./skydive-relay');
       const relay = new RelaySocket(url, options, this.config);
+      relay.on('skyActivity', () => {
+        if (this.ws === relay) this.shareActivityChanged();
+      });
       relay.on('skyUsage', () => {
         if (this.ws === relay && !this.stopping) this.pushCodexUsage(true).catch(e => this.log(e));
       });
@@ -878,8 +889,15 @@ class Connector {
       const text = raw.toString();
       this.noteRelayFrame(text);
       if (this.replayingEvents) {
-        this._replayPendingFrames ||= [];
-        if (this._replayPendingFrames.length < 2000) this._replayPendingFrames.push(text);
+        const pending = this._replayPendingFrames;
+        if (!pending) return;
+        if (pending.length >= 2000) {
+          // Never advance past a dropped durable frame. Reconnect from the last applied cursor.
+          this._replayPendingFrames = null;
+          ws.terminate();
+          return;
+        }
+        pending.push(text);
         return;
       }
       Promise.resolve(this.onFrame(text, { relaySocket: ws })).catch((e) => this.log(e));
@@ -1036,7 +1054,10 @@ class Connector {
   }
 
   send(kind, threadId, value, targetDeviceId = null) {
-    const directSent = this.direct?.send(kind, threadId, value, targetDeviceId) || false;
+    // DirectHub has its own five-second timer. Forward state changes and
+    // targeted replies, but never add a second periodic beat on that channel.
+    const relayBeat = kind === 'connector.presence' && !targetDeviceId && value && !Object.hasOwn(value, 'agents');
+    const directSent = !relayBeat && this.direct?.send(kind, threadId, value, targetDeviceId) || false;
     if (this.ws?.readyState !== WebSocket.OPEN || (this.relayStandby() && kind !== 'connector.presence' && kind !== 'connector.offline')) {
       // The phone ends "waiting"/"running" only on an explicit status frame (a
       // heartbeat that leaves a session out is not one). A change made while the
@@ -1146,41 +1167,35 @@ class Connector {
           this.saveSequence(latestSequence, { force: true });
         } else {
           const replaySocket = this.ws;
+          const pending = [];
           this.replayingEvents = true;
-          this._replayPendingFrames = [];
+          this._replayPendingFrames = pending;
+          const current = () => this.ws === replaySocket && this._replayPendingFrames === pending;
           try {
-            await this.replayEvents();
-          } catch (error) {
-            this.log(error);
-            // Never drain live frames or advance lastSequence past a failed
-            // replay gap; terminate/close the socket so reconnect replays cleanly.
-            if (replaySocket && this.ws === replaySocket) {
+            await this.replayEvents(current);
+            // Keep buffering until the last asynchronous command completes.
+            // A new live command must not move the cursor past one still waiting.
+            while (current() && pending.length) {
+              const queued = pending.shift();
               try {
-                if (typeof replaySocket.terminate === 'function') replaySocket.terminate();
-                else replaySocket.close?.(1011, 'replay failed');
-              } catch {}
-            } else {
-              this.replayingEvents = false;
-              this._replayPendingFrames = null;
+                const seq = Number(JSON.parse(queued)?.sequence);
+                if (Number.isSafeInteger(seq) && seq > 0 && seq <= (this.lastSequence || 0)) continue;
+              } catch { /* let onFrame ignore malformed frame */ }
+              await this.onFrame(queued, { relaySocket: replaySocket });
             }
-            return;
-          }
-          if (replaySocket && this.ws !== replaySocket) {
-            this.replayingEvents = false;
-            this._replayPendingFrames = null;
-            return;
-          }
-          this.replayingEvents = false;
-          const pending = this._replayPendingFrames || [];
-          this._replayPendingFrames = null;
-          for (const queued of pending) {
+          } catch (error) {
+            if (!current()) return;
+            this.log(error);
+            // Leave live frames buffered until close. Another connection owns its own queue.
             try {
-              const parsed = JSON.parse(queued);
-              const seq = Number(parsed?.sequence);
-              if (Number.isSafeInteger(seq) && seq > 0 && seq <= (this.lastSequence || 0)) continue;
-            } catch { /* let onFrame ignore malformed frame */ }
-            try { await this.onFrame(queued, { relaySocket: replaySocket }); } catch (error) { this.log(error); }
+              if (typeof replaySocket?.terminate === 'function') replaySocket.terminate();
+              else replaySocket?.close?.(1011, 'replay failed');
+            } catch {}
+            return;
           }
+          if (!current()) return;
+          this.replayingEvents = false;
+          this._replayPendingFrames = null;
         }
       }
       const sentAt = Date.now();
@@ -1208,7 +1223,7 @@ class Connector {
         !this.stopping && this.config.deviceId === pc;
       if (options.direct || options.key || !live() || socket.disableSkydive) return;
       const { AccountSkydive } = require('./skydive-account');
-      this.accountSky ||= new AccountSkydive();
+      this.accountSky ||= new AccountSkydive({ onActivity: () => this.shareActivityChanged() });
       return this.accountSky.receive({ socket, pc, frame, payload, reply: value => {
         if (live()) this.sendRelay(socket, 'file.result', null, value, frame.sourceDeviceId);
       } });
@@ -1225,6 +1240,10 @@ class Connector {
       this.inFlightCommands.add(inFlight);
       try {
         assertCommandThread(frame.threadId, payload.args?.threadId);
+        if (payload.action === 'file.document.save' && (frame.kind !== 'file.command' || frame.threadId ||
+            (!options.direct && (frame.targetDeviceId !== this.config.deviceId || frame.sequence !== 0)))) {
+          throw Error('请在原电脑的实时文件连接中回传');
+        }
         const args = payload.args;
         const codexSend = args?.threadId && ['turn.start', 'turn.steer', 'followup.enqueue'].includes(payload.action)
           && this.threadBackendId(args.threadId) === 'codex';
@@ -1301,21 +1320,25 @@ class Connector {
     }
   }
 
-  async replayEvents() {
-    let page;
+  async replayEvents(current = () => true) {
     let cursor = this.lastSequence || 0;
-    do {
-      page = await this.api.request(`${this.api.path('/events')}?after=${cursor}&limit=500`);
-      const items = page.items || [];
-      let nextCursor = cursor;
+    const limit = 500;
+    while (current()) {
+      const url = this.api.path('/events') + '?after=' + cursor + '&limit=' + limit;
+      const page = await this.api.request(url);
+      if (!current()) return;
+      const items = page.items;
+      if (!Array.isArray(items) || (!items.length && page.hasMore === true)) throw new Error('Invalid relay replay page');
       for (const frame of items) {
-        await this.onFrame(JSON.stringify(frame));
+        if (!current()) return;
         const seq = Number(frame?.sequence);
-        if (Number.isSafeInteger(seq) && seq > nextCursor) nextCursor = seq;
+        if (!Number.isSafeInteger(seq) || seq <= cursor) throw new Error('Invalid relay replay sequence');
+        await this.onFrame(JSON.stringify(frame));
+        cursor = seq;
       }
-      if (nextCursor <= cursor) break;
-      cursor = nextCursor;
-    } while ((page.items || []).length === 500);
+      // V2 limits both bytes and rows. A short page can still have successors.
+      if (typeof page.hasMore === 'boolean' ? !page.hasMore : items.length < limit) return;
+    }
   }
 
   phoneShellRunner() {
@@ -1333,6 +1356,8 @@ class Connector {
   }
 
   async command(payload, sourceDeviceId = null) {
+    if (payload.action === 'file.document.save')
+      return require('./document-save').saveDocument(payload.args, sourceDeviceId, this.config.deviceId);
     const threadId = payload.args?.threadId;
     // Antigravity follows the unified foreground/background preference for all
     // conversations; queued phone commands inherit changes until they drain.
@@ -3273,7 +3298,8 @@ class Connector {
   }
 
   async steerAllFollowups(threadId, ids, sourceDeviceId) {
-    if (!threadId || !Array.isArray(ids) || ids.length === 0) {
+    const wanted = selectedQueueIds(ids);
+    if (!threadId || !wanted.size) {
       return { accepted: false, acceptedCount: 0, reason: '没有可引导的待发送消息' };
     }
     this.steerAllInFlight ||= new Set();
@@ -3282,7 +3308,6 @@ class Connector {
     }
     this.steerAllInFlight.add(threadId);
     try {
-      const wanted = new Set(ids.map((id) => String(id)));
       const items = this.followups.items
         .filter((item) => item.threadId === threadId && wanted.has(String(item.id)) &&
           (['desktop_queued', 'dispatching', 'started', 'steered'].includes(item.state) || item.state === 'pending' && item.mode === 'queue'))
@@ -3470,6 +3495,69 @@ class Connector {
         });
       }
     }
+  }
+
+  // What a task runs with now: its durable record first, then later choices.
+  currentCodexSettings(threadId) {
+    const latest = this.readThreadSettings(threadId) || {};
+    const cached = this.restoredCodexSettings(threadId, latest);
+    const merged = { ...cached };
+    for (const [key, value] of Object.entries(latest)) {
+      if (value !== null && value !== undefined && value !== '') merged[key] = value;
+    }
+    return effectiveThreadSettings(merged, cached, latest.settingsObservedAt);
+  }
+
+  async modelDefaultEffort(model) {
+    try {
+      const result = await this.codex.request('model/list', { includeHidden: true });
+      const row = (result?.data || result?.models || []).find((item) => item?.id === model || item?.model === model);
+      return row?.defaultReasoningEffort || null;
+    } catch (error) { this.log(error); return null; }
+  }
+
+  // Codex starts a fork with the account's defaults unless told otherwise: the
+  // copy would change model and could even get wider permissions than its source.
+  forkSettingsParams(settings) {
+    let policy = settings.nativeCodexPolicy;
+    if (!policy && settings.permissionMode) {
+      const chosen = threadSettingsUpdateParams('', {}, { permissionMode: settings.permissionMode });
+      policy = nativeCodexPolicy(chosen, chosen.sandboxPolicy, false, chosen.sandboxPolicy.type === 'dangerFullAccess', chosen.approvalPolicy);
+    }
+    if (policy?.unsupported) throw new Error('这个对话在电脑上用的是自定义权限，分叉时没法原样沿用。请先在对话设置里重新点选一次权限模式并保存，再分叉。');
+    const params = nativePermissionParams(policy, true);
+    if (settings.model) params.model = settings.model;
+    if (settings.effort) params.config = { ...params.config, model_reasoning_effort: settings.effort };
+    if (settings.serviceTier) params.serviceTier = settings.serviceTier;
+    return params;
+  }
+
+  // Fork a task, then hand the phone a finished result: its list row and the
+  // conversation so far are on the way before the phone opens it.
+  async forkCodexThread(sourceId) {
+    if (!validThreadId(sourceId)) throw new Error('缺少有效任务 ID');
+    const settings = this.currentCodexSettings(sourceId);
+    // No effort chosen means the model's own default, not the account's global one.
+    if (settings.model && !settings.effort) settings.effort = await this.modelDefaultEffort(settings.model);
+    const result = await this.codex.request('thread/fork', { threadId: sourceId, ...this.forkSettingsParams(settings) });
+    const thread = result?.thread || {};
+    if (!validThreadId(thread.id)) throw new Error('Codex 没有返回分叉出来的新任务');
+    if (thread.path) (this.rolloutFilesByThread ||= new Map()).set(thread.id, thread.path);
+    // A fork request cannot carry plan mode; the copy's first turn does.
+    if (publicThreadSettings(settings).desiredCollaborationMode === 'plan') {
+      const initial = { collaborationMode: 'plan' };
+      this.recordCodexSettings(thread.id, { ...this.threadState.get(thread.id), ...initial,
+        settingsOverrides: updatedThreadSettingsOverrides(null, initial) }, true);
+    }
+    try {
+      await this.syncThreadMetadata(thread, false, true);
+      this.requestHistoryBackfill(thread.id);
+    } catch (error) { this.log(error); }
+    // Forking leaves the copy loaded, and so locked, in our own Codex: Codex
+    // Desktop could not open it. Let go of it as after a phone turn.
+    this.mobileOwnedThreads.add(thread.id);
+    this.afterMobileTurn(thread.id).catch((error) => this.log(error));
+    return { threadId: thread.id, forkedFromId: sourceId };
   }
 
   async afterMobileTurn(threadId) {
@@ -3901,13 +3989,7 @@ class Connector {
       // overwrite the newer rollout value and making the phone label appear
       // to flip between strengths.  Keep cached fields only as fallbacks for
       // values that are genuinely absent from the durable record.
-      const latest = this.readThreadSettings(args.threadId) || {};
-      const cached = this.restoredCodexSettings(args.threadId, latest);
-      const merged = { ...cached };
-      for (const [key, value] of Object.entries(latest)) {
-        if (value !== null && value !== undefined && value !== '') merged[key] = value;
-      }
-      return publicThreadSettings(effectiveThreadSettings(merged, cached, latest.settingsObservedAt));
+      return publicThreadSettings(this.currentCodexSettings(args.threadId));
     }
     if (action === 'thread.list') return this.codex.request('thread/list', { limit: Math.min(args.limit || 30, 100), cursor: args.cursor || null, archived: args.archived || false });
     if (action === 'thread.read') return this.readRecentCodexThread(args.threadId);
@@ -4039,7 +4121,7 @@ class Connector {
       this.emit('context.compaction', threadId, { threadId, status: 'started', updatedAt: Date.now() });
       return result;
     }
-    if (action === 'thread.fork') return this.codex.request('thread/fork', { threadId: args.threadId });
+    if (action === 'thread.fork') return this.forkCodexThread(args.threadId);
     if (action === 'thread.rollback') return this.codex.request('thread/rollback', { threadId: args.threadId, numTurns: args.numTurns || 1 });
     if (action === 'thread.rename') return this.renameCodexOnDesktop(args.threadId, args.name);
     if (action === 'thread.pin') return this.pinCodexOnDesktop(args.threadId, Boolean(args.pinned));
@@ -5166,6 +5248,15 @@ class Connector {
     } catch (error) { this.log(error); return false; }
   }
 
+  // The thread list can keep saying `active` after a turn ended with an error.
+  // Once the end was seen here, the stored row must say so too: a phone that
+  // was offline then has nothing else to go by and showed the task running.
+  settledThread(thread) {
+    const status = this.desktopStatuses?.get(thread?.id);
+    if (!isActiveThread(thread) || !isTerminalThreadStatusValue(status) || this.desktopQuietStatuses?.has(thread.id)) return thread;
+    return { ...thread, status };
+  }
+
   async syncThreadMetadata(thread, archived, indexChanged = false) {
     // All upload paths (including full history and opening a conversation)
     // must preserve Desktop pins. Raw app-server threads have no pin fields.
@@ -5173,11 +5264,13 @@ class Connector {
     const decorated = archived || isSubagentThread(thread)
       ? applyDesktopPin(thread, null)
       : pins ? applyDesktopPin(thread, pins) : thread;
-    const meta = normalizeThread({ ...decorated, archived }); const id = meta.id;
+    const meta = normalizeThread(this.settledThread({ ...decorated, archived })); const id = meta.id;
     const file = this.rolloutFilesByThread?.get(id) || thread.path || localCodexThread(id).path;
     const release = file ? await holdFile(file) : null;
     const activityAt = readConversationActivityAt(file);
-    if (activityAt !== null) { meta.activityAt = activityAt; meta.updatedAt = activityAt; }
+    // 0: nothing was said in it yet (a fresh fork). Its creation time then, or
+    // the phone files it under 1970, below every other conversation.
+    if (activityAt !== null) { meta.activityAt = activityAt || meta.createdAt || 0; meta.updatedAt = meta.activityAt; }
     const evidence = readRolloutEvidence(file);
     release?.();
     const waiting = this.desktopApprovalPrompts?.get(id)
@@ -5335,7 +5428,7 @@ class Connector {
         this.desktopTitles.set(thread.id, meta.title);
         // Several desktop conversations can arrive or finish between polls.
         // Only acknowledged uploads count as seen, including after a rename.
-        const signature = threadPollSignature(thread);
+        const signature = threadPollSignature(this.settledThread(thread));
         const previous = this.realtimeThreads.get(thread.id);
         if (!previous || previous.signature !== signature || titleChanged || this.archivedSynced?.has(thread.id)) {
           const hidden = Boolean(thread.archived) || isSubagentThread(thread);
@@ -6370,7 +6463,9 @@ class Connector {
     const previousIsFresh = previous?.version >= HISTORY_BACKFILL_VERSION &&
       sameFile && previous.size === stat.size && Number(previous.activityAt) === activityAt &&
       (!checkpoint || checkpointValid);
-    if (previousIsFresh && previous.stage === 'full') {
+    const forkBase = readRolloutForkBase(file);
+    const forkBaseMissing = Boolean(forkBase) && previous?.forkBase !== forkBase.threadId;
+    if (previousIsFresh && previous.stage === 'full' && !forkBaseMissing) {
       return { synced: true, queued: false, threadId, mode: 'full-history', already: true };
     }
     // Very large rollouts intentionally stop after their bounded recent tail.
@@ -6403,6 +6498,9 @@ class Connector {
     }
     const promise = (async () => {
       let fullCompleted = tailStart === 0;
+      const forkMark = forkBase ? { forkBase: forkBase.threadId } : {};
+      // Older messages first, so the phone never shows the fork as empty.
+      if (forkBaseMissing) await this.syncForkBase(threadId, forkBase);
       const tailResult = await this.syncDesktopRollout(threadId, file, {
         allowBackfill: true,
         startOffset: tailStart,
@@ -6441,7 +6539,7 @@ class Connector {
         if (nextHash) {
           this.historyBackfills.set(threadId, { version: HISTORY_BACKFILL_VERSION, file, size: tailSyncedOffset,
             activityAt: Number(readConversationActivityAt(file)) || 0, stage: 'full',
-            checkpoint: { offset: tailSyncedOffset, hash: nextHash } });
+            checkpoint: { offset: tailSyncedOffset, hash: nextHash }, ...forkMark });
           this.saveHistoryDigests();
         }
         return;
@@ -6460,6 +6558,7 @@ class Connector {
           size: deferred.size,
           activityAt: Number(readConversationActivityAt(file)) || 0,
           stage: 'recent-tail-only',
+          ...forkMark,
         });
         this.saveHistoryDigests();
         this.emit('history.updated', threadId, {
@@ -6491,7 +6590,7 @@ class Connector {
       const checkpointHash = rolloutCheckpointHash(file, syncedOffset);
       this.historyBackfills.set(threadId, { version: HISTORY_BACKFILL_VERSION, file,
         size: checkpointHash ? syncedOffset : done.size, activityAt: Number(readConversationActivityAt(file)) || 0, stage: 'full',
-        ...(checkpointHash ? { checkpoint: { offset: syncedOffset, hash: checkpointHash } } : {}) });
+        ...(checkpointHash ? { checkpoint: { offset: syncedOffset, hash: checkpointHash } } : {}), ...forkMark });
       this.saveHistoryDigests();
       this.emit('history.updated', threadId, { threadId, itemCount: 0, updatedAt: Date.now(), fullHistory: true });
     })().catch((error) => {
@@ -6510,6 +6609,66 @@ class Connector {
     });
     this.historyBackfillPromises.set(threadId, promise);
     return { synced: false, queued: true, threadId, mode: 'full-history' };
+  }
+
+  // A fork's rollout starts empty and only names the conversation it continues
+  // and where it left off. Copy those older messages into the fork's own
+  // history: the last FORK_BASE_MAX_BYTES of them, through nested forks too.
+  async syncForkBase(threadId, base, depth = 0) {
+    const file = this.rolloutFilesByThread?.get(base.threadId) || this.findRolloutFile(base.threadId) || localCodexThread(base.threadId).path;
+    if (!file || !fs.existsSync(file)) { this.log(`[fengzhu-connect] fork ${String(threadId).slice(0, 8)}: its source conversation is not on this computer`); return 0; }
+    const release = await holdFile(file);
+    try {
+      let count = 0;
+      const older = depth < 4 ? readRolloutForkBase(file) : null;
+      if (older) count += await this.syncForkBase(threadId, older, depth + 1);
+      const size = fs.statSync(file).size;
+      const end = base.endByte > 0 ? Math.min(base.endByte, size) : size;
+      const start = Math.max(0, end - FORK_BASE_MAX_BYTES);
+      const read = { discardPartialLine: start > 0 && needsPartialRolloutLineDiscard(file, start), holdTrailingPartial: false };
+      const records = async function* () {
+        for await (const line of readRolloutLines(file, start, end, read)) {
+          let record; try { record = JSON.parse(line); } catch { continue; }
+          if (base.endOrdinal !== null && Number(record?.ordinal) >= base.endOrdinal) return;
+          yield { line, record };
+        }
+      };
+      const users = createRolloutUserIndex();
+      for await (const { record } of records()) {
+        if (this.stopping) return count;
+        const payload = record.payload || {};
+        if (record.type !== 'event_msg' || payload.type !== 'user_message') continue;
+        const message = String(payload.message ?? payload.text ?? '').trim();
+        const localImages = Array.isArray(payload.local_images) ? payload.local_images : [];
+        if (message || localImages.length) addRolloutUserIndex(users, { at: Date.parse(record.timestamp) || 0, message, localImages });
+      }
+      let batch = []; let bytes = 12; let lastTime = 0; let sameTime = 0;
+      const flush = async () => { if (batch.length) await this.putHistoryItems(threadId, batch); batch = []; bytes = 12; await yieldToEventLoop(); };
+      for await (const { line, record } of records()) {
+        if (this.stopping) return count;
+        if (isDuplicateRolloutUserCopyIndexed(record, users)) continue;
+        const value = rolloutItem(record, this.asyncQuestionTitleLookup(file));
+        if (!value) continue;
+        const localImages = Array.isArray(record.payload?.local_images) ? record.payload.local_images : [];
+        if (value.type === 'userMessage' && localImages.length) {
+          const images = readHistoryAttachmentPreviews(localImages.map((localPath) => ({
+            name: String(localPath || '').split(/[\\/]/).pop()?.replace(/^[0-9a-f-]{36}-/i, '') || '图片附件',
+            path: String(localPath || ''), mimeType: 'image/png',
+          })));
+          if (images.length) value.images = images;
+        }
+        const time = Date.parse(record.timestamp) || 0;
+        if (!time) continue;
+        sameTime = time === lastTime ? sameTime + 1 : 0; lastTime = time;
+        const id = record.payload?.id || crypto.createHash('sha256').update(line).digest('hex');
+        const item = { id, order: time * 1000 + sameTime, createdAt: time, ...await this.historyItemFrame(threadId, id, value) };
+        const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1;
+        if (batch.length && (batch.length >= HISTORY_BATCH_MAX_ITEMS || bytes + itemBytes > HISTORY_BATCH_MAX_BYTES)) await flush();
+        batch.push(item); bytes += itemBytes; count += 1;
+      }
+      await flush();
+      return count;
+    } finally { release(); }
   }
 
   findRolloutFile(threadId) {
@@ -7125,12 +7284,11 @@ class Connector {
     const due = full || this.presenceFullDue || signature !== this.presenceSignature
       || !(sentAt - (this.presenceFullAt || 0) < PRESENCE_FULL_MS);
     if (due) {
-      this.presenceFullDue = false; this.presenceSignature = signature; this.presenceFullAt = sentAt;
-      this.presenceBeatAt = sentAt;
+      this.presenceFullDue = false;
+      noteFullPresence(this, payload, signature);
       this.emit('connector.presence', null, payload);
     } else if (presenceBeatDue(this.presenceBeatAt, sentAt)) {
-      this.presenceBeatAt = sentAt;
-      this.emit('connector.presence', null, { deviceName: payload.deviceName, connectorId: payload.connectorId, sentAt, pcLoad: payload.pcLoad });
+      this.emit('connector.presence', null, slimPresence(this, payload));
     }
     return due;
   }
@@ -8073,8 +8231,11 @@ class Connector {
       }
       case 'followup.steer':
       case 'followup.steer_all': {
-        const ids = payload.action === 'followup.steer' ? [args.id] : (Array.isArray(args.ids) && args.ids.length ? args.ids : queue.map((item) => item.id));
-        const picked = queue.filter((item) => ids.includes(item.id));
+        const batch = payload.action === 'followup.steer_all';
+        const ids = selectedQueueIds(batch ? args.ids : [args.id]);
+        const picked = queue.filter((item) => ids.has(item.id));
+        const batchResult = (requestIds) => batch ? { requestIds, acceptedCount: requestIds.length,
+          count: requestIds.length, missingCount: ids.size - picked.length } : {};
         if (!picked.length) return { steered: false, missing: true, backend: 'claude' };
         if (new Set(picked.map(item => this.claudeQueuedDriverArgs(item).driverMode)).size > 1) {
           throw Object.assign(new Error('这些消息的发送模式不同，请分别发送'), { delivery: 'not_sent' });
@@ -8093,19 +8254,22 @@ class Connector {
             this.sendReceipts.update(item.id, { state: 'steered', startedAt: Date.now(), reason: null });
             this.emit('followup.started', threadId, this.sendReceipts.item(this.sendReceipts.get(item.id)));
           }
-          return { ...result, steered: true, count: picked.length, backend: 'claude' };
+          return { ...result, steered: true, count: picked.length, ...batchResult(picked.map(item => item.id)), backend: 'claude' };
         } catch (error) {
           const uncertain = error.delivery !== 'not_sent';
-          let anyUnresolved = false;
+          const confirmed = [];
           for (const item of picked) {
             const current = this.sendReceipts.get(item.id);
-            if (current?.historyId || ['started', 'steered', 'cancelled'].includes(current?.state)) continue;
-            anyUnresolved = true;
+            if (current?.historyId || ['started', 'steered'].includes(current?.state)) {
+              confirmed.push(item.id);
+              continue;
+            }
+            if (current?.state === 'cancelled') continue;
             const row = this.sendReceipts.update(item.id, { state: uncertain ? 'uncertain' : 'failed', reason: uncertain ? SEND_RECEIPT_UNCERTAIN : String(error.message || error) });
             this.emit('followup.failed', threadId, { ...this.sendReceipts.item(row), needsConfirmation: uncertain });
           }
-          if (!anyUnresolved) return { steered: true, backend: 'claude' };
-          return { steered: false, uncertain, failed: !uncertain, backend: 'claude' };
+          if (confirmed.length === picked.length) return { steered: true, ...batchResult(confirmed), backend: 'claude' };
+          return { steered: false, uncertain, failed: !uncertain, ...batchResult(confirmed), backend: 'claude' };
         } finally {
           for (const item of picked) queue.splice(queue.indexOf(item), 1);
           this.saveClaudeQueue(threadId);
@@ -8249,8 +8413,12 @@ class Connector {
     return false;
   }
 
+  shareActivityChanged() {
+    if (!this.stopping) this.writeStatus(this.isConnected(), this.lifecycle);
+  }
+
   canShutdownSafely() {
-    return !this.inFlightCommands?.size && !this.hasActiveTurns() && !this.hasActiveAgentRuns()
+    return !desktopSharing(this) && !this.inFlightCommands?.size && !this.hasActiveTurns() && !this.hasActiveAgentRuns()
       && !this.antigravityAcpRunning?.size && !this._antigravityAcpStarts?.size;
   }
 
@@ -8376,6 +8544,7 @@ class Connector {
         // IDs to preferences or sync them to other clients as user mutes.
         mutedThreads: [...new Set([...(this.mutedThreads?.mutedIds?.() || []),
           ...(this.silentHeartbeatTurns?.keys() || [])])],
+        desktopSharing: desktopSharing(this),
         restartSafe: this.canShutdownSafely(),
         inFlightCommands: this.inFlightCommands?.size || 0,
         connectorPid: process.pid,
@@ -9418,6 +9587,25 @@ function notificationErrorText(notification) {
   return typeof message === 'string' && message.trim() ? message.trim() : '';
 }
 
+// Where a forked rollout takes up its source conversation (Codex "paginated"
+// history), or null for an ordinary one. It is in the first line.
+function readRolloutForkBase(file) {
+  let fd;
+  try {
+    fd = openHeld(file);
+    const buffer = Buffer.alloc(256 * 1024);
+    const text = buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, buffer.length, 0));
+    const newline = text.indexOf('\n');
+    if (newline < 0) return null;
+    const record = JSON.parse(text.slice(0, newline));
+    const base = record?.type === 'session_meta' ? record.payload?.history_base : null;
+    if (!validThreadId(base?.thread_id)) return null;
+    return { threadId: base.thread_id, endByte: Number(base.end_byte_offset) || 0,
+      endOrdinal: Number.isFinite(base.end_ordinal_exclusive) ? base.end_ordinal_exclusive : null };
+  } catch { return null; }
+  finally { if (fd !== undefined) closeHeld(fd); }
+}
+
 function yieldToEventLoop() {
   return new Promise((resolve) => setImmediate(resolve));
 }
@@ -9942,6 +10130,9 @@ function isSubagentThread(thread) {
 // Errors from Codex or the desktop adapter arrive in English; the phone shows
 // them as they are, so the common ones are said in Chinese.
 const PHONE_ERROR_TEXT = [
+  // Codex dropped rollback; its refusal lists every request it knows.
+  [/unknown variant `thread\/rollback`/i, '电脑上这个版本的 Codex 已经取消了回滚功能，可以改用“分叉任务”'],
+  [/unknown variant `[^`]+`, expected one of/i, '电脑上这个版本的 Codex 不支持这个操作'],
   [/already has an active writer/i, '这个任务正被电脑端 Codex 占用，请稍后再试'],
   [/no rollout found for thread id/i, 'Codex 暂时读不到这条原对话的历史，请刷新后再试。'],
   [/Desktop adapter timed out/i, '电脑端 Codex 窗口没有及时响应，请稍后再试'],
@@ -10223,18 +10414,31 @@ function shellCallCommand(args) {
   return typeof command === 'string' ? command : '';
 }
 
+// Codex quotes a command in pieces: 'a='"'b'; "'c' is the one word a='b'; c.
+// Returns that word, or null when the text is not exactly one quoted word.
+function shellWord(text) {
+  if (!/^['"]/.test(text)) return null;
+  const pieces = text.match(/'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s'"\\]+/g) || [];
+  if (pieces.join('') !== text) return null;
+  return pieces.map((piece) => piece[0] === "'" ? piece.slice(1, -1)
+    : piece[0] === '"' ? piece.slice(1, -1).replace(/\\(["\\$`])/g, '$1')
+      : piece[0] === '\\' ? piece.slice(1) : piece).join('');
+}
+
 // ['pwsh.exe', '-Command', 'Get-Content x'] or '"C:\...\pwsh.exe" -Command 'Get-Content x''
 // -> 'Get-Content x': the shell wrapper is noise on a phone screen.
 function commandLine(command) {
   if (!Array.isArray(command)) {
     const text = String(command || '');
-    const match = text.match(/^\s*(?:"[^"]*"|\S+)(?:\s+-(?!c\s|command\s)\S+)*\s+-(?:c|command)\s+([\s\S]+)$/i);
+    const match = text.match(/^\s*("[^"]*"|\S+)(?:\s+-(?!l?c\s|command\s)\S+)*\s+-(?:l?c|command)\s+([\s\S]+)$/i);
     if (!match) return text;
-    const body = match[1].trim();
+    const body = match[2].trim();
+    // A lone backslash in the program's path: not shell quoting, keep the text as it is.
+    if (!/(^|[^\\])\\(?!\\)/.test(match[1])) return shellWord(body) ?? body;
     const quoted = body.match(/^(['"])([\s\S]*)\1$/);
     return quoted ? quoted[2] : body;
   }
-  const flag = command.findIndex((part) => /^-(c|command)$/i.test(String(part)) || String(part) === '/c');
+  const flag = command.findIndex((part) => /^-(l?c|command)$/i.test(String(part)) || String(part) === '/c');
   if (flag >= 0 && flag < command.length - 1) return command.slice(flag + 1).join(' ');
   return command.join(' ');
 }
@@ -10250,7 +10454,8 @@ const FILE_CHANGE_LABELS = { add: '新增', create: '新增', delete: '删除', 
 // Codex's own typed item (event_msg/item_completed), as shown in its UI.
 function typedRolloutItem(item, event = {}) {
   if (!item || typeof item !== 'object') return null;
-  const failed = item.status === 'failed' || item.status === 'declined';
+  // The user said no: not an error. Phones before 0.4.41 look for "fail" and keep saying 失败.
+  const failed = item.status === 'declined' ? 'failed_declined' : item.status === 'failed' ? 'failed' : '';
   switch (item.type) {
     case 'CommandExecution': {
       const command = commandLine(item.command) || (Array.isArray(item.parsed_cmd) ? item.parsed_cmd.map((part) => part?.cmd).filter(Boolean).join('\n') : '');
@@ -10259,18 +10464,18 @@ function typedRolloutItem(item, event = {}) {
       const nonZero = exit !== undefined && exit !== null && Number(exit) !== 0;
       const body = [command, output].filter(Boolean).join('\n\n');
       const took = durationMs(item.duration);
-      return { type: 'commandExecution', ...clip(body || '命令'), status: failed || nonZero ? 'failed' : (item.status || 'completed'),
+      return { type: 'commandExecution', ...clip(body || '命令'), status: failed || (nonZero ? 'failed' : '') || item.status || 'completed',
         ...(nonZero ? { exitCode: Number(exit) } : {}), ...(took !== null ? { durationMs: took } : {}) };
     }
     case 'FileChange': {
       const changes = item.changes && typeof item.changes === 'object' ? Object.entries(item.changes) : [];
       const lines = changes.map(([file, change]) => `${FILE_CHANGE_LABELS[String(change?.type || '').toLowerCase()] || '修改'} ${file}`);
-      return { type: 'fileChange', ...clip(lines.join('\n') || String(item.stdout || '文件变更')), status: failed ? 'failed' : (item.status || 'completed') };
+      return { type: 'fileChange', ...clip(lines.join('\n') || String(item.stdout || '文件变更')), status: failed || item.status || 'completed' };
     }
     case 'McpToolCall': {
       const title = item.arguments?.title || item.title || '';
       const name = [item.server, item.tool].filter(Boolean).join(' · ');
-      return { type: 'mcpToolCall', ...clip([name, title].filter(Boolean).join('\n') || '工具调用'), status: failed ? 'failed' : (item.status || 'completed') };
+      return { type: 'mcpToolCall', ...clip([name, title].filter(Boolean).join('\n') || '工具调用'), status: failed || item.status || 'completed' };
     }
     case 'WebSearch': {
       const query = item.query || item.action?.query || '';
@@ -10282,7 +10487,7 @@ function typedRolloutItem(item, event = {}) {
       // Codex Desktop writes compaction only once it has finished, with its start and end times.
       const started = Number(event.started_at_ms); const completed = Number(event.completed_at_ms);
       const took = started > 0 && completed >= started ? completed - started : null;
-      return { type: 'contextCompaction', ...clip('上下文已自动压缩'), status: 'completed', ...(took !== null ? { durationMs: took } : {}) };
+      return { type: 'contextCompaction', ...clip('上下文已压缩'), status: 'completed', ...(took !== null ? { durationMs: took } : {}) };
     }
     default:
       return null;
@@ -10307,7 +10512,7 @@ function extractRolloutText(payload) {
 }
 
 const PRESENCE_FULL_MS = 60_000;
-const { presenceBeatDue } = require('./presence-beat');
+const { presenceBeatDue, noteFullPresence, slimPresence } = require('./presence-beat');
 
 // What a presence says, without what changes every second on its own: the
 // time, the PC load, and each live thread's observation time (a running Claude
@@ -10331,4 +10536,4 @@ usageSummary.install(Connector);
 usageDashboard.install(Connector);
 hermesSync.install(Connector);
 
-module.exports = { Connector, threadSettingsUpdateParams, modeSettings, presenceSignature, PRESENCE_FULL_MS, codexUsageSignature, USAGE_HEARTBEAT_MS, phoneErrorText, typedRolloutItem, describeApproval, normalizeDesktopApprovalPrompt, matchDesktopApprovalChoice, approvalOptions, normalizeMobileInputRequest, semanticAnswerResult, assertCommandThread, isActiveThread, isTerminalThreadStatus, isExplicitTerminalThreadStatus, threadPollSignature, sessionThreadId, isHiddenRollout, chunkByEncodedSize, rolloutItem, rolloutStatus, rolloutUserText, isDuplicateRolloutUserCopy, rolloutErrorText, notificationErrorText, shouldDiscardPartialRolloutLine, notificationStatus, contextCompactionStatus, rolloutCompactionStatus, mobileOwnedStatus, desktopOwnedStatus, latestRolloutStatus, latestRolloutStatusEvidence, readRolloutEvidence, recentRolloutFiles, readHistoryAttachmentPreviews, codexInput, withAttachmentContext, stripLocalImageMarkup, readRolloutLines, HISTORY_RECENT_TAIL_BYTES, HISTORY_BACKFILL_VERSION, HISTORY_FULL_REPLAY_MAX_BYTES, ROLLOUT_STREAM_CHUNK_BYTES, DESKTOP_STATUS_REACTIVATE_GRACE_MS, DESKTOP_STATUS_IDLE_GRACE_MS };
+module.exports = { Connector, threadSettingsUpdateParams, modeSettings, presenceSignature, PRESENCE_FULL_MS, codexUsageSignature, USAGE_HEARTBEAT_MS, phoneErrorText, typedRolloutItem, describeApproval, commandLine, normalizeDesktopApprovalPrompt, matchDesktopApprovalChoice, approvalOptions, normalizeMobileInputRequest, semanticAnswerResult, assertCommandThread, isActiveThread, isTerminalThreadStatus, isExplicitTerminalThreadStatus, threadPollSignature, sessionThreadId, isHiddenRollout, chunkByEncodedSize, rolloutItem, rolloutStatus, rolloutUserText, isDuplicateRolloutUserCopy, rolloutErrorText, notificationErrorText, shouldDiscardPartialRolloutLine, notificationStatus, contextCompactionStatus, rolloutCompactionStatus, mobileOwnedStatus, desktopOwnedStatus, latestRolloutStatus, latestRolloutStatusEvidence, readRolloutEvidence, recentRolloutFiles, readHistoryAttachmentPreviews, codexInput, withAttachmentContext, stripLocalImageMarkup, readRolloutLines, HISTORY_RECENT_TAIL_BYTES, HISTORY_BACKFILL_VERSION, HISTORY_FULL_REPLAY_MAX_BYTES, ROLLOUT_STREAM_CHUNK_BYTES, DESKTOP_STATUS_REACTIVATE_GRACE_MS, DESKTOP_STATUS_IDLE_GRACE_MS };

@@ -1,5 +1,11 @@
 # khLink 手机更新
 
+## 发布前核验
+
+运行 `ops/publish-release.sh --android` 时，脚本用 Android SDK 的 `aapt2 dump badging` 读取最终 APK 的包名、版本名、版本号和调试标记。只有正式包名 `vip.fengzhu.bridge`、版本与当前 Gradle 配置一致、未标记可调试且核验期间未被替换的 APK 才会复制到发布目录。发布机器需能通过 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、系统默认目录或 PATH 找到 aapt2。
+
+如果提示版本不匹配，请重新运行 `:app:assembleRelease`，再核对签名与测试记录。相同版本号的两次编译仍需用验收记录里的 SHA-256 区分。
+
 ## 下载源
 
 Android 0.1.298 起，更新包优先从独立的公开分发仓库下载，顺序如下：

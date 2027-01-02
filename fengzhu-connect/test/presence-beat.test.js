@@ -60,6 +60,71 @@ test('a lock or wake setting change immediately sends a full presence', () => {
   assert.equal(connector.publishPresence({ sentAt: 8000 }), true);
 });
 
+for (const mode of ['relay', 'direct', 'both']) {
+  test(mode + ' mode recovers a dropped lock or unlock in two slim beats without forcing extra full frames', async () => {
+    const state = { cpu: 1, active: [], owners: [], screen: { supported: true, locked: true, lockId: 'one' } };
+    const { connector, sent } = connectorWith(state);
+    let publish = sentAt => connector.publishPresence({ sentAt });
+    if (mode !== 'relay') {
+      const { DirectHub } = require('../src/direct-hub');
+      const { decryptJson, ready } = require('../src/crypto');
+      await ready();
+      const key = require('node:crypto').randomBytes(32).toString('base64');
+      const hub = Object.create(DirectHub.prototype);
+      connector.config = { deviceId: 'pc-1' };
+      hub.connector = connector;
+      hub.session = {
+        authenticated: true, deviceId: 'phone', key, sequence: 0, channel: { readyState: 'open' },
+        framed: { send(raw) {
+          const frame = JSON.parse(raw);
+          sent.push([frame.kind, decryptJson(key, frame)]);
+          return true;
+        } },
+      };
+      if (mode === 'direct') {
+        publish = sentAt => hub.sendPresence({ sentAt });
+      } else {
+        // With both connections up, the relay and the direct hub each tick.
+        connector.direct = hub;
+        connector.ws = { readyState: 1 };
+        const relayed = [];
+        connector.sendRelay = (_ws, kind, _threadId, value) => relayed.push([kind, value]);
+        delete connector.emit;
+        publish = sentAt => {
+          const full = connector.publishPresence({ sentAt });
+          hub.sendPresence({ sentAt: sentAt + 50 });
+          assert.equal(sent.length, relayed.length, 'no duplicate direct frames');
+          if (sent.length) {
+            const [, value] = relayed.shift();
+            assert.deepEqual(sent[0][1].screen, value.screen);
+          }
+          return full;
+        };
+      }
+    }
+
+    for (const start of [10_000, 26_000]) {
+      assert.equal(publish(start), true);
+      assert.ok(sent.shift()[1].agents); // simulate losing this frame
+      assert.equal(publish(start + 1_000), false);
+      assert.equal(sent.length, 0);
+      for (const delta of [5_000, 10_000, 15_000]) {
+        assert.equal(publish(start + delta), false);
+        assert.equal(sent.length, 1);
+        const [kind, beat] = sent.shift();
+        assert.equal(kind, 'connector.presence');
+        assert.ok(beat.sentAt >= start + delta && beat.sentAt <= start + delta + 50);
+        assert.deepEqual(beat.screen, delta === 15_000 ? undefined : state.screen);
+        assert.equal(beat.agents, undefined);
+        assert.equal(beat.threadOwners, undefined);
+      }
+      state.screen = { supported: true, locked: false, lockId: null };
+    }
+    assert.equal(publish(26_000 + PRESENCE_FULL_MS), true);
+    assert.ok(sent.shift()[1].agents);
+  });
+}
+
 test('the statuses of running turns are repeated every few seconds, not every second', () => {
   const connector = Object.create(Connector.prototype);
   const sent = [];

@@ -30,4 +30,17 @@ class CompactionLiveTest {
         assertTrue(retireLongAbsentBusyStatuses(current, emptySet(), absentSince, 1_000L, emptyMap(), graceMs = 90_000L).isEmpty())
         assertEquals(setOf("thread-1"), retireLongAbsentBusyStatuses(current, emptySet(), absentSince, 91_000L, emptyMap(), graceMs = 90_000L))
     }
+
+    @Test fun aRequestedCompactionIsNotShownAsANewReply() {
+        assertEquals("compacting", statusDuringRequestedCompaction("mobile_running", 1_000L, 5_000L))
+        assertEquals("completed", statusDuringRequestedCompaction("completed", 1_000L, 5_000L))
+        // Codex compacting by itself in the middle of a turn, or a request long over.
+        assertEquals("mobile_running", statusDuringRequestedCompaction("mobile_running", null, 5_000L))
+        assertEquals("mobile_running", statusDuringRequestedCompaction("mobile_running", 1_000L, 1_001L + REQUESTED_COMPACTION_MS))
+    }
+
+    @Test fun conversationsWithoutTextAreCounted() {
+        assertNull(searchWithoutTextNote(0))
+        assertEquals("3 个对话的正文不在电脑上，只查了手机缓存", searchWithoutTextNote(3))
+    }
 }

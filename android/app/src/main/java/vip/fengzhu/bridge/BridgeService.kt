@@ -42,7 +42,7 @@ class BridgeService : Service() {
             val channel = if (connectionStatus) CHANNEL_CONNECTION else CHANNEL_EVENTS
             if (connectionStatus && shownConnection == (title to text)) return@sink
             if (connectionStatus) shownConnection = title to text
-            val id = when { connectionStatus -> 1001; approval -> 1101; else -> (System.currentTimeMillis() % 100000).toInt() }
+            val id = when { connectionStatus -> 1001; approval -> 1101; else -> 200_000 + (System.currentTimeMillis() % 100_000).toInt() }
             manager.notify(id, notification(title, text, approval, channel, if (approval) repository.approval.value else null))
         }
         repository.computerLockNotificationSink = { source, name, locked ->

@@ -23,7 +23,7 @@ function cpuPercent(before, after) {
 
 /** GPU utilisation from an `nvidia-smi --format=csv,noheader,nounits` line (busiest GPU). */
 function gpuPercent(line) {
-  const values = String(line).split(/[,\r\n]+/).map((part) => Number(part.trim())).filter(Number.isFinite);
+  const values = String(line).split(/[,\r\n]+/).map(part => part.trim()).filter(Boolean).map(Number).filter(Number.isFinite);
   return values.length ? percent(Math.max(...values)) : null;
 }
 
@@ -32,10 +32,14 @@ class PcLoad {
     this.intervalMs = intervalMs; this.spawnFn = spawnFn; this.log = log;
     this.cpu = null; this.gpu = null; this.mem = null; this.at = 0;
     this.gpuFailures = 0; this.gpuAt = 0;
+    // nvidia-smi -l accepts whole seconds even if CPU samples are more frequent.
+    this.gpuIntervalMs = Math.max(1, Math.round(intervalMs / 1000)) * 1000;
   }
 
   start() {
     if (this.timer) return;
+    this.stopped = false;
+    this.gpuFailures = 0;
     let previous = cpuTimes();
     const sample = () => {
       const now = cpuTimes();
@@ -50,11 +54,11 @@ class PcLoad {
   }
 
   startGpu() {
-    if (this.stopped || this.gpuFailures >= 3) return;
-    const seconds = Math.max(1, Math.round(this.intervalMs / 1000));
+    if (this.stopped || this.gpuChild || this.gpuFailures >= 3) return;
+    const seconds = this.gpuIntervalMs / 1000;
     let child;
     try {
-      child = this.spawnFn('nvidia-smi', ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits', '-l', String(seconds)],
+      child = this.spawnFn('nvidia-smi', ['--query-gpu=index,utilization.gpu', '--format=csv,noheader,nounits', '-l', String(seconds)],
         { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch { this.gpuFailures += 1; return; }
     this.gpuChild = child;
@@ -67,13 +71,30 @@ class PcLoad {
       process.once('exit', this.exitHook);
     }
     let buffer = '';
+    const seen = new Set();
     child.stdout?.setEncoding?.('utf8');
     child.stdout?.on('data', (chunk) => {
+      if (this.gpuChild !== child || this.stopped) return;
+      const now = Date.now();
       buffer += chunk; let newline;
       while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        const value = gpuPercent(line);
-        if (value !== null) { this.gpu = value; this.gpuAt = Date.now(); this.gpuFailures = 0; }
+        const line = buffer.slice(0, newline).trim(); buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        // One row per GPU, even when stdout splits or combines samples.
+        // Seeing a GPU twice starts a new poll. Never count a GPU index as load.
+        const pair = line.match(/^\s*(\d+)\s*,\s*(.*)$/);
+        const id = pair ? pair[1] : 'single';
+        if (!seen.size || seen.has(id)) {
+          seen.clear();
+          this.gpu = null;
+        }
+        seen.add(id);
+        const value = gpuPercent(pair ? pair[2] : line);
+        if (value !== null) {
+          this.gpu = this.gpu === null ? value : Math.max(this.gpu, value);
+          this.gpuAt = now;
+          this.gpuFailures = 0;
+        }
       }
     });
     const retry = () => {
@@ -81,13 +102,17 @@ class PcLoad {
       this.gpuChild = null; this.gpu = null;
       if (this.stopped) return;
       this.gpuFailures += 1; // no NVIDIA GPU / driver: give up after a few tries
-      const timer = setTimeout(() => this.startGpu(), 60_000); timer.unref?.();
+      this.gpuRetry = setTimeout(() => this.startGpu(), 60_000);
+      this.gpuRetry.unref?.();
     };
     child.on('error', retry); child.on('exit', retry);
   }
 
   stop() {
     this.stopped = true;
+    clearTimeout(this.gpuRetry); this.gpuRetry = null;
+    this.at = this.gpuAt = 0;
+    this.gpu = null;
     clearInterval(this.timer); this.timer = null;
     try { this.gpuChild?.kill(); } catch { /* gone */ }
     this.gpuChild = null;
@@ -97,7 +122,7 @@ class PcLoad {
   /** Latest sample for the phone; null before the first one. GPU null without an NVIDIA GPU. */
   snapshot() {
     if (!this.at) return null;
-    const gpuFresh = this.gpuAt && Date.now() - this.gpuAt < 4 * this.intervalMs;
+    const gpuFresh = this.gpuAt && Date.now() - this.gpuAt < 4 * this.gpuIntervalMs;
     return { cpu: this.cpu, gpu: gpuFresh ? this.gpu : null, mem: this.mem, at: this.at };
   }
 }

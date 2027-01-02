@@ -170,12 +170,25 @@ internal class DirectPeer(context: Context, private val receive: (String) -> Uni
                             runCatching { value.close() }
                             return
                         }
+                        // OPEN can arrive both through the observer and through
+                        // the immediate state check below. Send a single hello.
+                        val reported = AtomicBoolean()
+                        val closing = AtomicBoolean()
+                        fun notifyOpen() {
+                            if (!closed && !closing.get() && reported.compareAndSet(false, true)) {
+                                opened()
+                                wake.trySend(Unit)
+                            }
+                        }
                         value.registerObserver(object : DataChannel.Observer {
                             override fun onBufferedAmountChange(previous: Long) { wake.trySend(Unit) }
                             override fun onStateChange() {
                                 when (value.state()) {
-                                    DataChannel.State.OPEN -> { opened(); wake.trySend(Unit) }
-                                    DataChannel.State.CLOSED -> if (!closed) failed(CHANNEL_CLOSED)
+                                    DataChannel.State.OPEN -> notifyOpen()
+                                    // After a remote stream reset the channel is already
+                                    // unusable. CLOSED can lag until the ICE timeout.
+                                    DataChannel.State.CLOSING, DataChannel.State.CLOSED ->
+                                        if (!closed && closing.compareAndSet(false, true)) failed(CHANNEL_CLOSED)
                                     else -> Unit
                                 }
                             }
@@ -195,7 +208,7 @@ internal class DirectPeer(context: Context, private val receive: (String) -> Uni
                                 value.state() == DataChannel.State.OPEN
                             }
                         }
-                        if (isOpen) { opened(); wake.trySend(Unit) }
+                        if (isOpen) notifyOpen()
                     }
                 }
                 val connection = synchronized(channelLock) {

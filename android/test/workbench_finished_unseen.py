@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from playwright.sync_api import sync_playwright
+from workbench_latest_anchor import wait_until
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = [ROOT / "android/app/src/main/assets/workbench", ROOT / "kh-link-desktop/src"]
@@ -57,7 +58,7 @@ with sync_playwright() as p:
 
     # Opening one here tells the app; the app then takes it off the list.
     page.click('[data-action="select-thread"][data-id="t5"]')
-    page.wait_for_function("viewed.length > 0")
+    wait_until(page, "()=>viewed.length > 0")
     assert page.evaluate("viewed") == [["t5"]]
     page.evaluate("KhWorkbench.setFinishedThreads(['t0', 't3'])")
     page.evaluate("mobileBack()")
@@ -66,12 +67,12 @@ with sync_playwright() as p:
 
     # A group in member pages reports only the member on screen.
     page.click('[data-id="g1"]')
-    page.wait_for_function("viewed.length > 1")
+    wait_until(page, "()=>viewed.length > 1")
     assert page.evaluate("viewed.at(-1)") == ["t0", "t1"], "the shared timeline shows both"
     page.click('#mobile-group-layout [data-mode=split]')
-    page.wait_for_function("viewed.at(-1).join() === 't0'")
+    wait_until(page, "()=>viewed.at(-1).join() === 't0'")
     page.evaluate("(() => { const g = document.querySelector('.wb-split-grid'); g.scrollLeft = g.clientWidth; })()")
-    page.wait_for_function("viewed.at(-1).join() === 't1'")
+    wait_until(page, "()=>viewed.at(-1).join() === 't1'")
     assert not errors, errors
     browser.close()
 print("finished unseen: ok")

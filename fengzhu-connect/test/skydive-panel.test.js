@@ -2,11 +2,66 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { SkydiveShare } = require('../src/skydive-share');
+const { SkydiveShare, startPanel } = require('../src/skydive-share');
+
+test('the packaged panel loads with Windows PowerShell even under a PowerShell 7 parent', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const intercepted = Error('compile only');
+  assert.throws(() => startPanel((exe, args, opts) => {
+    assert.equal(opts.windowsHide, true);
+    assert.equal(args[args.indexOf('-ExecutionPolicy') + 1], 'RemoteSigned');
+    assert.equal(args.at(-2), '-File');
+    assert.equal(args.at(-1), path.resolve(__dirname, '../scripts/skydive-share.ps1'));
+    execFileSync(exe, [...args, '-CompileOnly'], { windowsHide: true, timeout: 40000 });
+    throw intercepted; // Never open a consent panel on the development desktop.
+  }), error => error === intercepted);
+});
 
 // Opt in on an unlocked test desktop. Exercise the same hidden PowerShell
 // startup as the connector and verify the actual top-level consent window.
 if (process.platform === 'win32' && process.env.KHLINK_TEST_SKY_WINDOW === '1') {
+  test('Freefall literal commands require a writable Windows editor on the shared display', () => {
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', `
+      $ErrorActionPreference='Stop'
+      & ./skydive-share.ps1 -CompileOnly
+      $type = [KhLink.SkydiveShare]
+      $method = $type.GetMethod('FreefallEditor',[Reflection.BindingFlags]'Static,NonPublic')
+      $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $app = (Get-Process -Id $PID).ProcessName
+      $form = [Windows.Forms.Form]::new()
+      $edit = [Windows.Forms.TextBox]::new()
+      $button = [Windows.Forms.Button]::new()
+      $button.Top = 45
+      $form.Controls.AddRange(@($edit,$button))
+      function Check-Editor([bool]$expected,[string]$label) {
+          [Windows.Forms.Application]::DoEvents()
+          $actual = $method.Invoke($null,@($app,$area))
+          if ($actual -ne $expected) { throw "$label returned $actual" }
+      }
+      try {
+          $form.StartPosition = 'CenterScreen'
+          $form.Show()
+          $form.Activate()
+          if (!$edit.Focus()) { throw 'Could not focus test field' }
+          Check-Editor $true 'editable'
+          if ($method.Invoke($null,@($app,[Drawing.Rectangle]::Empty))) { throw 'outside share' }
+          if ($method.Invoke($null,@('KhLinkNonexistentTarget',$area))) { throw 'other app' }
+          $edit.ReadOnly=$true
+          Check-Editor $false 'read only'
+          $edit.ReadOnly=$false
+          $edit.PasswordChar='*'
+          Check-Editor $false 'password'
+          $edit.PasswordChar=[char]0
+          Check-Editor $true 'editable again'
+          if (!$button.Focus()) { throw 'Could not focus test button' }
+          Check-Editor $false 'button'
+          $form.Hide()
+          Check-Editor $false 'hidden'
+      } finally { $form.Dispose() }
+    `], { cwd: path.resolve(__dirname, '../scripts'), windowsHide: true, timeout: 40000 });
+  });
+
   test('hidden console still displays the Windows consent form before pending', async t => {
     const share = new SkydiveShare();
     t.after(() => share.close());

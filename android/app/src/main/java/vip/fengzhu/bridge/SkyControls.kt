@@ -4,7 +4,9 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.IntOffset
@@ -59,8 +62,40 @@ internal val skyPanelShape = RoundedCornerShape(22.dp)
 
 internal enum class SkyEntryStyle { Rail, Chat, Compact }
 
+// Only store the preferred UI, never a grant. Keep the original Skydive
+// switch even when the user wants to open Freefall instead.
+internal class SkyRemoteDefaults(private val prefs: android.content.SharedPreferences, pc: String) {
+    private val listenKey = "listen.$pc"
+    private val freefallKey = "freefall.$pc"
+    var listen by mutableStateOf(prefs.getBoolean(listenKey, false))
+        private set
+    var freefall by mutableStateOf(prefs.getBoolean(freefallKey, false))
+        private set
+
+    fun changeListen(enabled: Boolean) {
+        if (freefall) return
+        listen = enabled
+        prefs.edit().putBoolean(listenKey, enabled).apply()
+    }
+
+    fun chooseFreefall(enabled: Boolean) {
+        freefall = enabled
+        prefs.edit().putBoolean(freefallKey, enabled).apply()
+    }
+}
+
 @Composable
-internal fun SkyListEntry(style: SkyEntryStyle, active: Boolean, enabled: Boolean, open: () -> Unit) {
+internal fun SkyListEntry(style: SkyEntryStyle, active: Boolean, enabled: Boolean, freefall: Boolean = false,
+    chooseDefault: ((Boolean) -> Unit)? = null, open: () -> Unit) {
+    // An active entry restores the existing session, which may now
+    // show a different tab than the next connection's default.
+    val name = when {
+        active -> "恢复"
+        freefall -> "Freefall"
+        else -> "Skydive"
+    }
+    val switchable = chooseDefault != null && !active && enabled
+    var menu by remember(switchable) { mutableStateOf(false) }
     val palette = KhThemeState.current.palette
     val rail = style == SkyEntryStyle.Rail
     val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
@@ -68,9 +103,11 @@ internal fun SkyListEntry(style: SkyEntryStyle, active: Boolean, enabled: Boolea
     val tint = if (active) palette.accent else if (rail) palette.muted else palette.ink
     Box(Modifier.size(if (label) 96.dp else 48.dp, 48.dp)
         .clip(RoundedCornerShape(12.dp))
-        .clickable(enabled = enabled, role = Role.Button, onClick = open)
+        .combinedClickable(enabled = enabled, role = Role.Button, onClick = open,
+            onLongClickLabel = if (switchable) "选择这台电脑的默认入口" else null,
+            onLongClick = if (switchable) ({ menu = true }) else null)
         .semantics {
-            contentDescription = "Skydive 远程桌面"
+            contentDescription = if (active) "恢复当前远程桌面" else "$name 远程桌面"
             if (active) stateDescription = "共享中，点击恢复"
         }, contentAlignment = Alignment.Center) {
         val glyph: @Composable () -> Unit = {
@@ -79,14 +116,23 @@ internal fun SkyListEntry(style: SkyEntryStyle, active: Boolean, enabled: Boolea
         if (rail || style == SkyEntryStyle.Compact) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 glyph()
-                if (fontScale <= 1.15f) Text("Skydive", color = tint, fontSize = 10.sp, lineHeight = 13.sp,
+                if (fontScale <= 1.15f) Text(name, color = tint, fontSize = 10.sp, lineHeight = 13.sp,
                     fontWeight = FontWeight.Medium, maxLines = 1)
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 glyph()
-                if (label) Text("Skydive", color = tint, fontSize = 13.sp, lineHeight = 18.sp,
+                if (label) Text(name, color = tint, fontSize = 13.sp, lineHeight = 18.sp,
                     fontWeight = FontWeight.Medium, maxLines = 1)
+            }
+        }
+        if (menu && chooseDefault != null) DropdownMenu(true, { menu = false }) {
+            Text("这台电脑的默认入口", Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            for (useFreefall in listOf(false, true)) {
+                DropdownMenuItem(text = { Text(if (useFreefall) "Freefall" else "Skydive") },
+                    trailingIcon = { if (useFreefall == freefall) Icon(Icons.Default.Check, "已选") },
+                    onClick = { menu = false; chooseDefault(useFreefall) })
             }
         }
         if (active) Box(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 5.dp)
@@ -98,7 +144,7 @@ internal fun SkyListEntry(style: SkyEntryStyle, active: Boolean, enabled: Boolea
 // chat or list. Store fractions so moving the keyboard can't strand it offscreen.
 @Composable
 internal fun SkyRestoreButton(position: MutableState<Offset>, microphone: Boolean,
-    streaming: Boolean, restore: () -> Unit) {
+    streaming: Boolean, freefall: Boolean = false, restore: () -> Unit) {
     var current by position
     BoxWithConstraints(Modifier.fillMaxSize().zIndex(10f).safeDrawingPadding().imePadding().padding(10.dp)) {
         val size = 52.dp
@@ -108,15 +154,30 @@ internal fun SkyRestoreButton(position: MutableState<Offset>, microphone: Boolea
         Box(Modifier.offset { IntOffset((current.x * width).roundToInt(), (current.y * height).roundToInt()) }
             .size(size).shadow(6.dp, CircleShape).clip(CircleShape).background(night)
             .pointerInput(width, height) {
-                detectDragGestures { change, delta ->
-                    change.consume()
-                    current = Offset((current.x + delta.x / width).coerceIn(0f, 1f),
-                        (current.y + delta.y / height).coerceIn(0f, 1f))
+                // A busy display can deliver only DOWN and a distant UP. Check
+                // the final displacement before clickable can restore the window.
+                awaitEachGesture {
+                    val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                    var dragging = false
+                    var delta = Offset.Zero
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.singleOrNull() ?: break
+                        if (change.id != down.id || change.isConsumed) break
+                        delta += change.position - change.previousPosition
+                        if (dragging || delta.getDistance() > viewConfiguration.touchSlop) {
+                            dragging = true
+                            change.consume()
+                            current = Offset((current.x + delta.x / width).coerceIn(0f, 1f),
+                                (current.y + delta.y / height).coerceIn(0f, 1f))
+                            delta = Offset.Zero
+                        }
+                    } while (change.pressed)
                 }
             }
             .clickable(role = Role.Button, onClick = restore)
             .semantics {
-                contentDescription = "恢复 Skydive 远程桌面"
+                contentDescription = if (freefall) "恢复 Freefall 远程桌面" else "恢复 Skydive 远程桌面"
                 stateDescription = when {
                     streaming -> "正在传音"
                     microphone -> "语音连接中"
@@ -135,7 +196,7 @@ internal fun SkyRestoreButton(position: MutableState<Offset>, microphone: Boolea
 }
 
 @Composable
-internal fun SkyHeader(name: String, connected: Boolean, pending: Boolean, close: () -> Unit, end: () -> Unit) {
+internal fun SkyHeader(name: String, connected: Boolean, pending: Boolean, close: () -> Unit, freefall: Boolean = false, end: () -> Unit) {
     val c = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().padding(start = 3.dp, end = 12.dp, top = 4.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -144,7 +205,7 @@ internal fun SkyHeader(name: String, connected: Boolean, pending: Boolean, close
             else Icon(Icons.Default.Close, "关闭远程桌面", Modifier.size(22.dp))
         }
         Column(Modifier.weight(1f).padding(end = 6.dp)) {
-            Text("Skydive", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.45).sp)
+            Text(if (freefall) "Freefall" else "Skydive", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.45).sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (connected) {
                     Box(Modifier.size(6.dp).background(if (c.surface.luminance() < .4f) sea else Color(0xFF0C946E), CircleShape))

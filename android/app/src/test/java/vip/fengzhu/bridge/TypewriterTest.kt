@@ -3,10 +3,32 @@ package vip.fengzhu.bridge
 import androidx.compose.animation.core.AnimationVector2D
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TypewriterTest {
+    // Two "上下文已压缩" lines in a row are equally tall: the second one stayed at no height.
+    @Test
+    fun aNewBlockAsTallAsTheOneBeforeItIsStillReported() = kotlinx.coroutines.runBlocking {
+        fun frame(change: () -> Unit) {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot(change)
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        val growth = ReplyGrowth()
+        frame { growth.reset("first", false); growth.measured = 63 }
+        val seen = mutableListOf<Int>()
+        val watching = launch(kotlinx.coroutines.Dispatchers.Unconfined) { growth.measurements.collect { seen += it.second } }
+        // Started over and measured in the same frame, as the list does it.
+        frame { growth.reset("second", true); growth.measured = 63 }
+        kotlinx.coroutines.yield()
+        frame { growth.reset("second", true) }
+        kotlinx.coroutines.yield()
+        watching.cancel()
+        assertEquals(listOf(63, 63), seen)
+        assertEquals(0, growth.shown)
+    }
+
     @Test
     fun heldViewportNeverAnimatesCompensatedRows() {
         val growth = ReplyGrowth()

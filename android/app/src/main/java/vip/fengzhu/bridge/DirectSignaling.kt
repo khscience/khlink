@@ -122,28 +122,38 @@ internal object DirectSignaling {
      */
     suspend fun resume(pcId: String, deviceId: String, key: ByteArray, targets: List<Endpoint>, crypto: CryptoStore, timeoutMs: Long = 4_000): JSONObject {
         require(targets.isNotEmpty()) { "没有可用的电脑地址，请重新扫码" }
-        val id = UUID.randomUUID().toString()
-        val encrypted = crypto.encryptWithKey(key, "direct.resume", null, id,
-            JSONObject().put("pcId", pcId).put("deviceId", deviceId).put("sentAt", System.currentTimeMillis()))
-        val raw = JSONObject().put("v", 1).put("kind", "direct.resume").put("id", id).put("deviceId", deviceId)
-            .put("nonce", encrypted.first).put("ciphertext", encrypted.second).toString().toByteArray(Charsets.UTF_8)
         val job = currentCoroutineContext()
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val start = System.nanoTime()
+        fun elapsed() = (System.nanoTime() - start) / 1_000_000L
+        // The PC remembers each authenticated request id. A lost reply needs
+        // a fresh request, while an earlier reply in this same search is valid.
+        // A delayed retry must not be mistaken for a new connection after
+        // another reply from this search has already succeeded.
+        val searchId = UUID.randomUUID().toString()
+        val pending = mutableSetOf<String>()
         DatagramSocket().use { socket ->
             socket.broadcast = true
-            socket.soTimeout = 300
             var nextSend = 0L
-            while (System.currentTimeMillis() < deadline) {
+            while (elapsed() < timeoutMs) {
                 job.ensureActive()
-                if (System.currentTimeMillis() >= nextSend) {
+                if (elapsed() >= nextSend) {
+                    val id = UUID.randomUUID().toString()
+                    pending.add(id)
+                    val encrypted = crypto.encryptWithKey(key, "direct.resume", null, id,
+                        JSONObject().put("pcId", pcId).put("deviceId", deviceId)
+                            .put("searchId", searchId).put("sentAt", System.currentTimeMillis()))
+                    val raw = JSONObject().put("v", 1).put("kind", "direct.resume").put("id", id).put("deviceId", deviceId)
+                        .put("nonce", encrypted.first).put("ciphertext", encrypted.second).toString().toByteArray(Charsets.UTF_8)
                     for (target in targets) runCatching { socket.send(DatagramPacket(raw, raw.size, InetAddress.getByName(target.host), target.port)) }
-                    nextSend = System.currentTimeMillis() + 1_000
+                    nextSend = elapsed() + 1_000
                 }
+                socket.soTimeout = (minOf(timeoutMs, nextSend) - elapsed()).coerceIn(1L, 300L).toInt()
                 val received = DatagramPacket(ByteArray(16 * 1024), 16 * 1024)
                 try { socket.receive(received) } catch (_: SocketTimeoutException) { continue }
                 val reply = runCatching {
                     val frame = JSONObject(String(received.data, 0, received.length, Charsets.UTF_8))
-                    require(frame.optInt("v") == 1 && frame.optString("kind") == "direct.resume.offer" && frame.optString("id") == id)
+                    val id = frame.getString("id")
+                    require(frame.optInt("v") == 1 && frame.optString("kind") == "direct.resume.offer" && id in pending)
                     crypto.decryptWithKey(key, "direct.resume.offer", null, id, frame.getString("nonce"), frame.getString("ciphertext"))
                 }.getOrNull() ?: continue
                 check(reply.optBoolean("ok")) { reply.optString("error", "电脑拒绝了重连，请重新扫码") }

@@ -50,7 +50,12 @@ with sync_playwright() as pw:
  window.calls=[];window.historyItems={claude:[{id:'reply',type:'agentMessage',text:reply,createdAt:Date.now()}]};
  const prefs={codexMode:'background',claudeMode:'foreground',codexThreadModes:{},autoMinimizeForeground:true,streamReveal:true};
  window.__TAURI__={app:{getVersion:async()=>'0.3.6'},event:{listen:async(name,cb)=>{if(name==='workbench-event')(window.workbenchListeners||=new Set()).add(cb);return ()=>window.workbenchListeners?.delete(cb)}},core:{invoke:async(cmd,args={})=>{
- calls.push({cmd,route:args.route,path:args.relPath}); if(cmd==='workbench_request'){
+ calls.push({cmd,route:args.route,path:args.relPath});
+ if(cmd==='open_remote_controls'){
+   if(Object.keys(args).length) throw Error("unexpected remote settings arguments");
+   return new Promise((resolve,reject)=>{window.finishSettings=resolve;window.rejectSettings=reject});
+ }
+ if(cmd==='workbench_request'){
  const r=args.route;
  const stopMembers=(window.groupMembers || ['codex','hermes']).map(id=>({threadId:id,backend:id,role:id,title:id,status:threads.find(t=>t.id===id).status}));
  const stopGroup={id:'stop-test',name:'停止回归测试',members:stopMembers,log:[],...(window.groupOverrides||{})};
@@ -172,6 +177,25 @@ with sync_playwright() as pw:
         p.locator(sel).first.click()
 
     try:
+        p.wait_for_selector("#wb-stream ol")
+        click('#nav-settings')
+        click('#settings-tab-account')
+        manage = p.locator('#settings-remote-controls')
+        if p.evaluate("/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)"):
+            expect(manage).to_have_text("远控授权")
+            manage.click()
+            expect(manage).to_be_disabled()
+            manage.evaluate("el=>el.click()")
+            assert p.evaluate("calls.filter(c=>c.cmd==='open_remote_controls').length") == 1
+            p.evaluate("finishSettings()")
+            expect(manage).to_be_enabled()
+            manage.click()
+            p.evaluate("rejectSettings('缺少授权工具')")
+            expect(manage).to_be_enabled()
+            expect(p.locator("#toast")).to_have_text("缺少授权工具")
+        else:
+            expect(manage).to_be_hidden()
+        click('#settings-back')
         p.wait_for_selector("#wb-stream ol")
         driver = p.locator('[data-action=choose-codex-driver]')
         assert driver.count() == 0
@@ -551,6 +575,29 @@ with sync_playwright() as pw:
         p.get_by_role('dialog').get_by_role('button', name='用原窗口发送', exact=True).click()
         p.wait_for_function("queuePackets.at(-1)?.args.id === 'ticket' && queuePackets.at(-1).args.sendViaWindowOnce === true")
         p.evaluate("()=>{queueFixtures.codex=[];finishQueue({accepted:true})}")
+        expect(panel).to_have_count(0)
+        # A delayed partial receipt retires just the selected, confirmed rows.
+        p.evaluate("""async()=>{queueFixtures.codex=[
+          {id:'m1',state:'desktop_queued',text:'选择一'},
+          {id:'m2',state:'desktop_queued',text:'选择二'}]
+          await KhWorkbench.refreshCurrent()}""")
+        if not panel.evaluate('p => p.open'):
+            panel.locator('summary').click()
+        all_button = panel.get_by_role('button', name='全部立即引导')
+        all_button.click()
+        p.wait_for_function("queuePackets.at(-1)?.action==='followup.steer_all'")
+        assert p.evaluate("queuePackets.at(-1).args.ids") == ['m1','m2']
+        expect(all_button).to_be_disabled()
+        p.evaluate("""()=>{queueFixtures.codex.shift()
+          queueFixtures.codex.push({id:'m3',state:'desktop_queued',text:'稍后新增'})
+          finishQueue({accepted:true,acceptedCount:3,requestIds:['m1','foreign','m2'],deferred:true,
+            remaining:[{id:'m2',threadId:'codex',state:'desktop_queued'},{id:'m1',threadId:'other',state:'pending'}]})}""")
+        expect(p.locator('#toast')).to_contain_text('已提交 1 条')
+        expect(rows.filter(has_text='选择一')).to_have_count(0)
+        expect(rows.filter(has_text='选择二')).to_be_visible()
+        expect(rows.filter(has_text='稍后新增')).to_be_visible()
+        expect(all_button).to_be_enabled()
+        p.evaluate("async()=>{queueFixtures.codex=[];await KhWorkbench.refreshCurrent()}")
         click('.wb-thread-row[data-id="claude"]')
         p.evaluate("()=>{delete window.queueFixtures;emitStatus('codex','idle')}")
         # Several workbench renders must still install only one document drop handler.

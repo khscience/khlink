@@ -881,6 +881,18 @@ fun historyItemTimestamp(item: HistoryItem): Long? =
     item.createdAt.takeIf { it > 0L }
         ?: (item.order / 1000L).takeIf { it > 1_000_000_000_000L }
 
+/** The rows of the open conversation, with the conversation they belong to. */
+data class OpenHistory(val threadId: String? = null, val items: List<HistoryItem> = emptyList())
+
+/** What one conversation's screen shows: only its own rows, and its last ones while another opens over it. */
+class ThreadRows(private val threadId: String) {
+    private var last: List<HistoryItem> = emptyList()
+    fun from(open: OpenHistory): List<HistoryItem> {
+        if (open.threadId == threadId) last = open.items
+        return last
+    }
+}
+
 data class HistoryLoadState(
     val threadId: String? = null,
     val loading: Boolean = false,
@@ -1244,6 +1256,10 @@ data class UpdateInfo(val versionName: String, val versionCode: Int, val url: St
     /** What every version since the installed one changes, newest first (skipped versions included). */
     val noteGroups: List<UpdateNoteGroup> = if (notes.isEmpty()) emptyList() else listOf(UpdateNoteGroup(versionName, notes)))
 
+/** Titles and mirrors can change independently of a signed APK. */
+fun UpdateInfo.samePackageAs(other: UpdateInfo): Boolean =
+    versionCode == other.versionCode && versionName == other.versionName && sha256.equals(other.sha256, ignoreCase = true)
+
 /** One version's changes in the update prompt. */
 data class UpdateNoteGroup(val version: String, val notes: List<String>)
 
@@ -1332,10 +1348,44 @@ fun shouldPromptUpdateImmediately(
     readyToInstall: Boolean,
 ): Boolean = manual || !autoDownloadEnabled || readyToInstall
 
-data class QuotaSnapshot(val remainingPercent: Int, val resetAt: Long?)
+/** [windowMins] is how long the quota lasts: a week, or 30 days on a free account. */
+data class QuotaSnapshot(val remainingPercent: Int, val resetAt: Long?, val windowMins: Int = 0)
+
+/** "周额度", or "月额度" for a free account's 30-day quota. */
+fun codexQuotaTitle(windowMins: Int): String = if (windowMins >= 28 * 1440) "月额度" else "周额度"
 
 /** A cached quota whose reset time has passed describes a window that has since started over. */
-fun QuotaSnapshot.current(now: Long): QuotaSnapshot = if (resetAt != null && resetAt <= now) QuotaSnapshot(100, null) else this
+fun QuotaSnapshot.current(now: Long): QuotaSnapshot = if (resetAt != null && resetAt <= now) copy(remainingPercent = 100, resetAt = null) else this
+
+/** One line of Codex's quota as the screens show it. */
+data class CodexQuotaLine(val title: String, val remaining: Int?, val reset: String?, val short: Boolean)
+
+/**
+ * The quotas this Codex account has, the 5-hour one first: a Plus account has
+ * both, a free one only its month. A 5-hour window that has run out while the
+ * screen stayed open has started over.
+ */
+fun CapabilityState.codexQuotaLines(now: Long, resetText: (Long) -> String): List<CodexQuotaLine> = buildList {
+    quotaShort?.current(now)?.let { add(CodexQuotaLine("5小时", it.remainingPercent, fiveHourResetLabel(it.resetAt, now, it.remainingPercent), true)) }
+    if (isEmpty() || weeklyRemainingPercent != null)
+        add(CodexQuotaLine(codexQuotaTitle(quotaWindowMins), weeklyRemainingPercent, weeklyResetAt?.let { "重置 ${resetText(it)}" }, false))
+}
+
+/** Codex's windows from one rate limit report: the 5-hour one and the longest (a week, or a free account's month). */
+internal fun codexQuotaWindows(limits: org.json.JSONObject?): Pair<QuotaSnapshot?, QuotaSnapshot?> {
+    fun read(value: org.json.JSONObject): QuotaSnapshot? {
+        fun percent(key: String) = value.optDouble(key, Double.NaN).takeUnless(Double::isNaN)
+        val remaining = percent("remainingPercent") ?: percent("usedPercent")?.let { 100.0 - it } ?: return null
+        val reset = value.optLong("resetsAt", value.optLong("resetAt", 0L))
+        return QuotaSnapshot(remaining.coerceIn(0.0, 100.0).toInt(), reset.takeIf { it > 0 }?.let { if (it < 10_000_000_000L) it * 1000 else it },
+            value.optInt("windowDurationMins", 0))
+    }
+    val windows = listOfNotNull(limits?.optJSONObject("primary"), limits?.optJSONObject("secondary"))
+    // Up to a day is the short one. No length given (old connectors): the long one.
+    val (short, long) = windows.partition { it.optInt("windowDurationMins", 0) in 1..1440 }
+    return short.minByOrNull { it.optInt("windowDurationMins") }?.let(::read) to
+        (limits?.optJSONObject("weekly") ?: long.maxByOrNull { it.optInt("windowDurationMins", 0) })?.let(::read)
+}
 
 sealed interface UpdateDownloadState {
     data object Idle : UpdateDownloadState
@@ -1345,7 +1395,7 @@ sealed interface UpdateDownloadState {
         val channel: String,
         val connecting: Boolean = false,
     ) : UpdateDownloadState
-    data class Ready(val versionName: String) : UpdateDownloadState
+    data class Ready(val update: UpdateInfo) : UpdateDownloadState
     data class Failed(val message: String) : UpdateDownloadState
 }
 
@@ -1385,6 +1435,8 @@ data class QueuedInstruction(
     val connectorReportedFailure: Boolean = false,
     val queuedInOriginalCodex: Boolean = false,
     val waitingForCodexWriter: Boolean = false,
+    /** Local enqueue without a computer receipt, including a local ACK timeout. */
+    val awaitingEnqueueAck: Boolean = false,
 )
 
 /** How long a message just sent may sit in the computer's queue before it counts as waiting. */
@@ -1493,8 +1545,10 @@ fun mergeQueuedInstruction(existing: QueuedInstruction, incoming: QueuedInstruct
             attachments = mergeAttachments(incoming.attachments, existing.attachments),
         )
     }
-    val existingRank = queuedStateRank(existing.state)
-    val incomingRank = queuedStateRank(incoming.state)
+    // A local watchdog knows less than even an unversioned queue receipt.
+    // Snapshots merge in the opposite order to individual queue events.
+    val existingRank = if (existing.awaitingEnqueueAck) 0 else queuedStateRank(existing.state)
+    val incomingRank = if (incoming.awaitingEnqueueAck) 0 else queuedStateRank(incoming.state)
     if (!confirmed && incoming.stateVersion > 0L && existing.stateVersion > incoming.stateVersion) {
         return existing.copy(
             queueRequested = queueRequested,
@@ -1504,7 +1558,7 @@ fun mergeQueuedInstruction(existing: QueuedInstruction, incoming: QueuedInstruct
     if (!confirmed && existingRank > incomingRank && incoming.stateVersion <= existing.stateVersion) {
         return existing.copy(
             queueRequested = queueRequested,
-            reason = existing.reason ?: incoming.reason,
+            reason = existing.reason ?: incoming.reason.takeUnless { incoming.awaitingEnqueueAck },
             startedAt = existing.startedAt ?: incoming.startedAt,
             attachments = if (existing.attachments.isNotEmpty()) mergeAttachments(incoming.attachments, existing.attachments) else incoming.attachments,
         )
@@ -1575,7 +1629,7 @@ fun mergeTransientUserInstructions(
                 // the loaded page left "修复吧" below its own answer (2026-11-27).
                 order = item.historyAfterOrder ?: ((item.startedAt ?: item.createdAt) * 1000 + index),
                 type = "userMessage",
-                text = if (isPictureOnlyText(item.text) && outboundLocalImages(item).isNotEmpty()) "" else outboundBubbleText(item),
+                text = outboundBubbleText(item, picturesShown = outboundLocalImages(item).isNotEmpty()),
                 status = outboundBubbleStatus(item),
                 localImages = outboundLocalImages(item),
                 truncated = false,
@@ -1610,12 +1664,16 @@ fun outboundLocalImages(item: QueuedInstruction): List<String> = item.attachment
         attachment.name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp")
 }.mapNotNull { it.localUri?.takeIf(String::isNotBlank) }
 
-/** A message of pictures alone reads "[图片]", as WeChat shows it, not as an empty bubble. */
-fun outboundBubbleText(item: QueuedInstruction): String = when {
-    !isPictureOnlyText(item.text) || item.attachments.isEmpty() -> item.text
-    item.attachments.size > 1 -> "[图片] ×${item.attachments.size}"
-    item.attachments.isNotEmpty() -> "[图片]"
-    else -> item.text
+/** A message of pictures alone reads "[图片]", as WeChat shows it, not as an empty bubble; files sent alone show their names. */
+fun outboundBubbleText(item: QueuedInstruction, picturesShown: Boolean = false): String {
+    if (!isPictureOnlyText(item.text) || item.attachments.isEmpty()) return item.text
+    val (pictures, files) = item.attachments.partition(::isQueuedImageAttachment)
+    val pictureText = when {
+        picturesShown || pictures.isEmpty() -> null
+        pictures.size > 1 -> "[图片] ×${pictures.size}"
+        else -> "[图片]"
+    }
+    return (listOfNotNull(pictureText) + files.map { attachmentLabel(it.name, it.size) }).joinToString("\n")
 }
 
 /** The bubble is still on its way: show progress next to it. */
@@ -1654,6 +1712,8 @@ private fun confirmedAboveLoadedHistory(item: QueuedInstruction, history: List<H
 
 fun isQueuedInstructionDelivered(item: QueuedInstruction, history: List<HistoryItem>, now: Long = System.currentTimeMillis()): Boolean {
     if (item.state !in setOf("pending", "sending", "dispatching", "desktop_queued", "uncertain", "started", "steered")) return false
+    // Repeated short texts in history cannot acknowledge a live outbox ID.
+    if (item.awaitingEnqueueAck && item.state == "pending") return false
     if (confirmedAboveLoadedHistory(item, history, now)) return true
     val text = normalizeInstructionText(item.text)
     val attachmentNames = item.attachments.map { normalizeInstructionText(it.name) }
@@ -1728,8 +1788,16 @@ fun isLegacyMisclassifiedRolloutError(type: String, order: Long): Boolean =
  * from the middle of a turn. When this phone has seen a turn end after that row's
  * newest activity, the row is finished; a turn that really runs is said live.
  */
-internal fun storedThreadStatus(status: String, activityAt: Long, completedAt: Long): String =
-    if (isRunningThreadStatus(status) && completedAt > 0L && completedAt >= activityAt) "completed" else status
+internal fun storedThreadStatus(status: String, activityAt: Long, completedAt: Long, stoppedAt: Long = 0L, stoppedStatus: String = "failed"): String = when {
+    !isRunningThreadStatus(status) -> status
+    stoppedAt > 0L && stoppedAt >= activityAt && stoppedAt > completedAt -> stoppedStatus
+    completedAt > 0L && completedAt >= activityAt -> "completed"
+    else -> status
+}
+
+/** A turn that ended without completing: it failed or was stopped. */
+internal fun isConfirmedTurnStop(status: String, quiet: Boolean, eventAt: Long): Boolean =
+    !quiet && eventAt > 0L && status.lowercase() in setOf("failed", "cancelled", "canceled", "aborted", "interrupted")
 
 fun isTurnBusyStatus(status: String) =
     status.contains("running", true) ||
@@ -1741,6 +1809,15 @@ fun isTurnBusyStatus(status: String) =
 
 /** A context compaction in progress: Codex's own, or one the phone asked for. */
 fun isCompactingThreadStatus(status: String): Boolean = status.contains("compact", true)
+
+/**
+ * A compaction the phone asked for runs as a turn of its own, and that turn's
+ * "running" follows at once: it is still the compaction, not a new reply.
+ */
+internal fun statusDuringRequestedCompaction(status: String, requestedAt: Long?, now: Long): String =
+    if (requestedAt != null && now - requestedAt in 0..REQUESTED_COMPACTION_MS && isTurnBusyStatus(status)) "compacting" else status
+
+internal const val REQUESTED_COMPACTION_MS = 3 * 60_000L
 
 /**
  * The live status a compaction event leaves the turn in. A finished or failed
@@ -1852,6 +1929,9 @@ data class CapabilityState(
     val effortsByModel: Map<String, List<String>> = emptyMap(),
     val weeklyRemainingPercent: Int? = null,
     val weeklyResetAt: Long? = null,
+    val quotaWindowMins: Int = 0,
+    /** The 5-hour quota that runs beside the weekly one on paid plans; null when Codex reports none. */
+    val quotaShort: QuotaSnapshot? = null,
     val quotaState: String = "loading",
     val quotaError: String? = null,
     val quotaSnapshotAt: Long = 0,
@@ -1894,12 +1974,14 @@ fun CapabilityState.effortAfterModelChange(oldModel: String?, newModel: String?,
 data class CodexQuotaUpdate(
     val quota: QuotaSnapshot?, val snapshotAt: Long = 0, val accountFingerprint: String? = null,
     val accountState: String? = null, val error: String? = null, val plan: String = "",
+    val short: QuotaSnapshot? = null,
 )
 
 fun CapabilityState.withCodexQuota(next: CodexQuotaUpdate): CapabilityState {
     if (quotaSnapshotAt > next.snapshotAt) return this
     return copy(weeklyRemainingPercent = next.quota?.remainingPercent, weeklyResetAt = next.quota?.resetAt,
-        rateLimit = next.plan, quotaState = if (next.quota != null) "available" else "unavailable",
+        quotaWindowMins = next.quota?.windowMins ?: 0, quotaShort = next.short,
+        rateLimit = next.plan, quotaState = if (next.quota != null || next.short != null) "available" else "unavailable",
         quotaError = next.error, quotaSnapshotAt = next.snapshotAt,
         quotaAccountFingerprint = next.accountFingerprint, quotaAccountState = next.accountState)
 }
@@ -1921,6 +2003,25 @@ internal fun claudeDefaultModelNote(detail: String): String =
     Regex("""^Use the default model(?: \(currently (.+)\))?$""").find(detail.trim())?.let { match ->
         match.groupValues[1].takeIf { it.isNotBlank() }?.let { "跟随 Claude 的默认模型，当前是 $it" } ?: "跟随 Claude 的默认模型"
     } ?: detail
+
+/** Why Codex refused or stopped a turn, in plain words; null when it is not one of the known reasons. */
+internal fun knownTurnError(text: String): String? {
+    Regex("""The '([^']+)' model is not supported when using Codex""", RegexOption.IGNORE_CASE).find(text)?.let {
+        return "当前 ChatGPT 账号不能用 ${it.groupValues[1]}，请在模型设置里换一个"
+    }
+    return if (Regex("""you(?:'|’)ve hit your usage limit|usage limit (?:has been )?reached""", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+        "Codex 额度已用完，恢复后再发"
+    } else null
+}
+
+/** The computer looked and the file is not there (files.js), unlike a timeout or being offline. */
+internal fun computerFileGone(message: String?): Boolean = message?.contains("电脑上找不到这个文件") == true
+
+/** The same default in a narrow field: "默认 · Opus 5.6". */
+internal fun claudeDefaultModelShort(label: String): String =
+    Regex("""^(.+?) · Use the default model(?: \(currently (.+)\))?$""").find(label.trim())?.let { match ->
+        listOf(match.groupValues[1], match.groupValues[2]).filter { it.isNotBlank() }.joinToString(" · ")
+    } ?: label
 
 fun orderedReasoningEfforts(values: Iterable<String>): List<String> {
     val order = listOf("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
@@ -2037,12 +2138,12 @@ data class ComputerFileLoad(val path: String, val confirmed: Boolean, val receiv
 data class ComputerFileView(val path: String, val file: java.io.File, val threadId: String? = null)
 
 /** A file fetched from the computer and kept on the phone, listed on the 电脑取回的文件 page. */
-data class FetchedFile(val file: java.io.File, val path: String, val fetchedAt: Long, val threadId: String? = null, val legacy: Boolean = false)
+data class FetchedFile(val file: java.io.File, val path: String, val fetchedAt: Long, val threadId: String? = null, val legacy: Boolean = false, val pendingEdit: Boolean = false)
 
 /** How the in-app viewer shows a fetched file. */
 enum class ComputerFileKind { MARKDOWN, HTML, TEXT, IMAGE, VIDEO, AUDIO, PDF, SPREADSHEET, OTHER }
 
-private val VIEWER_TEXT_EXTENSIONS = setOf("txt", "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf",
+private val VIEWER_TEXT_EXTENSIONS = setOf("txt", "rst", "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf",
     "xml", "css", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "kt", "kts", "java", "rs", "go", "c", "h", "cpp", "hpp",
     "cs", "sh", "ps1", "bat", "cmd", "sql", "gradle", "properties", "vue", "svelte", "rb", "php", "swift", "dart", "lua", "r", "tex")
 private val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp")

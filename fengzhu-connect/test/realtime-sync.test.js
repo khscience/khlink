@@ -4,7 +4,7 @@ const WebSocket = require('ws');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { ready: readyCrypto } = require('../src/crypto');
+const { ready: readyCrypto, decryptJson } = require('../src/crypto');
 const { Connector, typedRolloutItem, isActiveThread, isTerminalThreadStatus, isExplicitTerminalThreadStatus, threadPollSignature, sessionThreadId, isHiddenRollout, chunkByEncodedSize, rolloutItem, rolloutStatus, rolloutUserText, isDuplicateRolloutUserCopy, rolloutErrorText, shouldDiscardPartialRolloutLine, notificationStatus, contextCompactionStatus, rolloutCompactionStatus, mobileOwnedStatus, desktopOwnedStatus, latestRolloutStatus, readRolloutEvidence, latestRolloutStatusEvidence, readRolloutLines, HISTORY_RECENT_TAIL_BYTES, HISTORY_BACKFILL_VERSION, HISTORY_FULL_REPLAY_MAX_BYTES, DESKTOP_STATUS_REACTIVATE_GRACE_MS, DESKTOP_STATUS_IDLE_GRACE_MS } = require('../src/connector');
 
 test('maps context compaction lifecycle events for mobile', () => {
@@ -1880,4 +1880,112 @@ test('a Desktop start ahead of its rollout record does not complete the turn on 
     if (previousHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousHome;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a command the user turned down is told apart from one that failed', () => {
+  const run = (extra) => typedRolloutItem({ type: 'CommandExecution', command: ['pwsh', '-Command', 'dir'], ...extra }).status;
+  assert.equal(run({ status: 'declined' }), 'failed_declined');
+  assert.equal(run({ status: 'declined', exit_code: -1 }), 'failed_declined');
+  assert.equal(run({ status: 'completed', exit_code: 1 }), 'failed');
+  assert.equal(run({ status: 'failed' }), 'failed');
+  assert.equal(run({ status: 'completed', exit_code: 0 }), 'completed');
+  assert.equal(typedRolloutItem({ type: 'FileChange', changes: {}, status: 'declined' }).status, 'failed_declined');
+});
+
+// Codex gives a fork the account's default model and permissions unless told.
+test('a forked task keeps the model, effort, speed, permissions and plan mode of its source', async () => {
+  const sourceId = '11111111-9012-4234-8234-123456789abc'; const forkId = '22222222-9012-4234-8234-123456789abc';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-fork-settings-'));
+  const file = path.join(root, `rollout-${sourceId}.jsonl`);
+  const fork = async (applied, state) => {
+    fs.writeFileSync(file, applied ? JSON.stringify({ timestamp: '2026-12-31T01:00:00Z', type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: applied } }) + '\n' : '');
+    const c = Object.create(Connector.prototype); let sent = null;
+    Object.assign(c, { rolloutFilesByThread: new Map([[sourceId, file]]), mobileOwnedThreads: new Set(), log() {},
+      threadState: new Map(state ? [[sourceId, state]] : []),
+      codex: { request: async (method, params) => {
+        if (method === 'model/list') return { data: [{ id: 'gpt-6-sol', defaultReasoningEffort: 'low' }, { id: 'gpt-6-luna', defaultReasoningEffort: 'medium' }] };
+        sent = params; return { thread: { id: forkId } };
+      } },
+      syncThreadMetadata: async () => {}, requestHistoryBackfill() {}, afterMobileTurn: async () => {} });
+    await c.forkCodexThread(sourceId);
+    return { sent, copy: c.threadState.get(forkId) };
+  };
+  const luna = { model: 'gpt-6-luna', reasoning_effort: 'medium', service_tier: 'default', approvals_reviewer: 'user' };
+  try {
+    assert.deepEqual((await fork({ ...luna, approval_policy: 'never', permission_profile: { type: 'disabled' } })).sent,
+      { threadId: sourceId, approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: 'danger-full-access',
+        model: 'gpt-6-luna', config: { model_reasoning_effort: 'medium' }, serviceTier: 'default' });
+    const limited = (await fork({ ...luna, approval_policy: 'untrusted', sandbox_policy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false } })).sent;
+    assert.equal(limited.approvalPolicy, 'untrusted');
+    assert.equal(limited.sandbox, 'workspace-write');
+    assert.equal(limited.config.sandbox_workspace_write.network_access, false);
+    assert.equal(limited.config.model_reasoning_effort, 'medium');
+    // Chosen on the phone after the last turn: not in the record yet.
+    const chosen = (await fork({ ...luna, approval_policy: 'never', permission_profile: { type: 'disabled' } },
+      { settingsOverrides: { model: { value: 'gpt-6-sol', at: Date.now() }, permissionMode: { value: 'manual', at: Date.now() } } })).sent;
+    assert.equal(chosen.model, 'gpt-6-sol');
+    assert.equal(chosen.sandbox, 'workspace-write');
+    assert.equal(chosen.approvalPolicy, 'untrusted');
+    const plan = await fork({ ...luna, approval_policy: 'never', permission_profile: { type: 'disabled' }, collaboration_mode: { mode: 'plan' } });
+    assert.equal(plan.copy.collaborationMode, 'plan');
+    // No effort chosen: the model's default, never the computer's global effort.
+    const { reasoning_effort: _unset, ...noEffort } = luna;
+    assert.deepEqual((await fork({ ...noEffort, approval_policy: 'never', permission_profile: { type: 'disabled' } })).sent.config, { model_reasoning_effort: 'medium' });
+    // Nothing known: a plain fork.
+    assert.deepEqual((await fork(null)).sent, { threadId: sourceId });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// Codex keeps a fork's older messages in the source conversation's file only.
+test('a forked task gets the messages it continues from, once, and a real time', async () => {
+  await readyCrypto();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-fork-'));
+  const sourceId = '11111111-9012-4234-8234-123456789abc';
+  const forkId = '22222222-9012-4234-8234-123456789abc';
+  const say = (ordinal, at, text) => JSON.stringify({ timestamp: at, ordinal, type: 'response_item', payload: { id: `m${ordinal}`, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } }) + '\n';
+  const sourceFile = path.join(root, `rollout-${sourceId}.jsonl`); const forkFile = path.join(root, `rollout-${forkId}.jsonl`);
+  const before = say(1, '2026-12-31T01:00:00Z', '第一句') + say(2, '2026-12-31T01:01:00Z', '第二句');
+  fs.writeFileSync(sourceFile, before + say(3, '2026-12-31T03:00:00Z', '分叉之后才说的'));
+  fs.writeFileSync(forkFile, JSON.stringify({ timestamp: '2026-12-31T02:00:00Z', type: 'session_meta', payload: { id: forkId,
+    history_base: { thread_id: sourceId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(before) } } }) + '\n');
+  try {
+    const c = Object.create(Connector.prototype);
+    const uploads = []; const rows = []; const requests = []; const released = [];
+    Object.assign(c, { config: { accountKey: Buffer.alloc(32, 7).toString('base64') }, rolloutFilesByThread: new Map([[sourceId, sourceFile]]), rolloutOffsets: new Map(),
+      historyBackfills: new Map(), historyBackfillPromises: new Map(), mobileOwnedThreads: new Set(), stopping: false,
+      saveHistoryDigests() {}, emit() {}, log(error) { throw error instanceof Error ? error : new Error(String(error)); },
+      currentDesktopPinState: () => null, publishCodexQuestionState() {},
+      api: { path: (value) => value, request: async (_path, options) => { rows.push(options.body); return {}; } },
+      codex: { request: async (method, params) => { requests.push([method, params]); return { thread: { id: forkId, path: forkFile, preview: '第一句', cwd: root, createdAt: 1798682400, updatedAt: 1798682400, status: { type: 'idle' } } }; } } });
+    c.asyncQuestionTitleLookup = () => () => null;
+    c.historyItemFrame = async (_thread, _id, value) => ({ value });
+    c.putHistoryItems = async (threadId, items) => { uploads.push(...items.map((item) => ({ threadId, ...item }))); };
+    c.syncDesktopRollout = async (_id, file) => { c.rolloutOffsets.set(file, fs.statSync(file).size); return true; };
+    c.afterMobileTurn = async (threadId) => { released.push(threadId); };
+
+    const reply = await c.forkCodexThread(sourceId);
+    assert.deepEqual(reply, { threadId: forkId, forkedFromId: sourceId });
+    assert.equal(requests[0][0], 'thread/fork');
+    assert.equal(requests[0][1].threadId, sourceId);
+    await c.historyBackfillPromises.get(forkId);
+    assert.deepEqual(uploads.map((item) => [item.threadId, item.id]), [[forkId, 'm1'], [forkId, 'm2']]);
+    assert.ok(uploads[0].order < uploads[1].order);
+    // Codex Desktop must be able to open the copy.
+    assert.deepEqual(released, [forkId]);
+    // Nothing is said in the copy yet: its row carries the time it was made, not 0.
+    const row = rows.find((body) => body.id === forkId);
+    const meta = decryptJson(c.config.accountKey, { kind: 'history.thread', threadId: forkId, id: forkId, nonce: row.nonce, ciphertext: row.ciphertext });
+    assert.equal(meta.activityAt, 1798682400000);
+    assert.equal(meta.updatedAt, 1798682400000);
+
+    assert.equal(c.requestHistoryBackfill(forkId).already, true);
+    assert.equal(uploads.length, 2);
+    // A copy synced by an earlier version, without the older messages, gets them on the next look.
+    const { forkBase, ...earlier } = c.historyBackfills.get(forkId);
+    assert.equal(forkBase, sourceId);
+    c.historyBackfills.set(forkId, earlier);
+    assert.equal(c.requestHistoryBackfill(forkId).queued, true);
+    await c.historyBackfillPromises.get(forkId);
+    assert.equal(uploads.length, 4);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

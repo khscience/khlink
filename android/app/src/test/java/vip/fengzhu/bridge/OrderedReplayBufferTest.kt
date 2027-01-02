@@ -6,6 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OrderedReplayBufferTest {
+    @Test fun shortByteLimitedPagesDoNotLoseTheNextReceipt() {
+        assertFalse(replayPageFinished(1, 500, 11, 30, hasMore = true))
+        assertFalse(replayPageFinished(2, 500, 25, null, hasMore = true))
+        assertTrue(replayPageFinished(500, 500, 28, 30, hasMore = false))
+        assertTrue(replayPageFinished(1, 500, 30, 30, hasMore = true))
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun emptyContinuationCannotAdvanceTheCursorPastAMissingPage() {
+        replayPageFinished(0, 500, 11, 30, hasMore = true)
+    }
+
     @Test fun liveFramesWaitForEveryReplayPageAndPresenceRemainsImmediate() {
         val gate = OrderedReplayBuffer<Long>()
         val applied = mutableListOf<Long>()

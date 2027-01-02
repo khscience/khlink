@@ -182,10 +182,18 @@ if ($t) { ($t.Actions | ForEach-Object { $_.Arguments }) -join "`n" }
 "#;
 
 const NODE_ALIVE_SCRIPT: &str = r#"
-$needle = $env:KHLINK_ENGINE_DIR
-if (-not $needle) { exit 0 }
+$dir = $env:KHLINK_ENGINE_DIR
+if (-not $dir) { exit 0 }
+# A lingering codex-host or MCP process also runs from this directory.
+# Match only the supervisor/worker invocation, as in connector-task.ps1.
+$cli = Join-Path $dir 'src\cli.js'
 $p = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
+  Where-Object {
+    if (!$_.CommandLine) { return $false }
+    $parts = [regex]::Matches($_.CommandLine.Replace('/', '\'), '"[^"]*"|[^\s"]+')
+    $parts.Count -ge 2 -and $parts[1].Value.Trim('"') -eq $cli -and
+      ($parts.Count -eq 2 -or $parts[2].Value.Trim('"') -ceq 'start')
+  }
 if ($p) { 'alive' }
 "#;
 
@@ -210,8 +218,34 @@ pub fn task_args_match_dir(task_args: Option<&str>, dir: &Path) -> bool {
     let Some(args) = task_args else {
         return false;
     };
-    let cli = dir.join("src").join("cli.js").to_string_lossy().to_lowercase();
-    args.to_lowercase().contains(&cli)
+    let cli = normalize_win_path(&dir.join("src").join("cli.js"));
+    args.lines().any(|line| {
+        // The registered actions have simple quoted paths and no escaped
+        // quotes. Never treat a path passed as data to another job as ours.
+        let args = line.replace('/', "\\");
+        let parts: Vec<_> = args
+            .split('"')
+            .enumerate()
+            .flat_map(|(i, chunk)| {
+                if i % 2 == 1 {
+                    vec![chunk]
+                } else {
+                    chunk.split_whitespace().collect()
+                }
+            })
+            .collect();
+        let index = match parts.first() {
+            Some(value) if value.eq_ignore_ascii_case("--headless") => 2,
+            Some(value) if value.to_ascii_lowercase().ends_with(r"\run-program-hidden.vbs") => 3,
+            _ => 0,
+        };
+        let node = index == 0
+            || parts.get(index - 1).is_some_and(|exe| {
+                matches!(exe.to_ascii_lowercase().rsplit('\\').next(), Some("node.exe" | "node"))
+            });
+        node && parts.get(index).is_some_and(|arg| normalize_win_path(Path::new(arg)) == cli)
+            && matches!(parts.get(index + 1), None | Some(&"start"))
+    })
 }
 
 /// Returns true if this desktop installation owns its bundled connector:
@@ -644,6 +678,30 @@ mod tests {
         fs::write(conn.join("package.json"), b"{}").unwrap();
         assert_eq!(bundled_dir_at(&base).as_deref(), Some(conn.as_path()));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn task_ownership_requires_the_connector_start_entrypoint() {
+        let dir = Path::new(r"C:\Some Folder\connector");
+        let cli = r"C:\Some Folder\connector\src\cli.js";
+        for args in [
+            format!(r#""{cli}" start"#),
+            format!(r#""{cli}""#),
+            format!(r#""C:\Some Folder\run-program-hidden.vbs" "C:\Some Folder" "C:\Some Folder\node.exe" "{cli}" start --codex-host"#),
+            r#"--headless "C:\node.exe" "C:/Some Folder/connector/src/cli.js" start"#.to_string(),
+        ] {
+            assert!(task_args_match_dir(Some(&args), dir), "{args}");
+        }
+        for args in [
+            format!(r#""{cli}.backup" start"#),
+            format!(r#""{cli}" mcp-install"#),
+            format!(r#""{cli}" START"#),
+            format!(r#""other.js" "{cli}" start"#),
+            format!(r#"--headless "C:\tool.exe" "{cli}" start"#),
+            "--headless".into(),
+        ] {
+            assert!(!task_args_match_dir(Some(&args), dir), "{args}");
+        }
     }
 
     #[test]

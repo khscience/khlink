@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   Connector,
-  describeApproval,
+  commandLine, describeApproval,
   normalizeDesktopApprovalPrompt,
   matchDesktopApprovalChoice,
   semanticAnswerResult,
@@ -240,4 +240,20 @@ test('foreground Codex Desktop approval prompt updates mobile_running thread, ex
 test('normalizeDesktopApprovalPrompt returns null for empty prompts', () => {
   assert.equal(normalizeDesktopApprovalPrompt('t1', null, true), null);
   assert.equal(normalizeDesktopApprovalPrompt('t1', { header: 'Codex', title: '', buttons: [] }, true), null);
+});
+
+test('a command waiting for approval reads as it was written, without shell quoting', () => {
+  const quoted = String.raw`"C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe" -NoProfile -Command '$root='"'I:\\tmp\\khlink-test'; "'$name='"'新建文件.txt'; "'$path=Join-Path $root $name'`;
+  const plain = String.raw`$root='I:\tmp\khlink-test'; $name='新建文件.txt'; $path=Join-Path $root $name`;
+  assert.equal(commandLine(quoted), plain);
+  assert.equal(describeApproval('item/commandExecution/requestApproval', { command: quoted, cwd: 'I:\\tmp' }).detail, `${plain}\n目录：I:\\tmp`);
+  assert.equal(commandLine(String.raw`/bin/zsh -lc "echo \"hi\" && ls ~/a"`), 'echo "hi" && ls ~/a');
+  assert.equal(commandLine("/bin/zsh -lc 'ls -la'"), 'ls -la');
+  assert.equal(commandLine(['/bin/zsh', '-lc', 'ls -la']), 'ls -la');
+  assert.equal(commandLine('/bin/zsh -lc ls'), 'ls');
+  // Not one quoted word, or quoted another way: left alone.
+  assert.equal(commandLine(`pwsh.exe -Command 'a' + 'b'`), `'a' + 'b'`);
+  assert.equal(commandLine(String.raw`"C:\Program Files\pwsh.exe" -Command "Get-Content \\nas\x.txt"`), String.raw`Get-Content \\nas\x.txt`);
+  assert.equal(commandLine('git commit -m "it\'s"'), 'git commit -m "it\'s"');
+  assert.equal(commandLine('git status'), 'git status');
 });

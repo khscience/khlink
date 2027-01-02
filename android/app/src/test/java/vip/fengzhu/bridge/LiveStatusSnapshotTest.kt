@@ -2,6 +2,7 @@ package vip.fengzhu.bridge
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiveStatusSnapshotTest {
@@ -96,6 +97,14 @@ class LiveStatusSnapshotTest {
         // Never seen to end, or started again since.
         assertEquals("mobile_running", storedThreadStatus("mobile_running", activityAt = 1_000, completedAt = 0))
         assertEquals("desktop_running", storedThreadStatus("desktop_running", activityAt = 2_000, completedAt = 1_200))
+        // Failed or stopped turns end the row as well; the later end wins.
+        assertEquals("failed", storedThreadStatus("active", 1_000, completedAt = 500, stoppedAt = 1_200))
+        assertEquals("cancelled", storedThreadStatus("active", 1_000, 0, 1_200, "cancelled"))
+        assertEquals("completed", storedThreadStatus("active", 1_000, completedAt = 1_300, stoppedAt = 1_200))
+        assertEquals("active", storedThreadStatus("active", 2_000, 0, stoppedAt = 1_200))
+        assertTrue(isConfirmedTurnStop("failed", quiet = false, eventAt = 1))
+        assertFalse(isConfirmedTurnStop("completed", quiet = false, eventAt = 1))
+        assertFalse(isConfirmedTurnStop("failed", quiet = true, eventAt = 1))
         // An approval that is still open is not a running turn to close.
         assertEquals("desktop_waiting_approval", storedThreadStatus("desktop_waiting_approval", 1_000, 1_200))
     }

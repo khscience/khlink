@@ -16,7 +16,7 @@ test('a non-blocking Codex question becomes a card with its options and the id C
 test('a finished context compaction shows with how long it took', () => {
   const item = rolloutItem({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'ContextCompaction', id: 'c1' }, started_at_ms: 1000, completed_at_ms: 121000 } });
   assert.equal(item.type, 'contextCompaction');
-  assert.equal(item.text, '上下文已自动压缩');
+  assert.equal(item.text, '上下文已压缩');
   assert.equal(item.durationMs, 120000);
   assert.equal(rolloutItem({ type: 'compacted', payload: { message: '', replacement_history: [] } }), null);
 });

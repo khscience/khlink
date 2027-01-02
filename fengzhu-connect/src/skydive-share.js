@@ -4,6 +4,8 @@ const { createHash, randomInt, randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { FILE_BLOB } = require('./crypto');
+const { FreefallSession } = require('./freefall');
+const { extendedDictationSeconds } = require('./freefall-voice');
 const { unpackVoice } = require('./skydive-adpcm');
 
 function refuse(publicReason) {
@@ -14,7 +16,8 @@ function refuse(publicReason) {
 // Windows helper nor the connector writes screen frames or text to disk.
 function startPanel(launch = spawn) {
   const child = launch(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-    ['-STA', '-NoProfile', '-NonInteractive', '-File', path.resolve(__dirname, '../scripts/skydive-share.ps1')],
+    ['-STA', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
+      path.resolve(__dirname, '../scripts/skydive-share.ps1')],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   let pending, buffer = '', closed = false, tag = 0;
   const audio = new Map();
@@ -63,6 +66,7 @@ function startPanel(launch = spawn) {
     } catch { close(); }
   });
   return {
+    windowsConsent: true,
     close,
     audio(command) {
       // A slow native write must not prevent the matching close from
@@ -248,9 +252,19 @@ async function voice(s, op, { stream, n, pcm, adpcm, slot, sentAt }, now) {
     refuse('电脑语音输入已中断，请核对 Skydive 和虚拟麦克风');
   }
 }
+// Loading Windows PowerShell and showing the first consent form can take
+// longer than an idle lease. No extension for images, controls or audio.
+const WINDOWS_OPEN_MS = 30000;
+function armWatchdog(share, session, ms = 10000) {
+  clearTimeout(session.timeout);
+  session.timeout = setTimeout(() => { if (share.active === session) share.close(); }, ms).unref();
+}
+
 class SkydiveShare {
-  constructor({ start = startPanel, now = Date.now,
+  constructor({ start = startPanel, now = Date.now, freefall = () => new FreefallSession(), onActivity,
     voiceReport = stats => console.log('[fengzhu-connect] skydive voice ' + JSON.stringify(stats)) } = {}) {
+    this.freefall = freefall;
+    this.onActivity = onActivity;
     this.start = start;
     this.now = now;
     this.voiceReport = voiceReport;
@@ -262,12 +276,39 @@ class SkydiveShare {
     const old = this.active;
     this.active = null;
     if (!old) return;
+    this.onActivity?.(false);
     clearTimeout(old.timeout);
+    old.resumeRead?.();
     stopAudio(old, 'share-end');
+    if (old.freefall !== old.panel) old.freefall?.close();
     old.panel.close(ended);
   }
 
-  async handle({ op, attempt, lease, seq, frame, text, preview, base, stream, n, pcm, adpcm, slot, listen, sentAt, retryToken, maxEdge, piece }, identity) {
+  // Only DirectHub has this id. Once the phone has used its lease it must
+  // close with that lease, even if the same channel starts another preview.
+  cancelOpening(id) {
+    const s = this.active;
+    if (id && s?.openingId === id && s.seq === 0) this.close(true);
+  }
+
+  async handle(packet, identity, openingId) {
+    let { lease, seq } = packet;
+    const { op, attempt, frame, text, preview, base, stream, n, pcm, adpcm, slot, listen, sentAt, retryToken, maxEdge, piece, freefall, freefallToken, clips, receiptFor, receiptFrame, replaceFrame, refreshAfter } = packet;
+    // Reject mixed packets before an opening can allocate a panel or lease.
+    if (packet.cancelFrom !== undefined && op !== 'freefall') refuse('仅确认指令可结束多段听写');
+    const recovery = receiptFor !== undefined;
+    if (receiptFrame !== undefined && (!recovery || typeof receiptFrame !== 'string' || !receiptFrame ||
+        frame !== undefined || packet.cancelThrough !== undefined))
+      refuse('仅支持单独查询画面或回执');
+    const replacing = replaceFrame !== undefined;
+    const refreshing = refreshAfter !== undefined;
+    const recoveries = Number(recovery) + Number(replacing) + Number(refreshing);
+    if (recoveries && (op !== 'frame' || recoveries !== 1 ||
+        text !== undefined || freefallToken !== undefined || listen !== undefined ||
+        base !== undefined || retryToken !== undefined || piece !== undefined || clips !== undefined ||
+        stream !== undefined || n !== undefined || pcm !== undefined || adpcm !== undefined ||
+        slot !== undefined || packet.cancelThrough !== undefined))
+      refuse('仅支持单独查询画面或回执');
     const time = this.now();
     if (op === 'begin') {
       if (this.active) refuse('已有共享请求，请先断开');
@@ -275,8 +316,11 @@ class SkydiveShare {
       this.lastBegin = time;
       this.attempt = attempt;
       const code = String(randomInt(100000, 1000000));
-      this.active = { panel: this.start(), code, lease: randomUUID(), seq: 0, consentUntil: time + 60000, lastAt: time,
-        account: !!identity, regions: preview === 2, voiceReport: this.voiceReport };
+      const panel = this.start();
+      this.active = { panel, code, openingId, lease: randomUUID(), seq: 0, consentUntil: time + 60000, lastAt: time,
+        account: !!identity, regions: preview === 2, voiceReport: this.voiceReport,
+        freefall: identity && preview === 2 && freefall === 1 ? (panel.freefallSession || this.freefall()) : undefined };
+      this.onActivity?.(true);
       lease = this.active.lease;
       seq = 0;
     }
@@ -284,37 +328,116 @@ class SkydiveShare {
     if (!s || lease !== s.lease) refuse('请重新申请共享');
     if (op === 'end') { this.close(true); return { state: 'closed' }; }
     if ((!s.granted && time >= s.consentUntil) || time - s.lastAt >= 10000) { this.close(); refuse('共享已过期'); }
+    // Speech-to-text is independent of the desktop frame loop. A slow or
+    // unavailable recognizer must not pause the preview or renew its lease.
+    if (op === 'freefallDictateCancel') {
+      s.freefall?.cancelDictation(freefallToken, n);
+      return { state: 'cancelled' };
+    }
+    if (op === 'freefallDictate' || op === 'freefallDictateRead') {
+      const read = op === 'freefallDictateRead';
+      if (read && Object.keys(packet).some(key =>
+        !['op', 'lease', 'freefallToken', 'n', 'pcId', 'phoneId', 'sessionId', 'sentAt'].includes(key)))
+        refuse('仅支持单独查询听写结果');
+      const current = () => this.active === s && s.account && s.granted && !s.audio &&
+        s.allowed.includes('freefall') && this.now() - s.frameAt < 10000;
+      if (!s.freefall || !current()) refuse('当前共享不支持 Freefall 听写');
+      let mode;
+      if (read) mode = 'read';
+      else if (packet.wantReceipt === 1)
+        mode = packet.dictationSeconds === extendedDictationSeconds ? 'retainExtended' : 'retain';
+      try { return await s.freefall.dictate(freefallToken, n, clips, current, mode, packet.cancelThrough); }
+      catch { refuse('听写未完成，请检查电脑端授权和连接'); }
+    }
     if (op === 'voiceOpen' || op === 'voice' || op === 'voiceClose') return voice(s, op, { stream, n, pcm, adpcm, slot, sentAt }, time);
-    if (s.busy || !Number.isSafeInteger(seq) || (op !== 'begin' && seq !== s.seq + 1)) refuse('操作已失效，请重新连接');
+    // A timed-out poll may have been lost in either direction. Consume its
+    // original slot if it never arrived. If it did, only that plain read can
+    // be superseded once, anchored to the phone's last acknowledged image.
+    const repeatedPoll = refreshing && seq === s.seq && refreshAfter === s.pollBase;
+    // Before the first image, only a pending reply can anchor a read.
+    // It never grants permission: the panel still checks consent below.
+    const anchor = s.granted ? s.frame : s.pendingFrame;
+    if (refreshing && (!s.regions || !refreshAfter || frame !== undefined ||
+        ![960, 1280].includes(maxEdge) || (!repeatedPoll && (s.nextPiece || refreshAfter !== anchor))))
+      refuse('无法恢复旧画面');
+    // Once the first part reached the phone, the only legal next operation
+    // on an unfinished frame is a piece read. A replacement can retire exactly
+    // one missing read, or wait for a read which is still in the panel.
+    if (replacing && (!s.granted || !s.regions || !replaceFrame || replaceFrame !== s.frame ||
+        maxEdge !== 1920 || frame !== undefined)) refuse('无法替换旧画面');
+    const missedPiece = replacing && s.nextPiece && seq === s.seq + 2;
+    const awaitingPiece = replacing && s.nextPiece && seq === s.seq + 1;
+    // Android can request the receipt before the desktop finishes the action.
+    // Only the next read for this exact in-flight command or stop can wait.
+    // Do not extend the watchdog. On release, recheck the lease, sequence and
+    // receipt as for a slow poll, never redispatch the original operation.
+    const awaitingReceipt = recovery && s.account && s.granted &&
+      receiptFor === s.pendingFreefall && Number.isSafeInteger(seq) && seq === s.seq + 1;
+    if ((repeatedPoll || awaitingReceipt || awaitingPiece) && s.busy && !s.resumeRead) {
+      await new Promise(resolve => { s.resumeRead = resolve; });
+      if (s !== this.active) refuse('共享已结束');
+      return this.handle(packet, identity);
+    }
+    // The outbound command can be lost too. Only an account phone holding
+    // the exact last displayed frame can retire ONE missing Freefall action.
+    // Reserve both sequence numbers below before awaiting another screenshot:
+    // a delayed command must never run after we report it wasn't received.
+    const gap = recovery && s.granted && s.account && s.regions && s.freefall &&
+      !s.nextPiece && receiptFrame && receiptFrame === s.frame &&
+      receiptFor === s.seq + 1 && seq === receiptFor + 1;
+    const missed = gap && (s.allowed.includes('freefall') ? 'freefallNotReceived' :
+      s.allowed.includes('freefallStop') ? 'freefallStopNotReceived' : undefined);
+    if (s.busy || !Number.isSafeInteger(seq) || (op !== 'begin' && seq !== s.seq + 1 && !repeatedPoll && !missed && !missedPiece))
+      refuse('操作已失效，请重新连接');
+    // A phone that missed the action response can ask *once* on its next
+    // sequential pull. Never keep the command, frame contents or target token.
+    // Recheck permissions and capture a new full image, even if the lost
+    // response had more 4K pieces. No old pixels or controls may be replayed.
+    const prior = s.lastFreefall;
+    if (recovery && !missed && (!s.granted || !s.account || !prior ||
+        receiptFor !== s.seq || prior.seq !== receiptFor ||
+        (receiptFrame !== undefined && prior.frame !== receiptFrame)))
+      refuse('未能核对上一次 Freefall 操作');
+    // Never skip an action or replace an ordinary single-part frame.
+    if (replacing && !s.sentPiece && !missedPiece) refuse('无法替换旧画面');
     const isPiece = op === 'piece';
     if (isPiece && (!s.granted || !s.nextPiece || frame !== s.frame || piece !== s.nextPiece))
       refuse('画面分段已过期');
-    if (!isPiece && s.nextPiece) refuse('请先收完本帧');
+    if (!isPiece && s.nextPiece && !recoveries) refuse('请先收完本帧');
     const panelAction = op === 'retry' || op === 'resume';
     let refreshOnly = false;
-    if (mutations.has(op)) {
+    const external = op === 'freefall' || op === 'freefallStop';
+    if (mutations.has(op) || external) {
       if (!s.frame || frame !== s.frame || !s.allowed.includes(op)) refuse('当前画面不支持此操作');
       if (panelAction && (!s.account || !s.retryToken || retryToken !== s.retryToken)) refreshOnly = true;
       // A local draft never interacts with a remote control. Only native
       // operations require a recent visual target as well as a live lease.
-      if (op !== 'draft' && op !== 'cancelListen' && time - s.frameAt > 2500) {
-        if (op !== 'listen' && !panelAction) refuse('画面已过期，未执行操作');
+      if (op !== 'draft' && op !== 'cancelListen' && op !== 'freefallStop' && time - s.frameAt > 2500) {
+        if (!s.regions && op !== 'listen' && !panelAction) refuse('画面已过期，未执行操作');
         // Consume this sequence as a read only. A rejection would put the
         // phone one request ahead and tear down an otherwise healthy share.
         refreshOnly = true;
       }
-      if (['draft', 'fill', 'submit'].includes(op) &&
+      if (['draft', 'fill', 'submit', 'freefall'].includes(op) &&
           (typeof text !== 'string' || !text.trim() || text.length > 1200 || /[\u0000-\u0009\u000b-\u001f\u007f]/.test(text))) refuse('请检查输入，最多 1200 字');
     } else if (op !== 'begin' && op !== 'frame' && !isPiece) refuse('不支持此操作');
     const edge = [960, 1280, 1920].includes(maxEdge) || (s.regions && [2560, 3840].includes(maxEdge))
       ? maxEdge : undefined;
     const delta = Boolean(s.regions && edge === s.edge && s.frame && base === s.frame && time - s.fullAt < 30000);
+    if (recoveries) s.nextPiece = 0;
+    s.pollBase = op === 'frame' && !recoveries && s.regions && base === (s.granted ? s.frame : undefined) &&
+      listen === undefined && text === undefined && freefallToken === undefined && retryToken === undefined
+      ? anchor : undefined;
+    s.pendingFrame = undefined;
+    s.sentPiece = false;
+    s.lastFreefall = undefined;
     if (!isPiece) s.frame = null;
     s.seq = seq;
+    s.pendingFreefall = external ? seq : undefined;
     s.busy = true;
     s.lastAt = time;
-    clearTimeout(s.timeout);
-    s.timeout = setTimeout(() => { if (this.active === s) this.close(); }, 10000).unref();
+    const opening = op === 'begin' && s.account && s.panel.windowsConsent === true;
+    armWatchdog(this, s, opening ? WINDOWS_OPEN_MS : 10000);
     try {
       if (isPiece) {
         // A piece can only finish the current authorized image, never repeat
@@ -324,18 +447,35 @@ class SkydiveShare {
             part.piece !== piece || !part.jpeg || part.jpeg.length > 360000)
           refuse('电脑已停止传输画面');
         s.nextPiece = piece + 1 < s.parts ? piece + 1 : 0;
+        s.sentPiece = true;
         return { state: 'sharing', lease, frame, piece, binaryJpeg: true, [FILE_BLOB]: Buffer.from(part.jpeg, 'base64') };
       }
-      const result = await s.panel.read({ op: refreshOnly ? 'frame' : op, code: s.code, regions: s.regions, delta,
+      const typingApp = s.panel.windowsConsent && op === 'freefall' && !refreshOnly
+        ? s.freefall?.literalTarget(freefallToken, text) : undefined;
+      const capturedRevision = s.freefall?.resultRevision;
+      const result = await s.panel.read({ op: refreshOnly || external ? 'frame' : op, code: s.code, regions: s.regions, delta,
+        ...(typingApp ? { typingApp } : {}),
         maxEdge: edge, retryToken: panelAction && !refreshOnly ? s.retryToken : undefined,
         listen: s.account && op === 'frame' && seq === 1 && !s.granted && listen === true,
         identity: op === 'begin' ? identity : undefined,
-        text: ['draft', 'fill', 'submit'].includes(op) ? text : undefined });
-      if (s !== this.active || (!s.granted && this.now() >= s.consentUntil) || this.now() - time >= 10000) refuse('共享已结束');
+        text: !refreshOnly && ['draft', 'fill', 'submit'].includes(op) ? text : undefined });
+      const returnedAt = this.now();
+      const coldConsent = opening && result.state === 'pending' && !s.granted;
+      if (s !== this.active || (!s.granted && returnedAt >= s.consentUntil) ||
+          returnedAt - time >= (coldConsent ? WINDOWS_OPEN_MS : 10000)) refuse('共享已结束');
+      if (opening) {
+        if (coldConsent) s.lastAt = returnedAt;
+        armWatchdog(this, s, Math.min(10000, 10000 - (returnedAt - s.lastAt)));
+      }
       if (result.state === 'consentChanged' && s.account && !s.granted)
         refuse('电脑上的手机授权已更新，请重新连接当前电脑');
       if (result.state === 'pending' && !s.granted) {
         const pending = { state: 'pending', code: s.code, lease };
+        if (s.regions) {
+          s.pendingFrame = randomUUID();
+          pending.pendingFrame = s.pendingFrame;
+          if (refreshing) pending.refreshedAfter = refreshAfter;
+        }
         if (result.canRemember) pending.canRemember = true;
         if (result.resuming) pending.resuming = true;
         return pending;
@@ -355,9 +495,33 @@ class SkydiveShare {
         (offered[0] === 'retry' || canResume) &&
         typeof result.retryToken === 'string' && /^[0-9a-f]{32}$/.test(result.retryToken) &&
         (!panelAction || refreshOnly || result.retryToken !== s.retryToken) ? result.retryToken : undefined;
-      s.allowed = [...mutations].filter(name => result.allowed?.includes(name) &&
+      // Publish one complete set. Re-reading a local grant is asynchronous;
+      // a parallel dictation still checks that grant before and after recognition.
+      const allowed = [...mutations].filter(name => result.allowed?.includes(name) &&
         (!['retry', 'resume'].includes(name) || s.retryToken) && (!s.retryToken || name !== 'listen') &&
         (s.account || (name !== 'listen' && name !== 'cancelListen')));
+      // Revalidate desktop control on this very frame. A read-only grant,
+      // QR link or legacy phone never enables the optional Freefall client.
+      let freefallState, externalReceipt = 'changed';
+      if (s.freefall && (allowed.includes('draft') || result.freefallOnly === true)) {
+        const current = () => s === this.active && this.now() - time < 2500;
+        externalReceipt = await s.freefall.update(refreshOnly ? 'frame' : op, freefallToken, text, current,
+          op === 'freefall' && !refreshOnly ? {
+            cancelThrough: packet.cancelThrough, cancelFrom: packet.cancelFrom,
+            inputRefused: !!typingApp && result.typingReady !== true,
+          } : undefined);
+        if (s !== this.active || this.now() - time >= 10000) refuse('共享已结束');
+        freefallState = s.freefall.describe(capturedRevision);
+        if (freefallState?.mac) {
+          if (!['running', 'busy'].includes(freefallState.state)) allowed.push('freefall');
+        } else if (freefallState && !['stopping', 'waitingClient'].includes(freefallState.state)) {
+          allowed.push(['running', 'stopFailed'].includes(freefallState.state) ? 'freefallStop' : 'freefall');
+        }
+      } else if (s.freefall) {
+        s.freefall.close();
+        s.freefall = undefined;
+      }
+      s.allowed = allowed;
       let pixels;
       if (s.regions) {
         // Bind deltas to the exact acknowledged frame. Use the existing
@@ -369,6 +533,7 @@ class SkydiveShare {
             if (!Number.isInteger(result.parts) || result.parts > 6 || ![2560, 3840].includes(edge) ||
                 result.jpeg.length !== 360000) refuse('画面分段无效');
             pixels.parts = s.parts = result.parts;
+            pixels.replaceable = 1;
             s.nextPiece = 1;
           }
           if (result.patch) Object.assign(pixels, { patch: result.patch, base });
@@ -380,17 +545,32 @@ class SkydiveShare {
         if (!unchanged) { s.fullAt = time; s.digest = digest; }
         pixels = unchanged ? { unchanged: true } : { jpeg: result.jpeg };
       }
+      const receipt = refreshOnly ? 'changed' : external ? externalReceipt : result.receipt;
+      if (external) s.lastFreefall = { seq, receipt, frame };
       return { state: 'sharing', lease, frame: s.frame, ...pixels, allowed: s.allowed,
         voice: s.voice,
         listen: ['starting', 'permission', 'confirm', 'route', 'manual', 'restricted'].includes(result.listen) ? result.listen : undefined,
         helperMissing: s.account && result.listen === 'restricted' && result.helperMissing === true ? true : undefined,
-        status: result.status, region: result.region || undefined, receipt: refreshOnly ? 'changed' : result.receipt,
+        status: result.status, region: result.region || undefined,
+        ...(s.regions ? { pollRecovery: 1 } : {}),
+        ...(refreshing ? { refreshedAfter: refreshAfter } : {}),
+        ...(replacing ? { replacedFrame: replaceFrame } : {}),
+        receipt: recovery ? (missed || prior.receipt) : refreshing ? undefined : receipt,
+        ...(recovery ? { receiptFor } : {}), ...(receiptFrame ? { receiptFrame } : {}),
+        ...(freefallState ? { freefall: freefallState, freefallReceipts: 1, freefallReceiptFrame: 1 } : {}),
+        ...(freefallState?.whisper && s.allowed.includes('freefall')
+          ? { dictationRecovery: 1, dictationSeconds: extendedDictationSeconds, dictationReady: s.freefall.speech?.ready } : {}),
         retryToken: s.retryToken, pausedQuota: s.retryToken && canResume ? result.pausedQuota : undefined,
         targetToken: result.targetToken || undefined };
     } catch (error) {
       if (s === this.active) this.close();
       throw error;
-    } finally { s.busy = false; }
+    } finally {
+      s.pendingFreefall = undefined;
+      s.busy = false;
+      s.resumeRead?.();
+      s.resumeRead = undefined;
+    }
   }
 }
 module.exports = { SkydiveShare, startPanel };

@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -23,6 +24,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.Flow
 
 /**
  * Replies arrive whole: the desktop agents write a message only once it is
@@ -204,6 +206,19 @@ class ReplyGrowth {
     var measured by mutableIntStateOf(-1)
     /** Height reported to the list, -1 to report [measured] as is. */
     var shown by mutableIntStateOf(-1)
+    /** Counts the blocks this has started over for. */
+    var arrival by mutableIntStateOf(0)
+        private set
+    // Counted apart from the state: reset runs in composition, which must not read what it then changes.
+    private var arrivals = 0
+
+    /**
+     * Each measured height with the block it belongs to. The height alone is
+     * not enough: a new block exactly as tall as the one before it (two
+     * "上下文已压缩" lines in a row) changed nothing, so it stayed at no height
+     * and was not seen until the conversation was opened again (2026-12-31).
+     */
+    val measurements: Flow<Pair<Int, Int>> get() = snapshotFlow { arrival to measured }
 
     /** Whether part of the reply is still held back below its shown height. */
     val growing: Boolean get() = shown >= 0 && shown < measured
@@ -212,6 +227,7 @@ class ReplyGrowth {
     fun reset(newKey: Any?, justArrived: Boolean) {
         if (newKey == key) return
         key = newKey
+        arrival = ++arrivals
         measured = -1
         shown = if (justArrived) 0 else -1
     }

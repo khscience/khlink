@@ -70,6 +70,13 @@ test('proratedYesterday and mergeCodexQuota compute exact comparisons and combin
   );
   assert.equal(merged.fiveHour.remainingPercent, 85);
   assert.equal(merged.sevenDay.remainingPercent, 7);
+  // Another plan's 5-hour window does not stay beside a free account's month.
+  const switched = mergeCodexQuota(
+    { at: 100, plan: 'plus', fiveHour: { remainingPercent: 62 }, sevenDay: { remainingPercent: 78 } },
+    { at: 200, plan: 'free', sevenDay: { remainingPercent: 84, windowMinutes: 43200 } },
+  );
+  assert.equal(switched.fiveHour, null);
+  assert.equal(switched.sevenDay.remainingPercent, 84);
 });
 
 test('UsageDashboardStore scans incremental files and buildDashboard returns unified schema', async () => {
@@ -124,6 +131,40 @@ test('UsageDashboardStore scans incremental files and buildDashboard returns uni
     assert.equal(dash.projects[0].total, 1000);
     assert.equal(dash.heat.length, 365);
     assert.equal(dash.series.length, 24);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('usage after a line longer than one read still counts, also where an older version got stuck', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-usage-long-'));
+  try {
+    const dir = path.join(tmp, 'claude', 'projects', 'p1');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'c1.jsonl');
+    const reply = (id, output) => JSON.stringify({ type: 'assistant', timestamp: '2026-11-29T07:15:00Z', cwd: 'I:\\work\\beta', message: { id, model: 'claude-opus-4-6', usage: { input_tokens: 0, output_tokens: output } } }) + '\n';
+    const shot = (bytes) => JSON.stringify({ type: 'user', blob: '图'.repeat(Math.ceil(bytes / 3)) }) + '\n';
+    // A screenshot of 1.2 MB, one beyond the line limit, and a usage record that itself spans reads.
+    const wide = JSON.stringify({ type: 'assistant', timestamp: '2026-11-29T07:16:00Z', cwd: 'I:\\work\\beta', text: '长'.repeat(300_000), message: { id: 'm4', model: 'claude-opus-4-6', usage: { input_tokens: 0, output_tokens: 1000 } } }) + '\n';
+    fs.writeFileSync(file, reply('m1', 1) + shot(1_200_000) + reply('m2', 10) + shot(5_000_000) + reply('m3', 100) + wide + '{"type":"assistant","usage"');
+    const open = () => new UsageDashboardStore({ configDir: tmp, codexHome: path.join(tmp, 'codex'), claudeHome: path.join(tmp, 'claude') });
+    const total = (store) => Object.values(store.index.files).flatMap((f) => f.entries).reduce((sum, e) => sum + e.agg.total, 0);
+    const store = open();
+    await store.scan({ force: true });
+    assert.equal(total(store), 1111);
+    const state = store.index.files[file];
+    assert.equal(state.offset, fs.statSync(file).size - Buffer.byteLength('{"type":"assistant","usage"'));
+    await store.scan({ force: true });
+    assert.equal(total(store), 1111);
+
+    // The index an older version left: everything read by its account, the offset still at the first long line.
+    const first = Buffer.byteLength(reply('m1', 1));
+    const { entries, ...rest } = state;
+    const stuck = { ...rest, offset: first, last_id: 'm1', last_msg_agg: { input: 0, cached: 0, output: 1, reasoning: 0, total: 1 }, entries: [{ ...entries[0], agg: { input: 0, cached: 0, output: 1, reasoning: 0, total: 1 } }] };
+    fs.writeFileSync(path.join(tmp, 'usage-dashboard-index.json'), JSON.stringify({ version: 3, files: { [file]: stuck } }));
+    const again = open();
+    await again.scan({ force: true });
+    assert.equal(total(again), 1111);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

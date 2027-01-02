@@ -117,3 +117,32 @@ test('a disconnected host recovers without a phone command and respects backoff'
   assert.equal(attempts,2);
   assert.equal(c.codexRetryAt,0);
 });
+
+test('a turn seen to fail is stored as failed though the thread list still says active', async () => {
+  const c = Object.assign(Object.create(Connector.prototype), { desktopStatuses: new Map(), desktopQuietStatuses: new Set() });
+  const row = { id: 'task', status: { type: 'active' }, updatedAt: 1 };
+  assert.equal(c.settledThread(row), row);
+  c.desktopStatuses.set('task', 'mobile_running');
+  assert.equal(c.settledThread(row), row);
+  c.desktopStatuses.set('task', 'failed');
+  assert.equal(c.settledThread(row).status, 'failed');
+  // A completion only inferred from silence is not an end.
+  c.desktopStatuses.set('task', 'completed'); c.desktopQuietStatuses.add('task');
+  assert.equal(c.settledThread(row), row);
+});
+
+test('the poll uploads the row again once an active thread is seen to fail', async () => {
+  const puts = [];
+  const c = Object.assign(Object.create(Connector.prototype), {
+    codex: { ready: true, request: async (_, p) => ({ data: p.archived ? [] : [{ id: 'task', status: { type: 'active' }, updatedAt: 1 }] }) },
+    realtimeThreads: new Map(), desktopStatuses: new Map([['task', 'mobile_running']]), desktopStatusAt: new Map(), desktopQuietStatuses: new Set(),
+    isConnected: () => true, log: () => {}, emit: () => {}, reconcileDesktopThreadStatus: () => {},
+    syncNativeDesktopQueues: async () => {}, syncPinnedMetadata: async () => {},
+    syncThreadMetadata: async (row) => { puts.push(c.settledThread(row).status); },
+  });
+  await c.syncDesktopActivity();
+  c.desktopStatuses.set('task', 'failed');
+  await c.syncDesktopActivity();
+  await c.syncDesktopActivity();
+  assert.deepEqual(puts, [{ type: 'active' }, 'failed']);
+});

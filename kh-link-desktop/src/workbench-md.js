@@ -74,7 +74,10 @@
       /^(?:[\w.@ \u4e00-\u9fff-]+[\\/])+[\w.@ \u4e00-\u9fff-]+$/.test(pathPart) &&
       (namedFiles.has(pathPart.split(/[\\/]/).pop().toLowerCase()) ||
         /\.(?:apk|aab|ipa|pdf|epub|csv|tsv|docx?|xlsx?|pptx?|zip|7z|rar|gz|tar|mp[34]|m4a|wav|mov|webm)$/i.test(pathPart)));
-    if (isWinPath || isPosixPath || isRelFile) {
+    // Android forwards ~/ to the selected computer. Its file-only check
+    // above keeps folders and application bundles out of the download UI.
+    const isHomeFile = fileLinksOnly && /^~\/[^/\\]/.test(pathPart) && rest.test(pathPart);
+    if (isWinPath || isPosixPath || isHomeFile || isRelFile) {
       return { path: pathPart, lineStart, lineEnd };
     }
     return null;
@@ -548,7 +551,18 @@
     return parts[parts.length - 1] || s;
   }
 
-  const api = { esc, formatInline, renderMarkdown, highlightCode, relativeTime, projectLabel };
+  // The note khLink adds for each sent file is for the agent; people see its name and size.
+  const UPLOAD_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+  const uploadNote = new RegExp(`^\\[(kh ?Link 图片附件|风筑附件|附件)\\] ([^\\r\\n]*?)(?: \\((\\d+) bytes\\))?\\r?\\n(?:路径：[^\\r\\n]*[\\\\/]FengzhuAgentBridge[\\\\/]uploads[\\\\/][^\\r\\n]*[\\\\/]${UPLOAD_ID}-[^\\\\/\\r\\n]+|附件编号：${UPLOAD_ID})(?=\\r?$)`, 'gim');
+  function attachmentNotes(text) {
+    return String(text ?? '').replace(uploadNote, (_, kind, name, size) => {
+      const n = Number(size) || 0;
+      const shown = !n ? '' : n >= 1048576 ? `（${(n / 1048576).toFixed(1)} MB）` : n >= 1024 ? `（${(n / 1024).toFixed(1)} KB）` : `（${n} B）`;
+      return `${kind.endsWith('图片附件') ? '图片' : '附件'}：${name || '未命名'}${shown}`;
+    });
+  }
+
+  const api = { attachmentNotes, esc, formatInline, renderMarkdown, highlightCode, relativeTime, projectLabel };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.KhWorkbenchMd = api;
 })(typeof window === 'undefined' ? globalThis : window);

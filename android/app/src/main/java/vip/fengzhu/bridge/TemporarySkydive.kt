@@ -11,11 +11,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
-internal fun unpackSkyImage(result: JSONObject?, frame: JSONObject, decrypt: (String, String, String) -> ByteArray) {
-    if (result == null || !result.optBoolean("binaryJpeg")) return
-    val blob = frame.getString("blob")
-    check(blob.length <= 360032) { "共享画面过大" }
-    result.put("jpegBytes", decrypt(frame.getString("id"), frame.getString("blobNonce"), blob))
+// Both direct transports authenticate the envelope before reaching here.
+// A timeout can remove a waiter while the PC is still sending a large JPEG.
+// Ignore unmatched and duplicate replies before decoding their optional blob.
+internal fun completeDirectReply(
+    requests: Map<String, CompletableDeferred<JSONObject>>, value: JSONObject, frame: JSONObject,
+    fallback: String, decrypt: (String, String, String) -> ByteArray,
+) {
+    val request = requests[value.getString("requestId")]?.takeIf { it.isActive } ?: return
+    if (!value.optBoolean("ok")) {
+        request.completeExceptionally(IllegalStateException(value.optString("error", fallback).take(120)))
+        return
+    }
+    val result = value.getJSONObject("result")
+    unpackSkyImage(result, frame, decrypt)
+    request.complete(result)
 }
 
 internal fun checkSkyOffer(offer: JSONObject) {
@@ -51,13 +61,11 @@ internal class TemporarySkydive(
         val id = UUID.randomUUID().toString()
         val reply = CompletableDeferred<JSONObject>()
         replies[id] = reply
-        val value = try {
+        try {
             check(!failed) { "临时直连已断开" }
             send("direct.skydive", request.put("nonce", nonce).put("requestId", id), id)
             reply.await()
         } finally { replies.remove(id) }
-        check(value.optBoolean("ok")) { value.optString("error", "电脑已停止共享").take(120) }
-        value.getJSONObject("result")
     }
 
     private suspend fun open() {
@@ -82,7 +90,7 @@ internal class TemporarySkydive(
             // A valid welcome can still arrive if the last UDP acknowledgement was lost.
             check(received) { "未连接到电脑，请确认电脑和手机在同一网络" }
         }
-        val welcome = read("direct.welcome")
+        val (welcome, _) = read("direct.welcome")
         check(welcome.getString("pcId") == offer.getString("pcId") && welcome.opt("previewOnly") == true) {
             "电脑未确认临时共享，已断开"
         }
@@ -91,8 +99,10 @@ internal class TemporarySkydive(
         reader.launch {
             try {
                 while (true) {
-                    val result = read("direct.response")
-                    replies[result.getString("requestId")]?.complete(result)
+                    val (value, frame) = read("direct.response")
+                    completeDirectReply(replies, value, frame, "电脑已停止共享") { id, blobNonce, blob ->
+                        crypto.decryptBlobWithKey(key, id, blobNonce, blob)
+                    }
                 }
             } catch (e: Exception) {
                 failed = true
@@ -108,13 +118,10 @@ internal class TemporarySkydive(
         check(peer?.send(raw.toString()) == true) { "临时直连已关闭" }
     }
 
-    private suspend fun read(kind: String): JSONObject {
+    private suspend fun read(kind: String): Pair<JSONObject, JSONObject> {
         val frame = JSONObject(inbox.receive())
         check(frame.getString("kind") == kind && frame.getString("targetDeviceId") == device) { "共享通道响应异常" }
         val value = crypto.decryptWithKey(key, kind, null, frame.getString("id"), frame.getString("nonce"), frame.getString("ciphertext"))
-        unpackSkyImage(value.optJSONObject("result"), frame) { id, blobNonce, blob ->
-            crypto.decryptBlobWithKey(key, id, blobNonce, blob)
-        }
-        return value
+        return value to frame
     }
 }

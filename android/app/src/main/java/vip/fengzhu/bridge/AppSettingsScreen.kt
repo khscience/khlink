@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Build
@@ -101,6 +102,7 @@ internal fun AppSettingsScreen(
     computerScreen: ComputerScreenState? = null, computerOnline: Boolean = false, computerKeepAwakeChanged: (Boolean) -> Unit = {},
     tokenDashboard: () -> Unit = {}, appDrivers: () -> Unit = {},
     skyListen: Boolean = false, skyListenChanged: ((Boolean) -> Unit)? = null,
+    preferFreefall: Boolean = false, changeFreefall: ((Boolean) -> Unit)? = null,
     skyCapture: Boolean = false, skyCaptureChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -243,12 +245,7 @@ internal fun AppSettingsScreen(
                             if (!v2) { SettingsDivider(); SettingsEntry(Icons.Default.Build, "服务器密码", "修改登录这台服务器的密码", password) }
                         }
                         SettingsGroup("电脑屏幕") {
-                            if (!directMode && skyListenChanged != null) {
-                                SettingsSwitch(Icons.Default.Mic, "连接时自动开启电脑听音",
-                                    "仅限已授权的电脑。Skydive 会听音、查看屏幕并消耗额度，断开共享后，已启用开麦助手的电脑会自动停止它。",
-                                    skyListen, skyListenChanged)
-                                SettingsDivider()
-                            }
+                            if (!directMode) RemoteEntrySettings(preferFreefall, changeFreefall, skyListen, skyListenChanged)
                             SettingsSwitch(Icons.Default.Videocam, "允许录屏 Skydive 画面", SKY_CAPTURE_SUMMARY,
                                 skyCapture, skyCaptureChanged)
                             SettingsDivider()
@@ -347,6 +344,23 @@ private fun SettingsSwitch(icon: ImageVector, title: String, subtitle: String, c
         }
         Spacer(Modifier.width(8.dp))
         Switch(checked, onCheckedChange = changed, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun RemoteEntrySettings(preferFreefall: Boolean, changeFreefall: ((Boolean) -> Unit)?,
+    skyListen: Boolean, skyListenChanged: ((Boolean) -> Unit)?) {
+    if (changeFreefall != null) {
+        SettingsSwitch(Icons.Default.DesktopWindows, "默认打开 Freefall",
+            "仅对这台电脑生效。也可以长按列表里的远程桌面入口切换。", preferFreefall, changeFreefall)
+        SettingsDivider()
+    }
+    if (skyListenChanged != null) {
+        SettingsSwitch(Icons.Default.Mic, "连接时自动开启电脑听音",
+            if (preferFreefall) "连接 Freefall 时不会启动 Skydive 听音。切回 Skydive 后恢复原设置。"
+            else "仅限已授权的电脑。Skydive 会听音、查看屏幕并消耗额度，断开共享后，已启用开麦助手的电脑会自动停止它。",
+            skyListen && !preferFreefall, skyListenChanged, enabled = !preferFreefall)
+        SettingsDivider()
     }
 }
 

@@ -10,6 +10,8 @@ ops/fengzhu-agent-bridge-backup.service text eol=lf
 # Feedback service files are copied from Windows to Linux during deployment.
 feedback-service/* text eol=lf
 
-# The macOS connector script runs under bash on a Mac.
+# Release scripts must run under Bash even when checked out on Windows.
+ops/publish-release.sh text eol=lf
+ops/build-mac-release.sh text eol=lf
 fengzhu-connect/scripts/khlink-macos.sh text eol=lf
-fengzhu-connect/macos-adapter/build.sh text eol=lf
+fengzhu-connect/macos-adapter/*.sh text eol=lf

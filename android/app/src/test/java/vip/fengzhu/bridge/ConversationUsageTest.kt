@@ -80,6 +80,7 @@ class ConversationUsageTest {
     }
     @Test fun footerUnitsFollowTheSettingAndPartialUsageIsExplicit() {
         assertEquals("本轮 0.11 万 · 整轮均速 500 Token/秒", MessageUsageFooter(turn()).summary(TokenDisplayUnit.TenThousands))
+        assertEquals("本\u2060轮\u2060\u00A0\u20601 · 9\u2060/\u2060秒", unbrokenFooterParts("本轮 1 · 9/秒"))
         assertEquals("本轮 0.0011 M · 整轮均速 500 Token/秒", MessageUsageFooter(turn()).summary(TokenDisplayUnit.Millions))
         assertEquals("本轮已记录 0.11 万", MessageUsageFooter(turn().copy(partial = true)).summary(TokenDisplayUnit.TenThousands))
     }

@@ -228,6 +228,7 @@
     sending: new Set(),
     stopping: new Map(),
     queueActions: new Map(),
+    retriedFailures: new Map(),
     outbox: new Map(),
     createdThreads: new Map(),
     questionForms: new Map(), // edits and delivery state scoped to the original card
@@ -295,8 +296,10 @@
       if (driverMode) payload = { ...payload, args: { ...payload.args, driverMode } };
     }
     const response = await invoke('workbench_request', { method, route, body: payload });
-    if (command && response?.ok === false && response.delivery === 'not_sent') {
-      throw Object.assign(new Error(response.error || '指令未发送'), { delivery: response.delivery, code: response.code });
+    if (command && response?.ok === false) {
+      const delivery = response.delivery === 'not_sent' ? 'not_sent' : 'uncertain';
+      throw Object.assign(new Error(response.error || (delivery === 'not_sent' ? '指令未发送' : '送达未确认，请核对目标会话')),
+        { delivery, code: response.code });
     }
     return response;
   }
@@ -403,6 +406,8 @@
   }
 
   let desktopDraftScope = '';
+  let viewOwner; // Shell account at the time we populated the workbench.
+  let connectorScope = ''; // May change independently when switching computers.
   let desktopRailPrefsScope = '';
   let desktopReadStateScope = '';
   function desktopReadStorageKey() {
@@ -552,7 +557,7 @@
   }
   function draftStorage(key, value) {
     const mobile = root.KhMobileWorkbench;
-    if (mobile) return value === undefined ? mobile.getLocal(key) : mobile.putLocal(key, value);
+    if (mobile) return value === undefined ? mobile.getLocal(key, viewOwner) : mobile.putLocal(key, value, viewOwner);
     if (!desktopDraftScope) return null;
     const name = 'khlink.workbench.v1:' + desktopDraftScope + ':' + key;
     try {
@@ -933,7 +938,8 @@
     if (!owner) syncNextStepDraft();
   }
   function uploadFiles(files, owner = null, key = draftKey()) {
-    if (owner?.submitting) return;
+    const current = ownerGuard();
+    if (owner?.submitting || !current()) return;
     const refresh = item => {
       rerenderAttachChips(owner, key);
       if (!owner && key !== draftKey() && currentAttachments().includes(item)) rerenderAttachChips();
@@ -951,19 +957,22 @@
             reader.onerror = () => reject(reader.error);
             reader.readAsDataURL(file);
           });
+          if (!current()) return;
           if (item.kind === 'image') item.previewUrl = dataUrl;
           refresh(item);
           // A pending upload can move with its draft to another recipient before send.
           const visibleKey = draftKey();
           if (!owner && [key, visibleKey].some(k => state.sending.has(k) && state.outbox.get(k)?.some(msg => msg.files.includes(item)))) renderStageBody();
           const saved = await wbApi('POST', '/workbench/attachments', { name: item.name, dataUrl });
+          if (!current()) return;
           Object.assign(item, saved);
           if (saved.kind === 'image') item.previewUrl = dataUrl;
         } catch (err) {
+          if (!current()) return;
           item.error = `「${item.name}」未能保存，请重新添加：${err?.message || err}`;
           toast(item.error);
         } finally {
-          refresh(item);
+          if (current()) refresh(item);
         }
       })();
     }
@@ -1515,6 +1524,16 @@
       else state.recentDone.set(id, doneAt);
       return;
     }
+    // Replaying a completion or settling to idle after returning from Settings
+    // is not an interaction with the pane that was focused before we left.
+    const unreadAt = state.recentDone.get(id) || 0;
+    if (unreadAt > seenAt && (isDoneStatus(status) || isIdleStatus(status))) {
+      if (!quiet && explicitAt > unreadAt) {
+        state.lastDoneAt.set(id, explicitAt);
+        state.recentDone.set(id, explicitAt);
+      }
+      return;
+    }
     if (isDoneStatus(status)) {
       if (quiet) return;
       // If the user already acknowledged this completion, only a strictly newer explicit
@@ -1578,9 +1597,12 @@
       setTimeout(() => { if (state.active) previewGroupList(tries + 1); }, 100);
       return;
     }
+    const previewOwner = headOwner();
+    if (mobile) viewOwner = previewOwner;
     restoreMobileRailPrefs();
     const cache = mobile?.peekRead('/workbench/bootstrap');
     if (cache) {
+      connectorScope = cache.storageScope || '';
       state.groups = cache.groups || [];
       applyThreadIndex(cache.threads || []);
       mobile.showIndex();
@@ -1588,14 +1610,16 @@
     } else {
       // The small group index can paint while the full conversation index is in transit.
       wbApi('GET', '/workbench/groups').then(data => {
-        if (state.loaded || !Array.isArray(data?.groups) || state.selectedId) return;
+        if (state.loaded || !Array.isArray(data?.groups) || state.selectedId || previewOwner !== headOwner()) return;
         if (!mobile) {
           // Open a group early only after we can restore its owner's drafts.
           const scope = root.khWorkbenchOwner?.() || data.storageScope;
           if (!scope) return;
+          viewOwner = previewOwner;
           desktopDraftScope = scope;
           restoreDesktopRailPrefs();
         }
+        connectorScope = data.storageScope || '';
         state.groups = data.groups;
         if (data.groups.length) mobile?.showIndex();
         renderAll();
@@ -1619,35 +1643,55 @@
     root.KhMobileWorkbench?.showList();
   }
 
+  function resetWorkbenchOwner() {
+    // Rotate the action map even on A → B → A. A late response from the
+    // first visit must never release the new visit's lock on the same key.
+    state.queueActions = new Map();
+    forgetHeadReads();
+    latestGroupRefresh++;
+    threadViewGeneration++;
+    historyStore = null;
+    for (const cache of [state.recentDone, state.lastDoneAt, state.readThreads, state.doneAcknowledged,
+      state.mutedThreads, state.composerDrafts, savedViews, recentTimelines, recentThreadSnapshots,
+      renderedReplies, state.imageCache, state.retriedFailures, state.outbox, state.sending, state.attachments,
+      state.groupNotes, state.createdThreads, state.nextStepReplies, state.questionForms, state.stopping,
+      state.sendSteer, state.groupTargets, state.seenItemIds, state.threadSettings, routeDrafts, optionCache,
+      pickerData, expandedQueues, unseenReplies]) cache.clear();
+    root.KhDesktopTranscript?.clear();
+    desktopReadStateScope = desktopRailPrefsScope = '';
+    mobileRailPrefsRestored = false;
+    pendingNewTask = null;
+    state.modal = null;
+    renderModal();
+    state.selectedKind = state.selectedId = state.composerPopover = null;
+    state.groupData = state.groupHistory = state.groupDrawer = state.mobilePageId = state.groupEnteredMemberId = null;
+    state.groupIncludeBrief = state.groupIncludeContext = false;
+    state.threadData = { items: [], hasMore: false, stream: null, approvals: [], question: null, followups: [] };
+    state.threads = [];
+    state.groups = [];
+    state.prefs = {};
+    document.getElementById('wb-stage')?.replaceChildren();
+    root.KhMobileWorkbench?.showList();
+  }
+
   async function loadBootstrap({ preserveSelection = true, indexOnly = false, syncSelected = false } = {}) {
     try {
       const data = await readLiveHead('/workbench/bootstrap', 'index');
       if (!data) return;
-      let ownerChanged = false;
-      if (!isMobileWorkbench()) {
-        const scope = root.khWorkbenchOwner?.() || data.storageScope || '';
-        if (desktopDraftScope && scope !== desktopDraftScope) {
-          ownerChanged = true;
-          state.recentDone.clear();
-          state.lastDoneAt.clear();
-          state.readThreads.clear();
-          state.doneAcknowledged.clear();
-          state.mutedThreads.clear();
-          desktopReadStateScope = '';
-          forgetHeadReads();
-          if (state.modal?.type === 'group-plan') { state.modal = null; renderModal(); }
-          state.composerDrafts.clear(); savedViews.clear(); recentTimelines.clear(); renderedReplies.clear(); state.imageCache.clear();
-          root.KhDesktopTranscript?.clear();
-          state.outbox.clear(); state.sending.clear(); state.attachments.clear(); state.groupNotes.clear();
-          state.selectedKind = null; state.selectedId = null; state.groupData = null;
-          desktopRailPrefsScope = '';
-          document.getElementById('wb-stage')?.replaceChildren();
-        }
-        desktopDraftScope = scope;
-        restoreDesktopRailPrefs();
-      } else {
-        restoreMobileRailPrefs();
-      }
+      const owner = headOwner();
+      const scope = isMobileWorkbench() ? '' : owner || data.storageScope || '';
+      // Desktop can learn its own account after the connector's scoped preview.
+      // Use the effective scope so that the same account keeps its open chat.
+      const shellChanged = isMobileWorkbench()
+        ? viewOwner !== undefined && viewOwner !== owner
+        : Boolean(desktopDraftScope && scope !== desktopDraftScope);
+      const ownerChanged = shellChanged || Boolean(connectorScope && data.storageScope && connectorScope !== data.storageScope);
+      if (ownerChanged) resetWorkbenchOwner();
+      connectorScope = data.storageScope || (shellChanged ? '' : connectorScope);
+      viewOwner = owner;
+      desktopDraftScope = scope;
+      if (isMobileWorkbench()) restoreMobileRailPrefs();
+      else restoreDesktopRailPrefs();
       state.loaded = true;
       state.groupListActions = data.groupListActions === true;
       state.loadingError = null;
@@ -2273,7 +2317,7 @@
     state.selectedId = groupId;
     const grp = state.groups.find((g) => g.id === groupId);
     restoreGroupView(grp || {id: groupId});
-    root.KhMobileWorkbench?.putLocal('last-group', groupId);
+    root.KhMobileWorkbench?.putLocal('last-group', groupId, viewOwner);
     if (changed) {
       const saved = recentTimelines.get(groupId);
       const cached = root.KhMobileWorkbench?.peekRead(timelineRoute(groupId)) ||
@@ -4349,7 +4393,7 @@
     if (kind === 'collaboration') return collabView(first).label;
     if (kind === 'file') return '编辑了 ' + items.reduce((sum, it) => sum + (it.fileCount || stepFilesOf(it)), 0) + ' 个文件';
     if (kind === 'reasoning') return running ? '正在思考' : '思考过程';
-    if (kind === 'compaction') return '上下文已自动压缩';
+    if (kind === 'compaction') return '上下文已压缩';
     if (kind === 'image') return first.type === 'imageGeneration' ? '生成了图片' : '查看了图片';
     if (first.type === 'webSearch') return '搜索了网页';
     return toolProgressLabel(first) || (n > 1 ? `使用了 ${n} 次工具` : '调用了工具');
@@ -4373,16 +4417,26 @@
     imageGeneration: '次图片生成', collabAgentToolCall: '个协作任务', error: '条错误',
     dynamicToolCall: '次工具调用', other: '项其他操作',
   }));
-  const activityStatuses = { failed: '运行失败', running: '运行中', partial: '部分失败', cancelled: '已停止', completed: '运行完成' };
+  const activityStatuses = { failed: '运行失败', running: '运行中', partial: '部分失败', cancelled: '已停止', declined: '已拒绝', completed: '运行完成' };
 
   function mobileActivityStatus(run, live) {
     const statuses = run.map(item => item.status || (['turnError', 'error'].includes(item.type) ? 'failed' : '')).filter(Boolean);
-    const failed = status => /fail|error/i.test(status);
+    // Turned down on an approval card: neither an error nor done.
+    const declined = status => /declin/i.test(status);
+    const failed = status => /fail|error/i.test(status) && !declined(status);
     if (failed(statuses.at(-1))) return 'failed';
     if (live || statuses.some(s => isBusyStatus(s) || s === 'in_progress')) return 'running';
     if (statuses.some(failed)) return 'partial';
+    if (statuses.some(declined)) return 'declined';
     if (statuses.some(s => /cancel|abort|interrupt/i.test(s))) return 'cancelled';
     return statuses.length ? 'completed' : '';
+  }
+
+  // Same wording as the phone's conversation page (knownTurnError in Models.kt).
+  function knownTurnError(text) {
+    const model = /The '([^']+)' model is not supported when using Codex/i.exec(text || '');
+    if (model) return `当前 ChatGPT 账号不能用 ${model[1]}，请在模型设置里换一个`;
+    return /you['’]ve hit your usage limit|usage limit (?:has been )?reached/i.test(text || '') ? 'Codex 额度已用完，恢复后再发' : '';
   }
 
   function mobileStepGroup(run, t, live) {
@@ -4401,19 +4455,21 @@
       counts.set(label, (counts.get(label) || 0) + 1);
     }
     const status = mobileActivityStatus(run, live);
-    const summary = Array.from(activityLabels).filter(([type]) => counts.has(type))
+    const reason = status === 'running' ? '' : knownTurnError(run.findLast(item => item.type === 'turnError')?.text);
+    const summary = reason ? esc(reason) : Array.from(activityLabels).filter(([type]) => counts.has(type))
       .map(([type, label]) => counts.get(type) + ' ' + label).join(' · ');
+    const textClass = 'wb-steps-text' + (reason ? ' is-reason' : '');
     const chev = '<span class="wb-steps-chev" aria-hidden="true">' + icon('chevronRight') + '</span>';
     const codex = document.documentElement.dataset.skin === 'codex';
     let heading;
     if (codex) {
-      const title = status === 'running' ? '正在处理' : status === 'failed' ? '运行错误' : '执行过程';
-      heading = `<span class="wb-steps-text">${title} · ${summary}</span>${chev}`;
+      const title = status === 'running' ? '正在处理' : status === 'failed' ? '运行错误' : status === 'declined' ? '已拒绝' : '执行过程';
+      heading = `<span class="${textClass}">${title} · ${summary}</span>${chev}`;
     } else {
       const title = counts.has('error') ? '运行错误' : counts.has('reasoning') || counts.has('plan') ? '思考与操作' : `执行了 ${entries.length} 项操作`;
       const badgeIcon = status === 'completed' ? icon('check') : ['failed', 'partial'].includes(status) ? icon('alert') : '';
-      const badge = status ? `<span class="m-process-status" data-status="${status}" title="${activityStatuses[status]}">${badgeIcon}<span>${activityStatuses[status]}</span></span>` : '';
-      heading = `${chev}<span class="m-process-icon">${WRENCH}</span><span class="m-process-lines"><strong>${title}</strong><span class="wb-steps-text">${summary}</span></span>${badge}`;
+      const badge = status && !reason ? `<span class="m-process-status" data-status="${status}" title="${activityStatuses[status]}">${badgeIcon}<span>${activityStatuses[status]}</span></span>` : '';
+      heading = `${chev}<span class="m-process-icon">${WRENCH}</span><span class="m-process-lines"><strong>${title}</strong><span class="${textClass}">${summary}</span></span>${badge}`;
     }
     const key = JSON.stringify([t.id, run[0].id]);
     const body = entries.map(({ item, outputs }) => {
@@ -4448,9 +4504,9 @@
     const markup = rows.map(({kind, items, detail}, index) => {
       const first = items[0], last = items.at(-1);
       const key = 'process:' + JSON.stringify([t.id, first.id]);
-      const failed = detail.some(it => /^(failed|error|declined)$/i.test(it.status));
+      const failed = detail.some(it => /^(failed|error)$/i.test(it.status));
       const running = live && index === rows.length - 1 && (!last.status || isBusyStatus(last.status));
-      const label = processLabel(kind, items, running) + (failed ? ' · 失败' : '');
+      const label = processLabel(kind, items, running) + (failed ? ' · 失败' : detail.some(it => /declin/i.test(it.status)) ? ' · 已拒绝' : '');
       const members = kind === 'collaboration' && Array.isArray(first.collaboration?.members) ? first.collaboration.members : [];
       const icons = members.length ? '<span class="wb-process-members" aria-hidden="true">' + members.slice(0, 4)
         .map(() => '<span class="wb-process-member">' + icon('network') + '</span>').join('') + '</span>' : '';
@@ -4462,7 +4518,7 @@
     const commands = rows.filter(row => row.kind === 'command').reduce((sum, row) => sum + row.items.length, 0);
     const files = rows.filter(row => row.kind === 'file').reduce((sum, row) => sum + row.items.reduce((n, item) => n + stepFilesOf(item), 0), 0);
     const others = rows.filter(row => row.kind !== 'command' && row.kind !== 'file').reduce((sum, row) => sum + row.items.length, 0);
-    const failed = run.some(item => /^(failed|error|declined)$/i.test(item.status));
+    const failed = run.some(item => /^(failed|error)$/i.test(item.status));
     const last = rows.at(-1).items.at(-1);
     const running = live && (!last.status || isBusyStatus(last.status));
     const label = [running ? '正在处理' : '执行过程', commands && `${commands} 条命令`, files && `${files} 个文件`,
@@ -4881,7 +4937,7 @@
   }
   function shownUserText(text) {
     const replies = questionReplies(text);
-    return replies.length ? replies.map(row => '回答：' + row.answer.trim()).join('\n') : text;
+    return replies.length ? replies.map(row => '回答：' + row.answer.trim()).join('\n') : Md.attachmentNotes(text);
   }
 
   // An answer reaches the transcript a moment after its card closes. Until then
@@ -4979,7 +5035,7 @@
       return `<div class="wb-system-log wb-model-reroute"><span>${icon('alert')}${esc((item.text || '').slice(0, 240))}</span><span>${esc(Md.relativeTime(item.createdAt))}</span></div>`;
     }
     if (item.type === 'turnError') {
-      return `<div class="wb-system-log" style="background:#fff5f5;border-color:#efc7c4;color:#a5352d;"><span>${icon('alert')}执行报错：${esc((item.text || '').slice(0, 320))}</span><span>${esc(Md.relativeTime(item.createdAt))}</span></div>`;
+      return `<div class="wb-system-log" style="background:#fff5f5;border-color:#efc7c4;color:#a5352d;"><span>${icon('alert')}执行报错：${esc(knownTurnError(item.text) || (item.text || '').slice(0, 320))}</span><span>${esc(Md.relativeTime(item.createdAt))}</span></div>`;
     }
     if (item.type === 'claudeTaskList' || item.type === 'plan') {
       const steps = extractTaskListSteps(item);
@@ -5329,6 +5385,18 @@
   const queueLabels = { submitting: '正在排队', pending: '等待发送', desktop_queued: '已排队', dispatching: '正在发送', failed: '发送失败', uncertain: '送达未确认' };
 
   function queueId(item) { return item.id || item.requestId; }
+  // Replies and confirmations belong to the account that initiated the action.
+  // An older callback must never unlock another account's same-ID operation.
+  function ownerGuard() {
+    const actions = state.queueActions;
+    // A preview may already know the owner before the desktop shell does.
+    // Once the shell supplies an identity, its disappearance means sign-out.
+    const activeOwner = () => headOwner() || (viewOwner ? '' : desktopDraftScope);
+    const owner = activeOwner();
+    return () => actions === state.queueActions && owner === activeOwner() &&
+      (viewOwner === undefined || owner === (viewOwner || desktopDraftScope));
+  }
+  function queueActionKey(threadId, id) { return JSON.stringify([threadId, id]); }
   function matchesQueue(item, message) {
     return [item.id, item.requestId].some(id => id && (id === message.id || id === message.queueReceipt?.id));
   }
@@ -5345,6 +5413,15 @@
   }
   function reconcileQueue(threadId, remote) {
     if (!Array.isArray(remote)) return;
+    // Native retry creates a new request ID. The old failure can outlive
+    // the first refresh while the connector is releasing its attachments.
+    const retired = state.retriedFailures.get(threadId);
+    if (retired) {
+      for (const id of retired) {
+        if (!remote.some(row => queueId(row) === id && row.state === 'failed')) retired.delete(id);
+      }
+      if (!retired.size) state.retriedFailures.delete(threadId);
+    }
     const key = 'thread:' + threadId;
     const local = state.outbox.get(key);
     if (!local) return;
@@ -5380,7 +5457,9 @@
     const rows = [];
     for (const {thread, items} of queueSources()) {
       const local = state.outbox.get('thread:' + thread.id) || [];
+      const retired = state.retriedFailures.get(thread.id);
       for (const item of items) {
+        if (item.state === 'failed' && retired?.has(queueId(item))) continue;
         if (['started','steered','cancelled'].includes(item.state) || queueAlreadyInHistory(thread.id, item)) continue;
         const message = local.find(m => matchesQueue(item, m));
         if (message?.status !== '已提交' || desktopQueueOwnsMessage(item, message)) rows.push({thread, item, message, remote: true});
@@ -5390,6 +5469,7 @@
         const item = { id: message.id, text: message.text, attachments: message.files, createdAt: message.createdAt,
           state: message.error ? 'uncertain' : message.status === '正在发送' ? 'submitting' : 'pending',
           reason: message.error, ...message.queueReceipt };
+        if (item.state === 'failed' && retired?.has(queueId(item))) continue;
         rows.push({thread, item, message, remote: Boolean(message.queueReceipt)});
       }
     }
@@ -5416,6 +5496,10 @@
   function codexHeld(item) {
     return Boolean(item?.waitingForCodexWriter || item?.queuedInOriginalCodex);
   }
+  function canSendViaCodexWindow(row) {
+    return row?.remote && row.thread.backend === 'codex' && codexHeld(row.item) &&
+      ['pending','desktop_queued'].includes(row.item.state) && !row.item.attachments?.length;
+  }
   function queueSteerable({thread, item, remote}) {
     if (codexHeld(item)) return false;
     if (!remote || !queueId(item) || !['pending', 'desktop_queued'].includes(item.state)) return false;
@@ -5433,7 +5517,10 @@
   }
   function queueAction(row, key, title, symbol, extraClass = '') {
     const id = queueId(row.item);
-    const disabled = key !== 'copy' && state.queueActions.has(row.thread.id + ':' + id) ? ' disabled' : '';
+    const inFlight = target => state.queueActions.has(queueActionKey(target.thread.id, queueId(target.item)));
+    const busy = key === 'steer-all' ? queueRows().some(target =>
+      target.thread.id === row.thread.id && queueSteerable(target) && inFlight(target)) : inFlight(row);
+    const disabled = key !== 'copy' && busy ? ' disabled' : '';
     return '<button type="button" class="wb-queue-op ' + extraClass + '" title="' + title + '" aria-label="' + title +
       '" data-action="queue-' + key + '" data-qid="' + esc(id) + '" data-thread-id="' + esc(row.thread.id) + '"' + disabled +
       '>' + icon(symbol) + '<span>' + title + '</span></button>';
@@ -5454,10 +5541,12 @@
     const compactReason = reason && preview !== reason ? reason : '';
     const steerable = queue.filter(queueSteerable);
     let headerActions = '';
-    if (mobile && steerable.length === 1) {
+    const batchInHeader = mobile && steerable.length > 1 && steerable.length === queue.length &&
+      steerable.every(row => row.thread.id === lead.thread.id);
+    if (mobile && steerable.length === 1 && steerable[0] === lead) {
       const row = steerable[0];
       headerActions += queueAction(row, 'steer', row.thread.backend === 'antigravity' ? '立即发送' : '立即引导', 'arrowUp', 'wb-queue-header-action wb-queue-collapsed-only');
-    } else if (mobile && steerable.length > 1 && steerable.every(row => row.thread.id === steerable[0].thread.id)) {
+    } else if (batchInHeader) {
       const row = steerable[0];
       headerActions += queueAction(row, 'steer-all', row.thread.backend === 'antigravity' ? '全部立即发送' : '全部立即引导', 'arrowUp', 'wb-queue-header-action');
     }
@@ -5466,7 +5555,7 @@
       const {thread, item, message, remote} = row;
       const {text, names, media} = queueContent(row);
       const id = queueId(item);
-      const op = state.queueActions.get(thread.id + ':' + id);
+      const op = state.queueActions.get(queueActionKey(thread.id, id));
       const waiting = ['pending','desktop_queued'].includes(item.state);
       const owned = item.origin !== 'desktop' || thread.backend === 'antigravity';
       const review = ['failed','uncertain'].includes(item.state);
@@ -5475,10 +5564,10 @@
       const buttons = [];
       if (mobile) buttons.push(action('copy', '复制待发送', 'copy'));
       if (remote && id) {
-        if (codexHeld(item) && thread.backend === 'codex' && !item.attachments?.length) buttons.push(action('window-once', '用原窗口发送', 'arrowUp'));
+        if (canSendViaCodexWindow(row)) buttons.push(action('window-once', '用原窗口发送', 'arrowUp'));
         if (mobile && queueRetryable(row)) buttons.push(action('retry', '重新发送', 'refresh'));
         if (steer) buttons.push(action('steer', thread.backend === 'antigravity' ? '立即发送' : '立即引导', 'arrowUp'));
-        if (!mobile && steer && steerable.find(r => r.thread.id === thread.id) === row && steerable.filter(r => r.thread.id === thread.id).length > 1) {
+        if (!batchInHeader && steer && steerable.find(r => r.thread.id === thread.id) === row && steerable.filter(r => r.thread.id === thread.id).length > 1) {
           buttons.push(action('steer-all', thread.backend === 'antigravity' ? '全部立即发送' : '全部立即引导', 'arrowUp'));
         }
         if (review || owned && waiting) buttons.push(action('cancel', review ? '关闭提示' : '取消', 'x'));
@@ -5544,11 +5633,13 @@
   }
 
   async function actOnQueueItem(t, id, cancel, viaWindow = false) {
-    const key = t.id + ':' + id;
+    const key = queueActionKey(t.id, id);
     const item = queueRows().find(row => row.thread.id === t.id && queueId(row.item) === id)?.item;
     if (!item || state.queueActions.has(key)) return;
     const dismiss = ['failed', 'uncertain'].includes(item.state);
     const dismissUncertain = cancel && item.state === 'uncertain';
+    const current = ownerGuard();
+    if (!current()) return;
     state.queueActions.set(key, cancel ? (dismiss ? '正在关闭' : '正在取消') : '正在提交');
     renderStageBody();
     try {
@@ -5556,8 +5647,14 @@
         action: dismissUncertain ? 'workbench.queue.dismissUncertain' : cancel ? 'followup.cancel' : 'followup.steer', threadId: t.id,
         args: { threadId: t.id, backend: t.backend, id, ...(viaWindow ? { sendViaWindowOnce: true } : {}) },
       });
+      if (!current()) return;
       const result = res?.result;
-      const success = dismissUncertain ? result?.dismissed : cancel ? result?.cancelled : (result?.accepted || result?.steered);
+      const success = dismissUncertain ? result?.dismissed : cancel ? result?.cancelled :
+        (result?.accepted || result?.steered || result?.delivered) && !result?.busy && !result?.failed &&
+        !result?.missing && !result?.deferred && !result?.scheduled && !result?.queued && !result?.dispatching &&
+        !result?.unavailable && (!result?.item || ((!result.item.id || result.item.id === id) &&
+          (!result.item.threadId || result.item.threadId === t.id) &&
+          (!result.item.state || ['steered','started'].includes(result.item.state))));
       if (result?.uncertain) throw new Error(result.item?.reason || result.reason || '电脑正在核对送达状态');
       if (!success) {
         if (result?.missing || result?.skipped) { toast('这条消息已移出队列'); return; }
@@ -5574,69 +5671,94 @@
         const sent = entries.find(m => matchesQueue(item, m));
         if (sent) { sent.status = '已提交'; sent.queueOnly = false; }
       }
-    } catch (err) { toast(String(err?.message || err)); }
+    } catch (err) { if (current()) toast(String(err?.message || err)); }
     finally {
-      if (queueSources().some(source => source.thread.id === t.id)) await refreshCurrent();
-      state.queueActions.delete(key);
-      if (queueSources().some(source => source.thread.id === t.id)) renderStageBody();
+      try {
+        if (current() && queueSources().some(source => source.thread.id === t.id)) await refreshCurrent();
+      } finally {
+        if (current()) state.queueActions.delete(key);
+        if (current() && queueSources().some(source => source.thread.id === t.id)) renderStageBody();
+      }
     }
   }
 
   async function retryQueueItem(row) {
     if (!queueRetryable(row)) return;
-    const {thread, item} = row, id = queueId(item), key = thread.id + ':' + id;
+    const {thread, item} = row, id = queueId(item), key = queueActionKey(thread.id, id);
     if (state.queueActions.has(key)) return;
+    const current = ownerGuard();
+    if (!current()) return;
     state.queueActions.set(key, '重新发送中');
     renderStageBody();
-    let accepted = false;
     try {
       const result = await wbApi('POST', '/workbench/native/retry-queue', {
         threadId: thread.id, id, title: thread.title || thread.role || '', preferQueue: isBusyStatus(thread.status),
       });
+      if (!current()) return;
       if (!result?.accepted) throw new Error('消息状态已变化，请刷新后重试');
-      accepted = true;
-      state.queueActions.set(key, '已提交');
+      const retired = state.retriedFailures.get(thread.id) || new Set();
+      retired.add(id);
+      state.retriedFailures.set(thread.id, retired);
       toast('已提交重新发送');
-    } catch (err) { toast(String(err?.message || err)); }
+    } catch (err) { if (current()) toast(String(err?.message || err)); }
     finally {
-      if (!accepted) state.queueActions.delete(key);
-      if (queueSources().some(source => source.thread.id === thread.id)) {
-        await refreshCurrent();
-        if (!queueRows().some(value => value.thread.id === thread.id && queueId(value.item) === id)) state.queueActions.delete(key);
+      if (current()) state.queueActions.delete(key);
+      if (current() && queueSources().some(source => source.thread.id === thread.id)) {
         renderStageBody();
+        await refreshCurrent();
       }
     }
   }
 
   async function steerQueueAll(threadId) {
     const rows = queueRows().filter(row => row.thread.id === threadId && queueSteerable(row));
-    if (!rows.length || rows.some(row => state.queueActions.has(threadId + ':' + queueId(row.item)))) return;
+    if (!rows.length || rows.some(row => state.queueActions.has(queueActionKey(threadId, queueId(row.item))))) return;
+    const current = ownerGuard();
+    if (!current()) return;
     const thread = rows[0].thread;
-    for (const row of rows) state.queueActions.set(threadId + ':' + queueId(row.item), '正在提交');
+    for (const row of rows) state.queueActions.set(queueActionKey(threadId, queueId(row.item)), '正在提交');
     renderStageBody();
     try {
       const args = { threadId, backend: thread.backend, ids: rows.map(row => queueId(row.item)) };
       const res = isMobileWorkbench()
         ? await wbApi('POST', '/workbench/native/steer-all', args)
         : await wbApi('POST', '/workbench/command', { action: 'followup.steer_all', threadId, args });
+      if (!current()) return;
       const result = res?.result;
-      if (result?.uncertain) throw new Error(result.reason || '电脑正在核对送达状态，其余消息保留在队列中');
-      if (result?.scheduledCount) { toast([result.acceptedCount && '已提交 ' + result.acceptedCount + ' 条', '电脑正在处理 ' + result.scheduledCount + ' 条'].filter(Boolean).join('，')); return; }
+      // A partial result can precede the per-message events. Retire only
+      // explicitly identified local rows, never the first N in a new snapshot.
+      const pending = new Set([result?.item, ...[result?.items, result?.remaining].filter(Array.isArray).flat()]
+        .filter(item => item?.threadId === threadId &&
+          ['pending','desktop_queued','dispatching','failed','uncertain','cancelled'].includes(item.state))
+        .map(queueId));
+      const accepted = Array.isArray(result?.requestIds)
+        ? rows.filter(({item}) => result.requestIds.includes(queueId(item)) && !pending.has(queueId(item))) : [];
+      for (const row of accepted) {
+        if (row.message) { row.message.status = '已提交'; row.message.queueOnly = false; }
+      }
+      const progress = accepted.length ? '已提交 ' + accepted.length + ' 条，' : '';
+      if (result?.uncertain || result?.failed) {
+        toast(progress + (result.reason || (result.failed ? '发送失败，请查看队列' : '电脑正在核对送达状态，其余消息保留在队列中')));
+        return;
+      }
+      if (result?.missing || result?.missingCount) { toast(progress + '队列已更新'); return; }
+      if (result?.scheduledCount) { toast(progress + '电脑正在处理 ' + result.scheduledCount + ' 条'); return; }
       if (!result?.accepted && !result?.steered) {
         if (result?.deferred || result?.queued || result?.busy) { toast(result.reason || '仍在队列中，将按原顺序发送'); return; }
-        if (result?.missing || result?.missingCount) { toast('队列已更新'); return; }
         throw new Error(result?.reason || '操作未确认，请核对队列');
       }
-      const acceptedCount = Number.isInteger(result.acceptedCount) ? result.acceptedCount : result.count;
+      const acceptedCount = Array.isArray(result.requestIds) ? accepted.length :
+        Number.isInteger(result.acceptedCount) ? result.acceptedCount : result.count;
       if (Number.isInteger(acceptedCount) && acceptedCount < rows.length) {
         toast('已提交 ' + acceptedCount + ' 条，其余消息仍在队列中');
       }
-    } catch (err) { toast(String(err?.message || err)); }
+    } catch (err) { if (current()) toast(String(err?.message || err)); }
     finally {
-      for (const row of rows) state.queueActions.delete(threadId + ':' + queueId(row.item));
-      if (queueSources().some(source => source.thread.id === threadId)) {
-        await refreshCurrent();
-        renderStageBody();
+      try {
+        if (current() && queueSources().some(source => source.thread.id === threadId)) await refreshCurrent();
+      } finally {
+        if (current()) for (const row of rows) state.queueActions.delete(queueActionKey(threadId, queueId(row.item)));
+        if (current() && queueSources().some(source => source.thread.id === threadId)) renderStageBody();
       }
     }
   }
@@ -7874,7 +7996,7 @@
         return (
           `<article class="wb-msg is-user" title="${esc(stableHoverTime(e.at))}">` +
             `<div class="wb-msg-head"><span>发给 ${esc(memberLabel(e))}</span></div>` +
-            (e.text ? `<div class="wb-msg-bubble">${esc(e.text)}</div>` : '') +
+            (e.text ? `<div class="wb-msg-bubble">${esc(shownUserText(e.text))}</div>` : '') +
             gallery +
           `</article>`
         );
@@ -9341,17 +9463,20 @@
     const entries = state.outbox.get(key);
     if (!entries?.length) return;
     const consumed = new Set();
-    const firstUser = items.find(it => it.type === 'userMessage');
+    const users = items.filter(it => it.type === 'userMessage');
+    const requestId = it => it.raw?.requestId || it.requestId;
     const keep = entries.filter(m => {
-      const confirmed = items.some(it => it.type === 'userMessage' && !m.existing.has(it.id) &&
-        (it.raw?.requestId || it.requestId) === m.id);
-      if (m.queueOnly && (m.queueSeen || m.status === '正在发送') && !confirmed) return true;
-      const match = items.find(it => {
-        if (it.type !== 'userMessage' || m.existing.has(it.id) || consumed.has(it.id)) return false;
-        if (it.raw?.requestId === m.id || it.requestId === m.id) return true;
+      // Prefer a real receipt even if a legacy echo with the same text arrived
+      // first. An explicit different ID belongs to another send, even on retry.
+      const available = it => !m.existing.has(it.id) && !consumed.has(it.id);
+      const confirmed = users.find(it => available(it) && requestId(it) &&
+        (requestId(it) === m.id || requestId(it) === m.queueReceipt?.requestId));
+      if (!confirmed && m.queueOnly && (m.queueSeen || m.status === '正在发送')) return true;
+      const match = confirmed || users.find(it => {
+        if (requestId(it) || !available(it)) return false;
         const hasPictures = m.files.some(f => f.previewUrl);
         if (hasPictures && !(it.images?.length || it.imageRefs?.length)) return false;
-        if (m.firstTurn && !m.text && hasPictures && it === firstUser) return true;
+        if (m.firstTurn && !m.text && hasPictures && it === users[0]) return true;
         const value = String(it.text || '').trim();
         return m.text ? value === m.text : hasPictures && (!value || value === '图片附件');
       });
@@ -9387,10 +9512,10 @@
           }
           return false;
         }
-        const echo = users.find(entry => {
-          if (entry.threadId !== receipt.threadId || consumed.has(entry.id) || message.existing.has(entry.id)) return false;
-          if (receipt.requestId && entry.requestId) return receipt.requestId === entry.requestId;
-          if (!message.hasBaseline) return false;
+        const available = entry => entry.threadId === receipt.threadId && !consumed.has(entry.id) && !message.existing.has(entry.id);
+        const confirmed = receipt.requestId && users.find(entry => available(entry) && receipt.requestId === entry.requestId);
+        const echo = confirmed || users.find(entry => {
+          if (!available(entry) || entry.requestId || !message.hasBaseline) return false;
           if (message.files.some(file => file.previewUrl || file.mimeType?.startsWith('image/')) && !(entry.images?.length || entry.imageRefs?.length)) return false;
           if (receipt.textHash && entry.textHash) return receipt.textHash === entry.textHash;
           return message.text && entry.text?.trim() === message.text;
@@ -9446,6 +9571,8 @@
   }
 
   async function sendNextStep(button) {
+    const current = ownerGuard();
+    if (!current()) return;
     const threadId = button.dataset.threadId, itemId = button.dataset.itemId;
     const group = currentGroup();
     const member = group && state.groupData?.members?.find(m => m.threadId === threadId);
@@ -9474,6 +9601,7 @@
       const response = await wbApi('POST', '/workbench/command', { action: 'workbench.claude.nextStep', threadId,
         args: { backend: 'claude', threadId, itemId, actionIndex: index, choice: choice.label,
           feedback: choice.message, requestId: msg.id, title: thread.title || '' } });
+      if (!current()) return;
       const result = response?.result;
       if (result === false || result?.uncertain || result?.accepted === false && !result?.queued) {
         throw new Error(result?.reason || '回答尚未确认，请先核对对话');
@@ -9496,32 +9624,39 @@
       }
       if (response?.minimizedForeground && draftKey() === key) focusSelfSoon();
     } catch (error) {
+      if (!current()) return;
       const safe = error?.delivery === 'not_sent';
       if (safe) state.nextStepReplies.delete(replyKey);
       else state.nextStepReplies.set(replyKey, { uncertain: true, message: '送达尚未确认，请先核对原对话。' });
       msg.status = safe ? '未发送' : '发送未确认';
       msg.error = String(error?.message || error);
     } finally {
-      finishSend(key);
+      if (current()) finishSend(key);
     }
+    if (!current()) return;
     if (group && currentGroup()?.id === group.id) await loadGroupTimeline(group.id, { keepScroll: true });
     else if (currentThread()?.id === threadId) await loadThreadItems(threadId, { keepScroll: true });
-    renderStageBody();
+    if (current()) renderStageBody();
   }
 
   async function sendSingleMessage(action = 'turn.start') {
+    const current = ownerGuard();
+    if (!current()) return;
     const t = currentThread();
     if (!t) return;
     const key = draftKey();
     const msg = beginSend(key, document.getElementById('wb-composer-input'), state.threadData.items, { queueOnly: action === 'followup.enqueue' });
     if (!msg) return;
     try {
+      const attachments = await attachmentsForSend(msg.files);
+      if (!current()) return;
       const res = await wbApi('POST', '/workbench/command', {
         action, threadId: t.id,
-        args: { threadId: t.id, text: msg.text, requestId: msg.id, attachments: await attachmentsForSend(msg.files), backend: t.backend, title: t.title },
+        args: { threadId: t.id, text: msg.text, requestId: msg.id, attachments, backend: t.backend, title: t.title },
       });
+      if (!current()) return;
       const result = res?.result;
-      if (result?.uncertain || result?.accepted === false && !result?.queued) throw new Error(result.reason || result.item?.reason || '送达尚未确认，请先核对对话');
+      if (result === false || result?.uncertain || result?.accepted === false && !result?.queued) throw new Error(result?.reason || result?.item?.reason || '送达尚未确认，请先核对对话');
       if (msg.status === '正在发送') {
         msg.status = result?.queued ? '已排队' : '已提交';
         msg.queueOnly = Boolean(result?.queued);
@@ -9537,11 +9672,13 @@
         msg.errorCode = err?.code;
       }
     } finally {
-      finishSend(key);
+      if (current()) finishSend(key);
     }
   }
 
   async function sendGroupMessage(pane = null) {
+    const current = ownerGuard();
+    if (!current()) return;
     const g = currentGroup();
     if (!g) return;
     const member = pane ? (state.groupData?.members || g.members || []).find(m => m.threadId === pane.dataset.threadId) : pageMember(g);
@@ -9572,10 +9709,13 @@
     msg.hasBaseline = state.groupData?.group?.id === g.id;
     msg.existing = new Set((state.groupData?.entries || []).filter(e => e.kind === 'user').map(e => e.id));
     try {
+      const attachments = await attachmentsForSend(msg.files);
+      if (!current()) return;
       const res = await wbApi('POST', `/workbench/groups/${encodeURIComponent(g.id)}/send`, {
-        targetThreadIds: targets, text: msg.text, attachments: await attachmentsForSend(msg.files),
+        targetThreadIds: targets, text: msg.text, attachments,
         includeBrief, includeContext,
       });
+      if (!current()) return;
       if (res?.results?.length) {
         const extraTargets = res.results.filter(r => r.ok && r.threadId && !launchedTargets.has(r.threadId)).map(r => r.threadId);
         if (extraTargets.length) launchTaskDeployOrbs(g, extraTargets, orbOriginEl);
@@ -9610,12 +9750,12 @@
       msg.status = '派发未确认';
       msg.error = String(err?.message || err);
     } finally {
-      finishSend(key);
-      if (currentGroup()?.id === g.id && draftKey() !== key) renderStageBody();
+      if (current()) finishSend(key);
+      if (current() && currentGroup()?.id === g.id && draftKey() !== key) renderStageBody();
     }
-    if (currentGroup()?.id === g.id) {
+    if (current() && currentGroup()?.id === g.id) {
       await loadGroupTimeline(g.id, { keepScroll: true });
-      if (currentGroup()?.id === g.id) renderStageBody();
+      if (current() && currentGroup()?.id === g.id) renderStageBody();
     }
   }
 
@@ -9706,6 +9846,8 @@
       return;
     }
     if (form.id === 'wb-form-new-task') {
+      const current = ownerGuard();
+      if (!current()) return;
       const backend = document.getElementById('wb-nt-backend').value;
       const driverMode = document.getElementById('wb-nt-mode').value || undefined;
       const cwd = document.getElementById('wb-nt-cwd').value.trim();
@@ -9739,10 +9881,13 @@
       message.hidden = false;
       form.setAttribute('aria-busy', 'true');
       try {
+        const attachments = await attachmentsForSend(files);
+        if (!current()) return;
         const res = await wbApi('POST', '/workbench/command', {
           action: 'thread.newWithTurn',
-          args: { backend, cwd, text, requestId, driverMode, ...settings, attachments: await attachmentsForSend(files) },
+          args: { backend, cwd, text, requestId, driverMode, ...settings, attachments },
         });
+        if (!current()) return;
         const newId = res?.result?.threadId || res?.result?.thread?.id || res?.result?.id;
         if (!newId) throw new Error('电脑没有返回新会话');
         if (res?.driverModeWarning) toast(res.driverModeWarning);
@@ -9766,6 +9911,7 @@
         } else renderRail();
         scheduleRailRefresh();
       } catch (err) {
+        if (!current()) return;
         errorLine.textContent = err?.delivery === 'not_sent' ? `未发送。${err.message}` : `发送未确认：${err?.message || err}`;
         errorLine.hidden = false;
         foregroundRetry.hidden = err?.code !== 'CLAUDE_CLI_SIGNED_OUT' || form.querySelector('#wb-nt-backend').value !== 'claude';
@@ -11293,15 +11439,18 @@
         }
         if (action === 'queue-retry') { await retryQueueItem(row); return; }
         if (action === 'queue-steer-all') { await steerQueueAll(t.id); return; }
+        const current = ownerGuard();
+        if (!current()) return;
         const waiting = value => ['pending', 'desktop_queued'].includes(value?.state);
         if (!isMobileWorkbench() && action === 'queue-cancel' && waiting(item)) {
           const text = String(item.displayText || item.text || item.attachments?.[0]?.name || '附件').trim();
           if (!await confirmAction(`取消排队消息「${text.slice(0, 36)}${text.length > 36 ? '…' : ''}」？`, '取消这条消息')) return;
-          if (!waiting(identify()?.item)) return;
+          if (!current() || !waiting(identify()?.item)) return;
         }
         if (action === 'queue-window-once') {
           if (!await confirmAction('仅这条消息通过 Codex 原窗口立即发送，窗口会切换到这个对话。', '用原窗口发送')) return;
-          if (!codexHeld(identify()?.item)) return;
+          if (!current()) return;
+          if (!canSendViaCodexWindow(identify())) { toast('消息状态已变化，请查看最新队列'); return; }
         }
         await actOnQueueItem(t, id, action === 'queue-cancel', action === 'queue-window-once');
         return;

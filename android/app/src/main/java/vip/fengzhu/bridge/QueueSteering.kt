@@ -30,6 +30,11 @@ internal fun QueuedInstruction.queueHint(viaWindow: Boolean = false): String? = 
 internal fun QueuedInstruction.canSteer(backend: String, turnBusy: Boolean) =
     codexQueueStatus() == null && canSteerQueuedInstruction(backend, state, origin, turnBusy)
 
+// A collapsed card previews one row. A bulk action on a mixed queue
+// belongs inside the expanded card where the actual targets are visible.
+internal fun showQueueSteerAction(total: Int, eligible: Int, firstEligible: Boolean, expanded: Boolean) =
+    if (eligible > 1) expanded || total == eligible else eligible == 1 && !expanded && firstEligible
+
 // Only the IDs positively acknowledged by this command may leave the queue.
 // A batch can stop after the first deferred item; accepted=true is not enough.
 internal class QueueSteerReceipt(result: JSONObject, threadId: String, ids: List<String>) {
@@ -45,7 +50,12 @@ internal class QueueSteerReceipt(result: JSONObject, threadId: String, ids: List
     }.filter { it.optString("threadId") == threadId && it.optString("id") in wanted }
 
     val missing = result.optBoolean("missing") || result.optInt("missingCount") > 0
-    private val uncertain = result.optBoolean("uncertain") || result.optBoolean("failed")
+    private val failed = result.optBoolean("failed")
+    private val uncertain = result.optBoolean("uncertain") || failed
+    private val unavailable = result.optBoolean("unavailable") || result.optBoolean("busy")
+    private val stillWaiting = rows.filter { it.optString("state") in
+        setOf("pending", "desktop_queued", "dispatching", "failed", "uncertain", "cancelled") }
+        .map { it.optString("id") }.toSet()
     private val deferred = result.optBoolean("deferred") || result.optBoolean("scheduled") ||
         result.optBoolean("dispatching") || result.optBoolean("queued") || result.optInt("scheduledCount") > 0
     private val reason = sequenceOf(result, rows.firstOrNull()).mapNotNull { it?.optString("reason") }
@@ -54,21 +64,29 @@ internal class QueueSteerReceipt(result: JSONObject, threadId: String, ids: List
         if (batch) {
             val accepted = result.optJSONArray("requestIds")
             if (accepted != null) for (i in 0 until accepted.length()) {
-                accepted.optString(i).takeIf { it in wanted }?.let { add(it) }
+                (accepted.opt(i) as? String)?.takeIf { it in wanted && it !in stillWaiting }?.let { add(it) }
             }
-        } else if (!uncertain && !deferred && !missing && !result.optBoolean("unavailable") &&
+        } else if (!uncertain && !deferred && !missing && !unavailable && stillWaiting.isEmpty() &&
             (item == null || rows.contains(item)) &&
             (result.optBoolean("accepted") || result.optBoolean("delivered") || result.optBoolean("steered"))) {
             add(ids.single())
         }
     }
-    val feedback = when {
+    // Legacy replies can include just a count. Ask for the queue again
+    // instead of guessing which of the selected rows left it.
+    val needsRefresh = missing || (confirmed.size < wanted.size && !deferred && !unavailable)
+    private val notice = when {
+        failed -> reason ?: "发送失败，请查看队列"
         uncertain -> reason ?: "发送结果待确认，请先查看原对话"
         missing -> "队列已变化，正在同步最新状态"
         deferred -> reason ?: "电脑已收到请求，消息仍在排队"
-        result.optBoolean("unavailable") || result.optBoolean("busy") -> reason ?: "暂时不能立即发送，请查看队列"
-        confirmed.size == wanted.size -> if (batch) "已发送 ${confirmed.size} 条" else "已发送"
-        result.optInt("count") > 0 -> "已发送 ${result.optInt("count")} 条"
+        unavailable -> reason ?: "暂时不能立即发送，请查看队列"
         else -> reason ?: "正在核对发送状态"
+    }
+    val feedback = when {
+        confirmed.isEmpty() -> notice
+        confirmed.size < wanted.size -> "已发送 ${confirmed.size} 条，$notice"
+        batch -> "已发送 ${confirmed.size} 条"
+        else -> "已发送"
     }
 }

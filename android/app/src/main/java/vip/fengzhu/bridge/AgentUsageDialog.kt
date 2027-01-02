@@ -131,7 +131,9 @@ internal fun AgentUsageDialog(
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(if (partial) "已记录" else "Token 总量", color = palette.muted, style = MaterialTheme.typography.labelMedium)
                                     Text(if (slices.isEmpty() || (partial && total == 0L)) "—" else formatTokenDisplay(total, unit), color = palette.ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                    Text("${slices.count { it.amount.total > 0 }} 个对话", color = palette.muted, style = MaterialTheme.typography.labelSmall)
+                                    // Nothing is counted yet while the list syncs or the first records are read.
+                                    val counted = slices.count { it.amount.total > 0 }
+                                    if (counted > 0 || current?.loading != true) Text("$counted 个对话", color = palette.muted, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                             Spacer(Modifier.height(18.dp))

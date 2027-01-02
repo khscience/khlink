@@ -10,6 +10,7 @@
 // Installed onto Connector.prototype by install().
 
 const crypto = require('node:crypto');
+const { selectedQueueIds } = require('../followup-store');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -3320,20 +3321,21 @@ const methods = {
       case 'followup.steer_all': {
         if (!meta) throw new Error('没有找到这个反重力对话');
         return this.serializeAntigravityDelivery(async () => {
-          const ids = Array.isArray(args.ids) && args.ids.length
-            ? args.ids
-            : this.antigravityQueueItems(threadId).filter((item) => ['desktop_queued', 'pending'].includes(item.state)).map((item) => item.id);
-          if (!ids.length) return { steered: false, missing: true, count: 0, backend: 'antigravity' };
-          const results = [];
-          for (const itemId of new Set(ids)) {
+          const ids = selectedQueueIds(args.ids);
+          if (!ids.size) return { steered: false, missing: true, count: 0, backend: 'antigravity' };
+          const results = [], requestIds = [];
+          for (const itemId of ids) {
             // A previous row may have drained or disappeared during this batch.
             const result = await this.steerAntigravityQueuedItem(threadId, meta, itemId);
             results.push(result);
+            if ((result.steered || result.accepted) && !result.queued && !result.deferred &&
+                !result.uncertain && !result.failed && !result.missing) requestIds.push(itemId);
             if (result.uncertain || result.failed || result.deferred && !result.queued) break;
           }
-          const count = results.filter(r => r.steered || r.accepted && !r.queued && !r.uncertain).length;
+          const count = requestIds.length;
           const last = results.find(r => r.uncertain || r.failed) || results.find(r => r.deferred || r.queued);
-          return { steered: count > 0, count, missingCount: results.filter(r => r.missing).length,
+          return { steered: count > 0, count, requestIds, acceptedCount: count, failed: last?.failed === true,
+            missingCount: results.filter(r => r.missing).length,
             deferred: Boolean(last?.deferred || last?.queued), uncertain: last?.uncertain === true, reason: last?.reason || last?.item?.reason,
             items: results.map(r => r.item).filter(Boolean), backend: 'antigravity' };
         });

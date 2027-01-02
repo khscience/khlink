@@ -14,7 +14,7 @@ const { DirectTunnel } = require('./direct-tunnel');
 const RESUME_OFFER_MS = 60_000;
 const RESUME_AGE_MS = 120_000;
 const PRESENCE_FULL_MS = 60_000;
-const { presenceBeatDue } = require('./presence-beat');
+const { presenceBeatDue, noteFullPresence, slimPresence } = require('./presence-beat');
 const UUID = /^[a-f0-9-]{36}$/i;
 
 function directPresenceSignature(payload) {
@@ -31,6 +31,23 @@ function channelOpen(channel, timeout = 5000) {
     });
     if (!subscription) { clearTimeout(timer); resolve(); }
   });
+}
+
+// Give SCTP a chance to deliver the stream reset before the underlying
+// transport disappears. Do not wait indefinitely for an offline phone.
+async function closeDataChannel(channel) {
+  if (channel?.readyState !== 'open' || !channel.stateChange?.subscribe || !channel.close) return;
+  let timer, subscription;
+  try {
+    await new Promise((resolve) => {
+      timer = setTimeout(resolve, 200);
+      subscription = channel.stateChange.subscribe(state => { if (state === 'closed') resolve(); });
+      channel.close();
+    });
+  } finally {
+    clearTimeout(timer);
+    subscription?.unSubscribe?.();
+  }
 }
 
 class DirectHub {
@@ -117,6 +134,13 @@ class DirectHub {
       res.end(JSON.stringify(value));
     } catch (error) { res.writeHead(400); res.end(JSON.stringify({ error: error.message })); }
   }
+  // Re-check at each asynchronous hand-off. Forgetting a device or switching
+  // back to account mode must also invalidate any pending LAN handshake.
+  checkResume(session) {
+    if (this.session !== session || (session.resumeDeviceId &&
+        (!this.connector.config.directOnly || this.pairs.get(session.resumeDeviceId)?.key !== session.key)))
+      throw new Error('直连已切换或配对已取消');
+  }
   // A paired phone asks again after a restart: same key, a fresh offer, no QR.
   async resumeOffer(pair, request) {
     if (!this.connector.config.directOnly) throw new Error('电脑已切换到账户连接，请重新扫码');
@@ -125,11 +149,21 @@ class DirectHub {
     if (session?.authenticated && session.deviceId !== pair.deviceId && Date.now() - (session.lastReceived || 0) < 20_000) throw new Error('电脑正在和另一台手机直连');
     if (session && !session.authenticated && session.status === 'waiting' && !session.resumeDeviceId && Date.now() < session.expiresAt) throw new Error('电脑正在显示新的连接码，请扫码连接');
     // UDP retries of the same phone share one offer instead of replacing it.
-    if (this.resuming?.deviceId === pair.deviceId) return this.resuming.promise;
+    if (this.resuming?.deviceId === pair.deviceId && this.resuming.key === pair.key) return this.resuming.promise;
     const current = this.session;
-    if (current?.resumeDeviceId === pair.deviceId && current.status === 'waiting' && Date.now() < current.expiresAt - 10_000) return current.offerValue;
-    const promise = this.offer(false, pair).then(() => this.session.offerValue);
-    this.resuming = { deviceId: pair.deviceId, promise };
+    if (current?.resumeDeviceId === pair.deviceId && current.key === pair.key &&
+        current.status === 'waiting' && Date.now() < current.expiresAt - 10_000) {
+      this.checkResume(current);
+      return current.offerValue;
+    }
+    const promise = this.offer(false, pair).then(({ id }) => {
+      const pending = this.session;
+      if (!pending || pending.id !== id || pending.resumeDeviceId !== pair.deviceId || pending.key !== pair.key)
+        throw new Error('配对已取消');
+      this.checkResume(pending);
+      return pending.offerValue;
+    });
+    this.resuming = { deviceId: pair.deviceId, key: pair.key, promise };
     try { return await promise; } finally { if (this.resuming?.promise === promise) this.resuming = null; }
   }
   async offer(stun, resume = null) {
@@ -198,8 +232,10 @@ class DirectHub {
     session.previewOnly = previewOnly;
     session.status = 'connecting';
     try {
-      if (!previewOnly) await this.connector.setDirectMode(true);
-      if (this.session !== session) throw new Error('配对已取消，请重新生成连接码');
+      // Only a fresh QR can change modes. Rewriting the same config here
+      // can block an otherwise local reconnect on a slow relay.
+      if (!previewOnly && !session.resumeDeviceId) await this.connector.setDirectMode(true);
+      this.checkResume(session);
       session.deviceId = answer.deviceId; session.name = answer.name;
       await session.peer.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     } catch (error) { if (this.session === session) this.fail(session, error); throw error; }
@@ -207,6 +243,9 @@ class DirectHub {
   }
   // The phone proved it holds the key: remember the pairing, then welcome it.
   async authenticate(session) {
+    this.checkResume(session);
+    if (session.authenticating || session.authenticated) return;
+    session.authenticating = true;
     // Save the pairing before the session counts as connected: the welcome
     // must be the first frame the phone sees, ahead of any presence tick.
     if (!session.previewOnly) {
@@ -217,6 +256,8 @@ class DirectHub {
     // channel as connecting; a welcome sent then would be dropped.
     await channelOpen(session.channel);
     if (this.session !== session) return;
+    this.checkResume(session);
+    session.authenticating = false;
     session.authenticated = true; session.status = 'connected'; session.payload = undefined; session.lastReceived = Date.now();
     // Only an authenticated direct connection can request attended sharing.
     // A new welcome invalidates requests from previous uses of the pairing key.
@@ -227,11 +268,12 @@ class DirectHub {
       return;
     }
     this.send('direct.welcome', null, { pcId: this.connector.config.deviceId, pcName: this.connector.config.deviceName,
-      skyNonce: session.skyNonce,
+      skyNonce: session.skyNonce, skyCancelOpening: !!session.skyNonce,
       resume: this.resume.port ? { port: this.resume.port } : undefined, tunnel: this.tunnel.running ? this.tunnel.host : undefined });
     const via = session.channel?.transport === 'tunnel' ? ' over the tunnel' : '';
     console.log(`[fengzhu-connect] direct phone ${session.resumeDeviceId ? 'reconnected without a scan' : 'paired by QR'}${via}`);
     await this.connector.onFrame(JSON.stringify({ type: 'ready' }), { direct: true });
+    if (this.session !== session || !session.authenticated) return;
     this.connector.pushCodexUsage(true).catch((e) => this.connector.log(e));
     this.connector.syncHistory().catch((e) => this.connector.log(e));
   }
@@ -246,9 +288,10 @@ class DirectHub {
     const authenticated = (session) => {
       control.authenticated();
       const pendingFrames = [];
-      let ready = false;
       handler = async (raw) => {
-        if (!ready) {
+        // As soon as welcome is sent the phone can both open and dismiss a
+        // panel, even while the connector is finishing its first sync.
+        if (!session.authenticated || pendingFrames.length) {
           if (pendingFrames.length < 200) pendingFrames.push(raw);
           return;
         }
@@ -256,12 +299,10 @@ class DirectHub {
       };
       channel.stateChange.subscribe((state) => { if (state === 'closed' && this.session === session && session.channel === channel) this.fail(session, new Error('直连已断开')); });
       return async () => {
-        ready = true;
         handler = (raw) => this.receive(session, raw);
-        for (const buffered of pendingFrames.splice(0)) {
-          if (this.session !== session) break;
-          await this.receive(session, buffered);
-        }
+        // Dispatch in arrival order just like live frames. A slow first
+        // response must not hold up a later cancel on the same channel.
+        await Promise.all(pendingFrames.splice(0).map(handler));
       };
     };
     if (target === 'resume') {
@@ -279,7 +320,13 @@ class DirectHub {
         if (!this.connector.config.directOnly || request.pcId !== this.connector.config.deviceId) throw new Error('电脑已不在直连模式');
         const current = this.session;
         if (current?.authenticated && current.deviceId !== pair.deviceId && now - (current.lastReceived || 0) < 20_000) throw new Error('电脑正在和另一台手机直连');
-        await this.end('idle');
+        // Closing a previous WebRTC peer can finish after a newer resume,
+        // a switch back to account mode, or a local pairing revocation.
+        const generation = ++this.generation;
+        await this.end('idle', undefined, false);
+        if (generation !== this.generation || this.session || channel.readyState !== 'open' ||
+            !this.connector.config.directOnly || this.pairs.get(pair.deviceId)?.key !== pair.key)
+          throw new Error('直连已切换或配对已取消');
         const session = { id: crypto.randomUUID(), key: pair.key, deviceId: pair.deviceId, name: pair.name, status: 'connecting',
           expiresAt: now + RESUME_OFFER_MS, seen: new Set(), sequence: 0, resumeDeviceId: pair.deviceId, channel, framed };
         this.session = session;
@@ -328,8 +375,17 @@ class DirectHub {
     if (frame.kind === 'direct.ping') { this.send('direct.pong', null, { sentAt: payload.sentAt }); return; }
     if (frame.kind === 'direct.skydive') {
       if (!session.skyNonce || payload.nonce !== session.skyNonce || !UUID.test(payload.requestId)) return;
+      // A direct channel outlives the preview dialog. A phone leaving before
+      // the first reply knows only the authenticated begin frame id, not a lease.
+      if (payload.op === 'cancelOpening') {
+        if (typeof payload.openingId === 'string' && UUID.test(payload.openingId))
+          session.skyShare?.cancelOpening(payload.openingId);
+        return;
+      }
       const { SkydiveShare } = require('./skydive-share');
-      session.skyShare ||= new SkydiveShare();
+      session.skyShare ||= new SkydiveShare({
+        onActivity: () => this.connector.shareActivityChanged?.(),
+      });
       let reply;
       try {
         // The phone supplies its display name and device id during pairing.
@@ -340,7 +396,7 @@ class DirectHub {
           identity = crypto.createHmac('sha256', session.key)
             .update(JSON.stringify(['sky-pair-v1', this.connector.config.deviceId, session.deviceId])).digest('hex');
         }
-        reply = { ok: true, result: await session.skyShare.handle(payload, identity) };
+        reply = { ok: true, result: await session.skyShare.handle(payload, identity, frame.id) };
       }
       catch (error) { reply = { ok: false, error: error.publicReason || '电脑已停止共享，请重新连接' }; }
       // Never let a delayed frame escape onto a replacement phone or connection.
@@ -358,8 +414,8 @@ class DirectHub {
             { id: session.deviceId, name: session.name, type: 'android', revokedAt: null }] };
         else if (payload.path.startsWith('/api/v2/events?')) result = { items: [] };
         else result = await this.connector.directHistory.get(payload.path, session.key);
-        this.send('direct.response', null, { requestId: payload.requestId, ok: true, result });
-      } catch (error) { this.send('direct.response', null, { requestId: payload.requestId, ok: false, error: error.message }); }
+        this.sendToPeer(session, 'direct.response', null, { requestId: payload.requestId, ok: true, result });
+      } catch (error) { this.sendToPeer(session, 'direct.response', null, { requestId: payload.requestId, ok: false, error: error.message }); }
       return;
     }
     if (!['command', 'command.control', 'file.command', 'approval.resolve'].includes(frame.kind)) return;
@@ -374,17 +430,9 @@ class DirectHub {
     const due = full || session.presenceSignature !== signature
       || !(sentAt - (session.presenceFullAt || 0) < PRESENCE_FULL_MS);
     if (due) {
-      session.presenceSignature = signature;
-      session.presenceFullAt = session.presenceBeatAt = sentAt;
       this.send('connector.presence', null, payload);
     } else if (presenceBeatDue(session.presenceBeatAt, sentAt)) {
-      session.presenceBeatAt = sentAt;
-      this.send('connector.presence', null, {
-        deviceName: payload.deviceName,
-        connectorId: payload.connectorId,
-        sentAt,
-        pcLoad: payload.pcLoad,
-      });
+      this.send('connector.presence', null, slimPresence(session, payload));
     }
     return due;
   }
@@ -396,9 +444,10 @@ class DirectHub {
   sendToPeer(session, kind, threadId, value) {
     if (this.session !== session || !this.channelReady) return false;
     if (session.previewOnly && !['direct.welcome', 'direct.response'].includes(kind)) return false;
-    if (kind === 'connector.presence' && value && Object.keys(value).length > 4) {
-      session.presenceSignature = directPresenceSignature(value);
-      session.presenceFullAt = Number(value.sentAt) || Date.now();
+    // Also handles full snapshots forwarded from Connector.send. A slim beat
+    // can carry a fifth field (screen) without replacing the full signature.
+    if (kind === 'connector.presence' && value && Object.hasOwn(value, 'agents')) {
+      noteFullPresence(session, value, directPresenceSignature(value));
     }
     const id = crypto.randomUUID();
     return session.framed.send(JSON.stringify({ id, kind, threadId: threadId || null, sourceDeviceId: this.connector.config.deviceId,
@@ -409,14 +458,17 @@ class DirectHub {
   fail(session, error) { if (this.session === session) this.end('failed', error.message).catch((e) => this.connector.log(e)); }
   async end(status, error, invalidate = true) {
     if (invalidate) this.generation++;
+    const generation = this.generation;
     const session = this.session; this.session = null;
     if (session) {
       session.authenticated = false; session.signaling?.close();
       session.skyShare?.close();
       if (session.channel?.transport === 'tunnel') session.channel.close();
+      else if (session.peer && session.channel) await closeDataChannel(session.channel).catch(() => {});
       await session.peer?.close().catch(() => {});
     }
-    if (status !== 'idle') this.session = { status, error, expiresAt: Infinity };
+    if (status !== 'idle' && generation === this.generation && !this.session)
+      this.session = { status, error, expiresAt: Infinity };
   }
   async close() {
     clearInterval(this.timer);

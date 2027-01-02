@@ -18,6 +18,7 @@ class RelaySocket extends EventEmitter {
     const closed = (code, reason) => {
       if (this.readyState === WebSocket.CLOSED) return;
       this.readyState = WebSocket.CLOSED;
+      this.desktopSharing = false;
       this.emit('close', code, reason);
     };
     worker.on('message', ({ event, data, code }) => {
@@ -26,6 +27,7 @@ class RelaySocket extends EventEmitter {
       if (event === 'close') return closed(code, data);
       if (this.readyState >= WebSocket.CLOSING) return;
       if (event === 'open') this.readyState = WebSocket.OPEN;
+      if (event === 'skyActivity') this.desktopSharing = data === true;
       this.emit(event, event === 'error' ? new Error(data) : data);
     });
     worker.on('error', error => this.emit('error', error));
@@ -54,7 +56,10 @@ async function run({ url, options, deviceId: pc, accountId, serverUrl, accountKe
   const { AccountSkydive } = require('./skydive-account');
   await ready();
   const post = (event, data, code) => parentPort.postMessage({ event, data, code });
-  const sky = new AccountSkydive({ voiceReport: stats => post('skyVoice', stats) });
+  const sky = new AccountSkydive({
+    voiceReport: stats => post('skyVoice', stats),
+    onActivity: active => post('skyActivity', active),
+  });
   const socket = new WebSocket(url, options);
   let enabled = true;
   let usageAfter = 0;

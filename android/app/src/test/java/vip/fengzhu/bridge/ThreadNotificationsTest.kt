@@ -7,6 +7,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ThreadNotificationsTest {
+    @Test fun sessionCleanupKeepsInstallAndUnrelatedNotices() {
+        for (channel in listOf(null, BridgeService.CHANNEL_EVENTS)) {
+            assertFalse(isSessionNotice(null, 1001, channel))
+            assertFalse(isSessionNotice(null, 1201, channel))
+            assertTrue(isSessionNotice(null, 1101, channel))
+            assertTrue(isSessionNotice(null, 2345, channel))
+            assertTrue(isSessionNotice("computer-lock:pc", 3010, channel))
+            assertTrue(isSessionNotice("codex-question:x", 4000, channel))
+            assertTrue(isSessionNotice("thread:y", 4000, channel))
+            assertFalse(isSessionNotice("another-tag", 4000, channel))
+        }
+        assertFalse(isSessionNotice(null, 2345, "another-channel"))
+    }
+
     @Test fun tagsKeepThreadsSeparateEvenWhenNotificationIdsCollide() {
         assertEquals(threadNoticeId("Aa"), threadNoticeId("BB"))
         assertNotEquals(threadNoticeTag("Aa"), threadNoticeTag("BB"))

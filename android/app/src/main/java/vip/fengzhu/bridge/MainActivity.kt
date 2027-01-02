@@ -8,6 +8,8 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SizeTransform
@@ -75,6 +77,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -273,7 +276,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -1149,11 +1151,19 @@ private fun HomeScreen(vm: BridgeViewModel) {
     var skyRequest by remember { mutableIntStateOf(0) }
     val skyTarget = connectorId?.takeIf { it.isNotBlank() } ?: computers.singleOrNull()?.id
     val skyPrefs = LocalContext.current.getSharedPreferences("skydive", android.content.Context.MODE_PRIVATE)
-    val listenKey = skyTarget?.takeUnless { vm.repository.directMode() }?.let { "listen.$it" }
-    var skyListen by remember(listenKey) { mutableStateOf(listenKey != null && skyPrefs.getBoolean(listenKey, false)) }
+    val skyMac = !vm.repository.directMode() && selectedSystem?.platform == "darwin"
+    val accountPC = skyTarget?.takeUnless { vm.repository.directMode() || skyMac }
+    val remoteDefaults = remember(accountPC) { accountPC?.let { SkyRemoteDefaults(skyPrefs, it) } }
+    // Honor a previous choice while the PC platform is refreshing.
+    val preferFreefall = remoteDefaults?.freefall == true
+    val changeFreefall = remoteDefaults?.takeIf { selectedSystem?.platform == "win32" || preferFreefall }
+        ?.let { it::chooseFreefall }
     var skyCapture by remember { mutableStateOf(skyPrefs.getBoolean(SKY_ALLOW_CAPTURE_KEY, false)) }
     val skyEntry: @Composable (SkyEntryStyle) -> Unit = { style ->
-        SkyListEntry(style, active = skyRequest != 0, enabled = !LocalThemePreview.current) { skyRequest++ }
+        key(skyTarget) {
+            SkyListEntry(style, active = skyRequest != 0, enabled = !LocalThemePreview.current,
+                freefall = skyMac || preferFreefall, chooseDefault = changeFreefall) { skyRequest++ }
+        }
     }
     val accountScroll = rememberScrollState()
     val tokenDisplayUnit by vm.tokenDisplayUnit.collectAsState()
@@ -1163,6 +1173,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
     var agentSettings by remember { mutableStateOf(false) }
     var agentSettingsReturnAccount by remember { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
+    var devicesReturnAccount by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     val refreshScope = rememberCoroutineScope()
@@ -1177,6 +1188,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
     var fetchedFiles by rememberSaveable { mutableStateOf(false) }
     var usageBackend by rememberSaveable { mutableStateOf<String?>(null) }
     var showTokenDashboard by rememberSaveable { mutableStateOf(false) }
+    var tokenDashboardReturnAccount by rememberSaveable { mutableStateOf(false) }
     // Keep each computer's agent lists at their own pre-open scroll positions
     // without letting LazyListState chase a moved conversation key on return.
     val listScrollStore = remember { HomeListScrollStore() }
@@ -1387,10 +1399,10 @@ private fun HomeScreen(vm: BridgeViewModel) {
             backend = backend,
             connectorId = connectorId,
             unit = tokenDisplayUnit,
-            openFullDashboard = { usageBackend = null; showTokenDashboard = true },
+            openFullDashboard = { usageBackend = null; tokenDashboardReturnAccount = false; showTokenDashboard = true },
         ) { usageBackend = null }
     }
-    if (showTokenDashboard) TokenDashboardScreen(vm, connectorId) { showTokenDashboard = false }
+    if (showTokenDashboard) TokenDashboardScreen(vm, connectorId) { showTokenDashboard = false; if (tokenDashboardReturnAccount) accountSheet = true }
     val openUsage: () -> Unit = {
         if (homeBackend == "claude" && !claudeConsent.enabled) claudeNotice = true else usageBackend = homeBackend
     }
@@ -1531,7 +1543,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
                             Box {
                                 IconButton({ homeMenu = true }, Modifier.size(38.dp)) { Icon(Icons.Default.MoreHoriz, "列表更多", tint = Ink) }
                                 DropdownMenu(homeMenu, { homeMenu = false }) {
-                                    DropdownMenuItem({ Text("全机 Token 总览") }, { homeMenu = false; showTokenDashboard = true },
+                                    DropdownMenuItem({ Text("全机 Token 总览") }, { homeMenu = false; tokenDashboardReturnAccount = false; showTokenDashboard = true },
                                         leadingIcon = { Icon(Icons.Default.BarChart, null) })
                                     DropdownMenuItem({ Text("对话 Token 用量") }, { homeMenu = false; openUsage() },
                                         leadingIcon = { Icon(Icons.Default.PieChart, null) })
@@ -1614,7 +1626,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
                     if (showPcLoad) PcLoadBar(vm, connection)
                     if (!notInstalled(homeBackend)) {
                         when {
-                            homeBackend == "codex" -> WeeklyQuotaStrip(capabilities)
+                            homeBackend == "codex" -> CodexQuotaStrip(capabilities)
                             homeBackend == "claude" && claudeConsent.enabled -> ClaudeQuotaStrip(vm)
                             homeBackend == "dsh" -> DshQuotaStrip(vm)
                             homeBackend == "antigravity" -> AntigravityQuotaStrip(vm)
@@ -1767,6 +1779,15 @@ private fun HomeScreen(vm: BridgeViewModel) {
             }
         }
         val flatChats = ChatLayout || CodexLayout
+        // A list left at its top comes back at its top. The saved place still
+        // names the row that led it then: after a conversation, the search or
+        // another tab, newer rows landed above the screen, and a theme with
+        // another order opened in the middle of the list.
+        remember(listState, flatChats) {
+            androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+                if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) listState.requestScrollToItem(0)
+            }
+        }
         if (revealSendingId != null && selectedId == null && tab == homeBackend) {
             val recentIndex = (if (flatChats) recentHighlights else displayedRecentRows).indexOfFirst { it.id == revealSendingId }
             val headerCount = (if (agentStates[tab] == HomeAgentState.Closed) 1 else 0) + when {
@@ -2154,7 +2175,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
             showSearch = workbenchList || (!showWorkbench && selectedId == null && !selecting),
             searching = (workbenchSearching && workbenchList) || searchingChats,
             search = { if (showWorkbench) listAction = WorkbenchListAction.Search else openChatSearch() },
-            devices = { if (selectedId != null) closeThread(); devices = true; vm.refreshDevices() },
+            devices = { if (selectedId != null) closeThread(); devicesReturnAccount = false; devices = true; vm.refreshDevices() },
             skydive = { skyEntry(SkyEntryStyle.Rail) },
             settings = { if (selectedId != null) closeThread(); accountSheet = true },
             avatar = { UserAvatar(account?.displayName ?: "KH", account?.avatarUrl, 28) },
@@ -2268,6 +2289,25 @@ private fun HomeScreen(vm: BridgeViewModel) {
     ) {
         pendingNewTask?.let { pending -> PendingNewTaskScreen(pending, back = vm::dismissPendingNewTask) }
     }
+    // Kept above the return below: conversations show the same entry, and opening
+    // one must not end a minimized session. Reopening restores the same lease,
+    // without replaying the initial mic request.
+    if (skyRequest != 0) {
+        val repo = vm.repository
+        val pinned = remember { skyTarget }
+        val skyAutoListen = remember { remoteDefaults?.listen == true }
+        val skyFreefall = remember { preferFreefall }
+        val wasDirect = remember { repo.directMode() }
+        val quota by repo.skyQuota.collectAsState()
+        if (skyTarget != pinned || wasDirect != repo.directMode() ||
+            (!wasDirect && pinned != null && pinned !in computerIds)) {
+            LaunchedEffect(Unit) { skyRequest = 0 }
+        } else SkydiveDialog(computers.firstOrNull { it.id == pinned }?.name ?: "当前电脑",
+            wasDirect, { if (wasDirect) repo.skydiveLink() else repo.accountSkydiveLink(pinned) },
+            temporary = repo::temporarySkydive, dismiss = { skyRequest = 0 }, autoStart = true,
+            mac = skyMac, startFreefall = skyFreefall, listenOnConnect = skyAutoListen && !wasDirect && !skyMac, quota = quota?.takeIf { !wasDirect && it.pc == pinned },
+            openRequest = skyRequest, allowCapture = skyCapture)
+    }
     if (selectedId != null) {
         GlobalMessage(vm)
         GlobalToast(vm)
@@ -2286,26 +2326,9 @@ private fun HomeScreen(vm: BridgeViewModel) {
     var piProviders by remember { mutableStateOf(false) }
     val settingsClaudeUsage by vm.claudeUsage.collectAsState()
     LaunchedEffect(accountSheet) { if (accountSheet) vm.claudeUsage() }
-    // Reopening from any list restores the same lease, without replaying the initial mic request.
-    if (skyRequest != 0) {
-        val repo = vm.repository
-        val pinned = remember { skyTarget }
-        val skyAutoListen = remember { skyListen }
-        val wasDirect = remember { repo.directMode() }
-        val quota by repo.skyQuota.collectAsState()
-        if (skyTarget != pinned || wasDirect != repo.directMode() ||
-            (!wasDirect && pinned != null && pinned !in computerIds)) {
-            LaunchedEffect(Unit) { skyRequest = 0 }
-        } else SkydiveDialog(computers.firstOrNull { it.id == pinned }?.name ?: "Windows 电脑",
-            wasDirect, { if (wasDirect) repo.skydiveLink() else repo.accountSkydiveLink(pinned) },
-            temporary = repo::temporarySkydive, dismiss = { skyRequest = 0 }, autoStart = true,
-            listenOnConnect = skyAutoListen && !wasDirect, quota = quota?.takeIf { !wasDirect && it.pc == pinned },
-            openRequest = skyRequest, allowCapture = skyCapture)
-    }
     if (accountSheet) AccountDialog(account, vm.usingV2(), close = { accountSheet = false },
-        skyListen = skyListen, skyListenChanged = listenKey?.let { key ->
-            { enabled: Boolean -> skyListen = enabled; skyPrefs.edit().putBoolean(key, enabled).apply() }
-        },
+        preferFreefall = preferFreefall, changeFreefall = changeFreefall,
+        skyListen = remoteDefaults?.listen == true, skyListenChanged = remoteDefaults?.let { it::changeListen },
         skyCapture = skyCapture, skyCaptureChanged = { enabled: Boolean ->
             skyCapture = enabled; skyPrefs.edit().putBoolean(SKY_ALLOW_CAPTURE_KEY, enabled).apply()
         },
@@ -2317,14 +2340,14 @@ private fun HomeScreen(vm: BridgeViewModel) {
         claudeStatusline = settingsClaudeUsage?.statusline, claudeStatuslineChanged = vm::setClaudeStatusline,
         fetchedFiles = { accountSheet = false; fetchedFiles = true; vm.refreshFetchedFiles() },
         visibleAgents = visibleAgents, agentOrder = agentOrder, agentSettings = { agentSettingsReturnAccount = true; accountSheet = false; agentSettings = true },
-        devices = { accountSheet = false; devices = true; vm.refreshDevices() },
+        devices = { accountSheet = false; devicesReturnAccount = true; devices = true; vm.refreshDevices() },
         update = { vm.checkForUpdate(true) }, password = { accountSheet = false; password = true },
         markAllRead = { vm.markAllThreadsRead(); accountSheet = false },
         logout = { accountSheet = false; vm.logout() },
         direct = { accountSheet = false; vm.enterDirectPairing() },
         restoreServer = { accountSheet = false; vm.restoreServerConnection() },
         piSettings = if (threads.any { it.backend == "pi" }) ({ accountSheet = false; piProviders = true }) else null,
-        tokenDashboard = { accountSheet = false; showTokenDashboard = true })
+        tokenDashboard = { accountSheet = false; tokenDashboardReturnAccount = true; showTokenDashboard = true })
     if (agentSettings) AgentVisibilityDialog(visibleAgents, agentOrder, agentStates, notInstalled, {
         agentSettings = false
         if (agentSettingsReturnAccount) accountSheet = true
@@ -2334,7 +2357,7 @@ private fun HomeScreen(vm: BridgeViewModel) {
         if (agentSettingsReturnAccount) accountSheet = true
     }
     if (piProviders) PiProvidersDialog(vm) { piProviders = false; accountSheet = true }
-    if (devices) DevicesDialog(vm, homeBackend, agentTabs) { devices = false; accountSheet = true }
+    if (devices) DevicesDialog(vm, homeBackend, agentTabs) { devices = false; if (devicesReturnAccount) accountSheet = true }
     if (fetchedFiles) { FetchedFilesPage(vm) { fetchedFiles = false; accountSheet = true }; ComputerFileDialog(vm); ComputerFileViewer(vm) }
     else { ComputerFileDialog(vm); ComputerFileViewer(vm) }
     claudeWorkspaceTrust?.let { request -> ClaudeWorkspaceTrustDialog(request, claudeTrustWorking, vm::confirmClaudeWorkspaceTrust, vm::cancelClaudeWorkspaceTrust) }
@@ -2410,22 +2433,36 @@ private fun CodexNavigationRail(
     }
 }
 
+/** Codex's quota lines, kept counting down while a 5-hour one is shown. */
 @Composable
-private fun WeeklyQuotaStrip(caps: CapabilityState) {
-    val remaining = caps.weeklyRemainingPercent
-    val quotaLabel = when {
-        caps.quotaAccountState == "signed_out" -> "未登录"
-        remaining == null && caps.quotaState == "loading" -> "读取中"
-        remaining == null -> "暂不可用"
-        caps.quotaState == "cached" -> "缓存 $remaining%"
-        else -> "剩余 $remaining%"
+private fun rememberCodexQuotaLines(caps: CapabilityState): List<CodexQuotaLine> {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(caps.quotaShort) {
+        now = System.currentTimeMillis()
+        while (caps.quotaShort != null) { delay(30_000); now = System.currentTimeMillis() }
     }
-    val quotaLabelColor = when {
-        remaining == null -> Muted
-        remaining < 20 -> Danger
-        caps.quotaState == "cached" -> Warm
-        else -> Accent
-    }
+    return remember(caps, now) { caps.codexQuotaLines(now, ::formatTime) }
+}
+
+private fun codexQuotaLabel(caps: CapabilityState, remaining: Int?): String = when {
+    caps.quotaAccountState == "signed_out" -> "未登录"
+    remaining == null && caps.quotaState == "loading" -> "读取中"
+    remaining == null -> "暂不可用"
+    caps.quotaState == "cached" -> "缓存 $remaining%"
+    else -> "剩余 $remaining%"
+}
+
+@Composable
+private fun codexQuotaColor(caps: CapabilityState, remaining: Int?): Color = when {
+    remaining == null -> Muted
+    remaining < 20 -> Danger
+    caps.quotaState == "cached" -> Warm
+    else -> Accent
+}
+
+@Composable
+private fun CodexQuotaStrip(caps: CapabilityState) {
+    val lines = rememberCodexQuotaLines(caps)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -2434,29 +2471,45 @@ private fun WeeklyQuotaStrip(caps: CapabilityState) {
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(0.5.dp, Divider.copy(alpha = 0.8f)),
     ) {
-        Row(
+        Column(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Text("周额度", style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
-            capsResetLabel(caps)?.let { reset ->
-                Spacer(Modifier.width(6.dp))
-                Text("重置 $reset", style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1)
-            }
-            Spacer(Modifier.width(10.dp))
-            QuotaBar(remaining, caps.quotaState == "loading", Modifier.weight(1f))
-            Spacer(Modifier.width(10.dp))
-            Surface(shape = RoundedCornerShape(50), color = quotaLabelColor.copy(alpha = 0.11f)) {
-                Text(
-                    quotaLabel,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    color = quotaLabelColor,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
+            lines.forEach { line ->
+                val color = codexQuotaColor(caps, line.remaining)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (lines.size > 1) {
+                        // Two quotas: the same row as Claude's, a short bar so the reset time fits in full.
+                        Text(line.title, Modifier.width(42.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        QuotaBar(line.remaining, caps.quotaState == "loading", Modifier.width(36.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(codexQuotaLabel(caps, line.remaining), Modifier.widthIn(min = 54.dp), style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                        Text(line.reset.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else {
+                        // One alone keeps its bar as long as it can be.
+                        Text(line.title, style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        line.reset?.let {
+                            Spacer(Modifier.width(6.dp))
+                            Text(it, style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        QuotaBar(line.remaining, caps.quotaState == "loading", Modifier.weight(1f))
+                        Spacer(Modifier.width(10.dp))
+                        Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = 0.11f)) {
+                            Text(
+                                codexQuotaLabel(caps, line.remaining),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                color = color,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -2696,12 +2749,13 @@ private fun AntigravityQuotaStrip(vm: BridgeViewModel, inCard: Boolean = false) 
 private fun AntigravityQuotaRow(label: String, window: AntigravityQuotaWindow, reset: String, now: Long) {
     val remaining = window.remainingPercent
     val color = when { remaining == null -> Muted; remaining < 20 -> Danger; else -> P.claudeInk }
+    // A short bar: the reset time next to it has to fit in full.
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(38.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
-        QuotaBar(remaining, false, Modifier.width(64.dp))
-        Spacer(Modifier.width(8.dp))
+        Text(label, Modifier.width(34.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
+        QuotaBar(remaining, false, Modifier.width(36.dp))
+        Spacer(Modifier.width(6.dp))
         Text(window.remainingLabel(now), style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         Text(reset, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -2928,7 +2982,9 @@ internal fun QuotaRail(vm: BridgeViewModel, tab: String, caps: CapabilityState, 
             RailQuota("5小时", agPrimary?.fiveHour?.remainingPercent, fiveHourResetLabel(agPrimary?.fiveHour?.resetsAt, now, agPrimary?.fiveHour?.remainingPercent, false), Warm, agPrimary?.fiveHour.remainingLabel(now)),
             RailQuota("本周", agPrimary?.sevenDay?.remainingPercent, weeklyResetLabel(agPrimary?.sevenDay?.resetsAt, now, false), P.info, agPrimary?.sevenDay.remainingLabel(now)),
         )
-        "codex" -> listOf(RailQuota("本周", caps.weeklyRemainingPercent, capsResetLabel(caps)?.let { "重置 $it" }, P.info))
+        "codex" -> caps.codexQuotaLines(now, ::formatTime).map { line ->
+            RailQuota(if (line.short) line.title else "本" + line.title.take(1), line.remaining, line.reset, if (line.short) Warm else P.info)
+        }
         else -> return
     }
     val popupBars = if (tab == "antigravity" && !agUsage?.groups.isNullOrEmpty()) {
@@ -3242,31 +3298,22 @@ private fun StatsCapsule(value: Int?, color: Color, height: androidx.compose.ui.
     }
 }
 
-/** Codex's weekly quota: title and reset time on the left, what is left on the right, a capsule under them. */
+/** Codex's quotas, each with its title and reset time on the left, what is left on the right, a capsule under them. */
 @Composable
 private fun StatsCodexQuota(caps: CapabilityState) {
-    val remaining = caps.weeklyRemainingPercent
-    val label = when {
-        caps.quotaAccountState == "signed_out" -> "未登录"
-        remaining == null && caps.quotaState == "loading" -> "读取中"
-        remaining == null -> "暂不可用"
-        caps.quotaState == "cached" -> "缓存 $remaining%"
-        else -> "剩余 $remaining%"
-    }
-    val color = when {
-        remaining == null -> Muted
-        remaining < 20 -> Danger
-        caps.quotaState == "cached" -> Warm
-        else -> Accent
-    }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("本周额度", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-            Text(capsResetLabel(caps)?.let { " · $it 重置" }.orEmpty(), Modifier.weight(1f), color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(label, color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rememberCodexQuotaLines(caps).forEach { line ->
+            val color = codexQuotaColor(caps, line.remaining)
+            Column(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (line.short) "5小时额度" else "本" + line.title, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    Text(line.reset?.let { " · $it" }.orEmpty(), Modifier.weight(1f), color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(codexQuotaLabel(caps, line.remaining), color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                Spacer(Modifier.height(5.dp))
+                StatsCapsule(line.remaining, color, 4.dp, loading = line.remaining == null && caps.quotaState == "loading")
+            }
         }
-        Spacer(Modifier.height(5.dp))
-        StatsCapsule(remaining, color, 4.dp, loading = remaining == null && caps.quotaState == "loading")
     }
 }
 
@@ -3274,12 +3321,13 @@ private fun StatsCodexQuota(caps: CapabilityState) {
 private fun ClaudeQuotaRow(label: String, window: ClaudeUsageWindow?, reset: String, loading: Boolean, now: Long) {
     val remaining = window?.remainingPercent
     val color = when { remaining == null -> Muted; remaining < 20 -> Danger; else -> P.claudeInk }
+    // A short bar: the reset time next to it has to fit in full.
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(38.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
-        QuotaBar(remaining, loading, Modifier.width(64.dp))
-        Spacer(Modifier.width(8.dp))
+        Text(label, Modifier.width(34.dp), style = MaterialTheme.typography.labelMedium, color = Ink, fontWeight = FontWeight.SemiBold)
+        QuotaBar(remaining, loading, Modifier.width(36.dp))
+        Spacer(Modifier.width(6.dp))
         Text(window.remainingLabel(now), style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         Text(reset, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -3319,7 +3367,6 @@ private fun QuotaBar(remaining: Int?, loading: Boolean, modifier: Modifier = Mod
     }
 }
 
-private fun capsResetLabel(caps: CapabilityState): String? = caps.weeklyResetAt?.let { formatTime(it) }
 
 @Composable
 private fun ThreadSection(label: String, image: ImageVector, count: Int, trailing: @Composable (() -> Unit)? = null) {
@@ -3494,6 +3541,8 @@ private fun NewTaskDialog(
     }
     AlertDialog(
         onDismissRequest = close,
+        modifier = Modifier.aboveKeyboard(),
+        properties = AboveKeyboardDialog,
         title = { Text("新建任务", fontWeight = FontWeight.Bold, color = Ink) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -3611,7 +3660,7 @@ private fun NewTaskDialog(
                 )
                 if (backend == "claude") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { Choice("模型", claudeModelLabel(model, claudeModels), claudeModelOptions(claudeModels)) { model = it; if (claudeEffort.isNotBlank() && claudeEffort !in claudeEffortsFor(it, claudeModels)) claudeEffort = "" } }
+                        Box(Modifier.weight(1f)) { Choice("模型", claudeModelLabel(model, claudeModels), claudeModelOptions(claudeModels).map { it.copy(label = claudeDefaultModelShort(it.label)) }) { model = it; if (claudeEffort.isNotBlank() && claudeEffort !in claudeEffortsFor(it, claudeModels)) claudeEffort = "" } }
                         Box(Modifier.weight(1f)) { Choice("强度", claudeEffortLabel(claudeEffort), claudeEffortOptions(model, claudeModels)) { claudeEffort = it } }
                     }
                     if (claudeModels.any { it.source == "desktop-session" }) Text("“桌面会话”表示最近在电脑用过，实际可用性以 Claude 桌面端为准。", color = Muted, style = MaterialTheme.typography.bodySmall)
@@ -3942,7 +3991,10 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     // WeChat layout: the connection and model line, shown by tapping the title.
     var headerDetails by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val messages by vm.items.collectAsState(); val approval by vm.approval.collectAsState(); val caps by vm.capabilities.collectAsState()
+    val openHistory by vm.openHistory.collectAsState()
+    val threadRows = remember(thread.id) { ThreadRows(thread.id) }
+    val messages = threadRows.from(openHistory)
+    val approval by vm.approval.collectAsState(); val caps by vm.capabilities.collectAsState()
     val claudeModels by vm.claudeModels.collectAsState()
     val connection by vm.connection.collectAsState(); val connectionStatus by vm.statusText.collectAsState()
     val settingsState by vm.threadSettings.collectAsState(); val currentSettings = settingsState[thread.id] ?: ThreadSettings()
@@ -4083,7 +4135,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
     // Blocks on screen when the history first arrived do not animate; later ones rise in.
     val seenHistoryKeys = remember(thread.id) { HashSet<String>() }
     SideEffect { historyBlocks.forEach { seenHistoryKeys += it.key } }
-    val latestPreview = remember(displayMessages) { latestExecutionPreview(displayMessages) }
+    val latestPreview = remember(displayMessages, taskStatus) { if (isCompactingThreadStatus(taskStatus)) "正在压缩上下文" else latestExecutionPreview(displayMessages) }
     // The task list of the turn now running (none once a newer message follows it).
     val liveTaskListId = remember(displayMessages) {
         val index = displayMessages.indexOfLast { it.type == "claudeTaskList" }
@@ -4270,7 +4322,14 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 }
             }
         }
-        snapshotFlow { replyGrowth.measured }.collect { measured ->
+        var arrival = -1
+        replyGrowth.measurements.collect { (block, measured) ->
+            if (block != arrival) {
+                // The motion of the block before this one ends with it.
+                arrival = block
+                follower?.cancel()
+                follower = null
+            }
             val shown = replyGrowth.shown
             if (measured < 0) return@collect
             if (shown < 0) {
@@ -4465,13 +4524,12 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     if (thread.backend == "antigravity") {
                         DropdownMenuItem({ Text("重新同步对话") }, { vm.open(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.Refresh, null) })
                     }
-                    // Claude Code and Antigravity expose none of Codex's context/fork/rollback ops.
+                    // Claude Code and Antigravity expose none of Codex's context/fork ops.
                     if (thread.backend == "codex") {
                         DropdownMenuItem({ Text("Codex 运行方式") }, { more = false; showCodexDriver = true },
                             leadingIcon = { Icon(Icons.Default.Devices, null) })
                         DropdownMenuItem({ Text("整理上下文") }, { vm.compact(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.Compress, null) })
                         DropdownMenuItem({ Text("分叉任务") }, { vm.fork(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.CallSplit, null) })
-                        DropdownMenuItem({ Text("回滚一轮") }, { vm.rollback(thread.id); more = false }, leadingIcon = { Icon(Icons.Default.Refresh, null) })
                     }
                     if (thread.backend != "antigravity") {
                     DropdownMenuItem({ Text("重命名") }, { rename = true; more = false }, leadingIcon = { Icon(Icons.Default.Edit, null) })
@@ -4695,7 +4753,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                             }
                             if (steeringHere) {
                                 CircularProgressIndicator(Modifier.padding(horizontal = 10.dp).size(16.dp), color = Accent, strokeWidth = 2.dp)
-                            } else if (steerableQueued.size > 1 || !queuedExpanded && first in steerableQueued) {
+                            } else if (showQueueSteerAction(queued.size, steerableQueued.size,
+                                    firstEligible = first in steerableQueued, expanded = queuedExpanded)) {
                                 val action = if (antigravity) "立即发送" else "立即引导"
                                 QueueActionIcon(if (antigravity) Icons.AutoMirrored.Filled.Send else Icons.Default.AltRoute,
                                     if (steerableQueued.size > 1) "全部$action" else action) { steer(steerableQueued) }
@@ -4761,7 +4820,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                                             QueueActionText("直接发送", !steeringHere) { sendViaWindow(instruction) }
                                         }
                                         if (instruction.origin != "desktop" || antigravity || instruction.state in setOf("failed", "uncertain")) {
-                                            QueueActionIcon(Icons.Default.Close, if (instruction.state in setOf("failed", "uncertain")) "关闭发送提示 ${index + 1}" else "取消待发送 ${index + 1}", !retrying) {
+                                            QueueActionIcon(Icons.Default.Close, if (instruction.state in setOf("failed", "uncertain")) "关闭发送提示 ${index + 1}" else "取消待发送 ${index + 1}",
+                                                !retrying && instruction.id !in steering) {
                                                 vm.removeQueued(thread.id, instruction.id)
                                             }
                                         }
@@ -5215,13 +5275,13 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
             ) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Accent, trackColor = Color.Transparent, strokeCap = StrokeCap.Round)
             }
-            // The chat layout has avatars at the right edge: the rail shows only
-            // while scrolling (and briefly after), like a chat app's fast scroller.
+            // The rail lies over the messages: it shows only while scrolling (and
+            // briefly after), like a chat app's fast scroller, or it hides their text.
             val scrolling = messageListState.isScrollInProgress
             var railShown by remember { mutableStateOf(false) }
             LaunchedEffect(scrolling) { if (scrolling) railShown = true else { delay(2000); railShown = false } }
             AnimatedVisibility(
-                visible = userMessageAnchors.isNotEmpty() && (if (CodexLayout) railShown else !ChatLayout || railShown),
+                visible = userMessageAnchors.isNotEmpty() && railShown,
                 modifier = Modifier.align(Alignment.CenterEnd),
                 enter = fadeIn(tween(160)),
                 exit = fadeOut(tween(400)),
@@ -5448,7 +5508,7 @@ private fun latestExecutionPreview(items: List<HistoryItem>): String {
     // Only what this turn has produced: before its first output, the previous
     // turn's reply is not what is happening now.
     val turn = items.drop(items.indexOfLast { it.type.contains("user", true) } + 1)
-    val candidates = turn.filter { it.type !in setOf("userMessage", "queuedInstruction", "claudeTaskList") }
+    val candidates = turn.filter { it.type !in setOf("userMessage", "queuedInstruction", "claudeTaskList", "contextCompaction") }
     val item = candidates.lastOrNull { it.text.isNotBlank() } ?: candidates.lastOrNull()
     if (item == null) return "正在思考"
     val prefix = when (item.type) {
@@ -5795,6 +5855,7 @@ internal fun membershipExpiry(value: Long?): String = value?.takeIf { it > 0 }?.
 private fun AccountDialog(
     account: AccountUiState?, v2: Boolean, close: () -> Unit,
     skyListen: Boolean, skyListenChanged: ((Boolean) -> Unit)?,
+    preferFreefall: Boolean, changeFreefall: ((Boolean) -> Unit)?,
     skyCapture: Boolean, skyCaptureChanged: (Boolean) -> Unit,
     visibleAgents: Set<String>, agentOrder: List<String>, agentSettings: () -> Unit, devices: () -> Unit,
     fetchedFiles: () -> Unit, update: () -> Unit, password: () -> Unit, markAllRead: () -> Unit,
@@ -5830,6 +5891,7 @@ private fun AccountDialog(
         computerScreen = selectedComputerScreen(selectedComputer, computers), computerOnline = computerConnection == ConnectionState.Online,
         computerKeepAwakeChanged = guideVm::setComputerKeepAwake,
         skyListen = skyListen, skyListenChanged = skyListenChanged,
+        preferFreefall = preferFreefall, changeFreefall = changeFreefall,
         skyCapture = skyCapture, skyCaptureChanged = skyCaptureChanged,
         tokenDashboard = tokenDashboard, appDrivers = { driverSettingsOpen = true })
     if (driverSettingsOpen) {
@@ -5967,7 +6029,8 @@ private fun DevicesDialog(vm: BridgeViewModel, agent: String, agents: List<Strin
                 modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                devices.filterNot { it.revoked }.forEach { device ->
+                // This phone first: further down, an older entry with the same name was taken for it.
+                devices.filterNot { it.revoked }.sortedByDescending { it.id == selfId }.forEach { device ->
                     val type = device.type.lowercase()
                     val isConnector = type == "connector"
                     val isSelected = isConnector && selectedConnectorId == device.id
@@ -6601,7 +6664,7 @@ private fun MessageTimeAndUsage(timestamp: Long?, footer: MessageUsageFooter?, u
         timestamp?.let { Text(formatMessageTime(it), color = Muted.copy(alpha = 0.65f), style = style) }
         footer?.let {
             val summary = it.summary(unit)
-            if (summary.isNotEmpty()) Text(summary, color = Muted, style = style,
+            if (summary.isNotEmpty()) Text(unbrokenFooterParts(summary), color = Muted, style = style,
                 modifier = Modifier.then(if (turn != null) Modifier.clickable(role = Role.Button, onClickLabel = "查看本轮统计") {
                     detailsOpen = true
                 }.padding(vertical = 4.dp) else Modifier).semantics { contentDescription = it.summary(unit, exact = true) })
@@ -6654,15 +6717,17 @@ private fun ActivityGroupBlock(
                 Modifier.fillMaxWidth().heightIn(min = 40.dp).clickable { expanded = !expanded },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val summary = activityGroupSummary(entries)
+                val reason = if (isRunning) null else turnErrorReason(items)
+                val summary = reason ?: activityGroupSummary(entries)
                 val title = when {
                     isRunning -> "正在处理"
                     groupStatus?.contains("fail", true) == true -> "运行错误"
+                    groupStatus == "declined" -> "已拒绝"
                     else -> "执行过程"
                 }
                 Text(if (summary.isBlank()) title else "$title · $summary", Modifier.weight(1f),
-                    color = if (isRunning) P.runningInk else Muted, style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    color = if (isRunning) P.runningInk else if (reason != null) Danger else Muted, style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (reason != null) 3 else 1, overflow = TextOverflow.Ellipsis)
                 Icon(if (expanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
                     if (expanded) "收起操作" else "展开操作", Modifier.size(20.dp), tint = Muted)
             }
@@ -6695,11 +6760,14 @@ private fun ActivityGroupBlock(
                 Spacer(Modifier.width(6.dp))
                 Icon(Icons.Default.Build, null, Modifier.size(16.dp), tint = Accent)
                 Spacer(Modifier.width(8.dp))
+                val reason = if (isRunning) null else turnErrorReason(items)
                 Column(Modifier.weight(1f)) {
                     Text(activityGroupTitle(entries), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium, color = Ink)
-                    Text(activityGroupSummary(entries), color = Muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(reason ?: activityGroupSummary(entries), color = if (reason != null) Danger else Muted, style = MaterialTheme.typography.bodySmall,
+                        maxLines = if (reason != null) 3 else 1, overflow = TextOverflow.Ellipsis)
                 }
-                groupStatus?.let {
+                // The red reason already says it failed; the badge would cut it short.
+                if (reason == null) groupStatus?.let {
                     StatusBadge(it)
                 }
             }
@@ -6918,8 +6986,7 @@ private fun KhLinkMarkdownBlock(content: String, modifier: Modifier = Modifier, 
     )
     // A reply being typed out: its newest characters fade in (typingAlpha).
     val ink = colors.text.takeIf { it != Color.Unspecified } ?: androidx.compose.material3.LocalContentColor.current
-    val annotator = if (fade == null) com.mikepenz.markdown.model.markdownAnnotator()
-        else remember(fade, ink) { typingFadeAnnotator(fade, ink) }
+    val annotator = remember(fade, ink) { khLinkMarkdownAnnotator(fade, ink) }
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalUriHandler provides uriHandler,
         LocalMarkdownReaderStyle provides reading,
@@ -6969,24 +7036,6 @@ private fun KhLinkMarkdownBlock(content: String, modifier: Modifier = Modifier, 
         },
     )
     }
-}
-
-/**
- * Draws plain text runs whose last characters are still fading in: each one
- * [typingAlpha] by how far it is from the end of [content]. Everything else
- * (links, code, marks) is left to the renderer and shows in full.
- */
-private fun typingFadeAnnotator(fade: Float, ink: Color) = com.mikepenz.markdown.model.markdownAnnotator { content, child ->
-    val type = child.type
-    if (type != org.intellij.markdown.MarkdownTokenTypes.TEXT && type != org.intellij.markdown.MarkdownTokenTypes.WHITE_SPACE) return@markdownAnnotator false
-    val end = content.length
-    if (end - child.endOffset >= FADE_CHARS) return@markdownAnnotator false
-    for (offset in child.startOffset until child.endOffset) {
-        val alpha = typingAlpha(end - offset, fade)
-        if (alpha >= 1f) append(content[offset])
-        else withStyle(androidx.compose.ui.text.SpanStyle(color = ink.copy(alpha = ink.alpha * alpha))) { append(content[offset]) }
-    }
-    true
 }
 
 // Tables: the library's default gives every column the same width and cuts each
@@ -7560,7 +7609,7 @@ private fun CompactionNotice(item: HistoryItem) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         HorizontalDivider(Modifier.weight(1f), color = Divider.copy(alpha = 0.7f))
         Icon(Icons.Default.Compress, null, Modifier.padding(horizontal = 6.dp).size(14.dp), tint = Muted)
-        Text(item.text.ifBlank { "上下文已自动压缩" } + (if (item.durationMs > 0) " · 用时 ${formatTurnDuration(item.durationMs)}" else ""),
+        Text(item.text.ifBlank { "上下文已压缩" }.replace("自动压缩", "压缩") + (if (item.durationMs > 0) " · 用时 ${formatTurnDuration(item.durationMs)}" else ""),
             color = Muted, style = MaterialTheme.typography.labelSmall)
         Spacer(Modifier.width(6.dp))
         HorizontalDivider(Modifier.weight(1f), color = Divider.copy(alpha = 0.7f))
@@ -7836,6 +7885,9 @@ private fun CustomCodexAnswer(question: CodexQuestion, selected: String?, draftM
     var liftPx by remember(question.id) { mutableFloatStateOf(0f) }
     val maxLiftPx = with(density) { 144.dp.toPx() }
     val drag = rememberDraggableState { delta -> liftPx = (liftPx - delta).coerceIn(0f, maxLiftPx) }
+    // Opened to type: the keyboard comes up by itself.
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(250); runCatching { focus.requestFocus() } }
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = dismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -7851,7 +7903,7 @@ private fun CustomCodexAnswer(question: CodexQuestion, selected: String?, draftM
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("回答 Codex", style = MaterialTheme.typography.titleLarge)
                 Text(question.question, color = Muted, style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), placeholder = { Text("你的回答") }, minLines = 2, maxLines = 5)
+                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().focusRequester(focus), placeholder = { Text("你的回答") }, minLines = 2, maxLines = 5)
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.End) {
                 TextButton(dismiss) { Text("取消") }
@@ -8059,6 +8111,10 @@ private fun activityDetailText(item: HistoryItem): String {
     }
 }
 
+/** The reply never came: say why without opening the steps. */
+private fun turnErrorReason(items: List<HistoryItem>): String? =
+    items.lastOrNull { it.type == "turnError" }?.let { knownTurnError(it.text) }
+
 private fun activityGroupTitle(entries: List<ActivityEntry>): String = when {
     entries.any { it.primary.type == "error" || it.primary.type == "turnError" } -> "运行错误"
     entries.any { it.primary.type == "reasoning" || it.primary.type == "plan" } -> "思考与操作"
@@ -8082,9 +8138,12 @@ private fun activityGroupSummary(entries: List<ActivityEntry>): String {
     return labels.mapNotNull { (type, label) -> entries.count { it.primary.type == type }.takeIf { it > 0 }?.let { "$it $label" } }.joinToString(" · ")
 }
 
-private fun aggregateStatus(items: List<HistoryItem>, forceRunning: Boolean = false): String? {
+/** A step the user turned down on an approval card: neither an error nor done. */
+private fun isDeclinedStep(status: String) = status.contains("declin", true)
+
+internal fun aggregateStatus(items: List<HistoryItem>, forceRunning: Boolean = false): String? {
     val statuses = items.mapNotNull { it.status }
-    val failed = { status: String -> status.contains("fail", true) || status.contains("error", true) }
+    val failed = { status: String -> !isDeclinedStep(status) && (status.contains("fail", true) || status.contains("error", true)) }
     return when {
         // Red only when the group ended on a failure; a call that failed midway
         // and was worked around is still noted, in amber.
@@ -8092,13 +8151,15 @@ private fun aggregateStatus(items: List<HistoryItem>, forceRunning: Boolean = fa
         forceRunning -> "running"
         statuses.any { isRunningStatus(it) } -> "running"
         statuses.any(failed) -> "partial"
+        statuses.any(::isDeclinedStep) -> "declined"
         statuses.any { it.contains("cancel", true) || it.contains("abort", true) || it.contains("interrupt", true) } -> "cancelled"
         statuses.isNotEmpty() -> "completed"
         else -> null
     }
 }
 
-private fun itemStatusLabel(status: String) = when {
+internal fun itemStatusLabel(status: String) = when {
+    isDeclinedStep(status) -> "已拒绝"
     status.contains("fail", true) || status.contains("error", true) -> "失败"
     status.equals("unknown", true) -> "状态未知"
     status.equals("sent", true) -> "已发送"
@@ -8137,6 +8198,8 @@ private fun ApprovalDialog(
     }
     AlertDialog(
         onDismissRequest = {},
+        modifier = Modifier.aboveKeyboard(),
+        properties = AboveKeyboardDialog,
         title = { Text(request.title.ifBlank { if (dynamic) "需要你的输入" else "需要你的确认" }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -8333,6 +8396,11 @@ private fun SettingsDialog(
                 effort = caps.effortAfterModelChange(model, selected, effort)
                 if (tier != null && tier !in caps.codexSpeedTiers(selected)) tier = null
                 model = selected
+            }
+            // The account can lose a model that a conversation still asks for.
+            model?.takeIf { caps.models.isNotEmpty() && it !in caps.models }?.let {
+                Spacer(Modifier.height(8.dp))
+                SheetNote("这个对话用的是 $it，当前账号的模型列表里没有它，发送可能失败。请换一个模型。", SheetTone.Waiting)
             }
         }
         SheetSection("推理强度", defaultEffort?.let { "默认为$it" }) {
@@ -8779,7 +8847,7 @@ private fun prettyClaudeModel(value: String): String {
 }
 private fun claudeModelLabel(value: String?, models: List<ClaudeModel>): String {
     val v = value.orEmpty()
-    return claudeModelOptions(models).firstOrNull { it.id == v }?.label ?: prettyClaudeModel(v)
+    return claudeModelOptions(models).firstOrNull { it.id == v }?.label?.let(::claudeDefaultModelShort) ?: prettyClaudeModel(v)
 }
 private fun claudeEffortsFor(model: String, models: List<ClaudeModel>): List<String> {
     val list = catalogue(models)
@@ -9401,6 +9469,8 @@ private fun PiProviderEditDialog(vm: BridgeViewModel, original: PiProvider, clos
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = { if (!busy) close() },
+        modifier = Modifier.aboveKeyboard(),
+        properties = AboveKeyboardDialog,
         title = { Text(if (isNew) "新增中转服务商" else "编辑 ${original.name.ifBlank { original.id }}", fontWeight = FontWeight.Bold, color = Ink) },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -9766,6 +9836,14 @@ private fun taskSettingsSummary(settings: ThreadSettings, caps: CapabilityState 
     return "$model · $effort · $speed"
 }
 
+// For tall dialogs with a text field: the keyboard shrinks them instead of
+// pushing the title under the status bar and the buttons behind the keys.
+private val AboveKeyboardDialog = DialogProperties(decorFitsSystemWindows = false)
+
+@Composable
+private fun Modifier.aboveKeyboard(): Modifier =
+    windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime)).padding(vertical = 8.dp)
+
 @Composable
 private fun NewTaskModelChoice(value: String, options: List<SettingOption>, choose: (String) -> Unit) {
     if (options.size <= 20) {
@@ -9780,7 +9858,7 @@ private fun NewTaskModelChoice(value: String, options: List<SettingOption>, choo
     if (open) {
         var search by remember { mutableStateOf("") }
         val matching = options.filter { search.isBlank() || it.label.contains(search.trim(), true) || it.id.contains(search.trim(), true) }
-        AlertDialog(onDismissRequest = { open = false }, title = { Text("选择模型") }, text = {
+        AlertDialog(onDismissRequest = { open = false }, modifier = Modifier.aboveKeyboard(), properties = AboveKeyboardDialog, title = { Text("选择模型") }, text = {
             Column {
                 OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("搜索模型或供应商") })
                 if (matching.isEmpty()) Text("没有匹配的模型", Modifier.padding(vertical = 12.dp))
@@ -9799,7 +9877,7 @@ private fun NewTaskModelChoice(value: String, options: List<SettingOption>, choo
 @Composable
 private fun Choice(label: String, value: String, options: List<SettingOption>, choose: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    Column { Text(label, style = MaterialTheme.typography.labelMedium); Box { OutlinedButton({ open = true }, Modifier.fillMaxWidth()) { Text(value, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis) }; DropdownMenu(open, { open = false }) { options.distinctBy { it.id }.forEach { option -> DropdownMenuItem({ Text(option.label) }, { choose(option.id); open = false }) } } } }
+    Column { Text(label, style = MaterialTheme.typography.labelMedium); Box { OutlinedButton({ open = true }, Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) { Text(value, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis) }; DropdownMenu(open, { open = false }) { options.distinctBy { it.id }.forEach { option -> DropdownMenuItem({ Text(option.label) }, { choose(option.id); open = false }) } } } }
 }
 
 @Composable
@@ -9915,6 +9993,7 @@ private fun showTaskStatusInToolbar(status: String) =
         status.contains("abort", true) ||
         status.contains("interrupt", true)
 private fun statusLabel(status: String) = when {
+    isDeclinedStep(status) -> "已拒绝"
     isUnknownThreadStatus(status) -> "状态待确认"
     isDesktopApprovalStatus(status) -> "电脑端等待审批"
     status == "desktop_waiting_answer" -> "电脑端等待回答"
@@ -9935,6 +10014,7 @@ private fun statusLabel(status: String) = when {
     else -> "运行完成"
 }
 private fun statusColor(status: String) = when {
+    isDeclinedStep(status) -> Muted
     isUnknownThreadStatus(status) -> Muted
     status == "partial" -> P.queued
     status.contains("compact", true) -> P.compaction
@@ -9960,7 +10040,7 @@ internal fun formatTurnDuration(durationMs: Long): String {
     }
 }
 private fun formatMessageTime(epoch: Long): String = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(epoch))
-private fun formatBytes(value: Long): String = when { value >= 1024 * 1024 -> "%.1f MB".format(value / 1024.0 / 1024.0); value >= 1024 -> "%.1f KB".format(value / 1024.0); else -> "$value B" }
+internal fun formatBytes(value: Long): String = when { value >= 1024 * 1024 -> "%.1f MB".format(value / 1024.0 / 1024.0); value >= 1024 -> "%.1f KB".format(value / 1024.0); else -> "$value B" }
 
 // A small two-line toggle for how a message goes while a turn is running.
 @Composable
@@ -10016,7 +10096,7 @@ private fun DrawnCheck(color: Color, progress: Float, modifier: Modifier = Modif
 // One control with a selection that slides between the two halves.
 @Composable
 private fun SendModeToggle(steer: Boolean, modifier: Modifier = Modifier, choose: (Boolean) -> Unit) {
-    val options = listOf(false to ("排队" to "本轮结束后发"), true to ("立即发送" to "插入当前这一轮"))
+    val options = listOf(false to ("排队" to "本轮结束后发"), true to ("立即发送" to "插入本轮"))
     val tint by animateColorAsState(if (steer) Accent else Warm, tween(220), label = "send-mode-tint")
     androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxWidth()) {
         val half = (maxWidth - 4.dp) / 2
@@ -10033,7 +10113,7 @@ private fun SendModeToggle(steer: Boolean, modifier: Modifier = Modifier, choose
                         ) {
                             Text(text.first, color = if (selected) tint else Ink, style = MaterialTheme.typography.labelMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
                             Spacer(Modifier.width(4.dp))
-                            Text(text.second, color = Muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            Text(text.second, color = Muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (!value) Spacer(Modifier.width(4.dp))
                     }

@@ -25,6 +25,28 @@ function lifecycleConnector(root) {
   return connector;
 }
 
+test('desktop sharing blocks safe restart even between frames, until disconnect', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'khlink-share-lifecycle-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const source of ['worker', 'direct', 'account']) {
+    const connector = lifecycleConnector(root);
+    const share = { active: {} };
+    if (source === 'account') connector.accountSky = { share };
+    if (source === 'direct') connector.direct = { session: { skyShare: share } };
+    if (source === 'worker') connector.ws = { readyState: 1, desktopSharing: true };
+    assert.equal(connector.canShutdownSafely(), false, source);
+    const blocked = await connector.shutdown();
+    assert.equal(blocked.code, 'active_tasks');
+    const status = JSON.parse(fs.readFileSync(connector.statusFile, 'utf8'));
+    assert.equal(status.restartSafe, false);
+    assert.equal(status.desktopSharing, true);
+    assert.equal(connector.stopping, false);
+    share.active = null;
+    if (source === 'worker') connector.ws.desktopSharing = false;
+    assert.equal(connector.canShutdownSafely(), true, source);
+  }
+});
+
 test('safe shutdown refuses while a Codex turn is active', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fengzhu-lifecycle-'));
   try {

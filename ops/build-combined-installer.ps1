@@ -10,7 +10,8 @@
 # src-tauri\tauri.combined.conf.json so only the combined package gets the
 # connector resources and the NSIS install/uninstall hooks.
 # -CargoTargetDir defaults to $env:CARGO_TARGET_DIR, else .build\cargo-target.
-# -FromWorkspace packs the live fengzhu-connect/ tree instead of picking a tgz from releases/.
+# Both the default and -FromWorkspace pack the current connector sources.
+# -ConnectorTgz selects a specific archive for comparison tests.
 # -InstallLocal atomically updates $env:LOCALAPPDATA\khLink (desktop exe + bundled connector)
 # and restarts the unified background engine.
 param(
@@ -26,10 +27,12 @@ $stage = Join-Path $root '.build\connector-payload'
 $desktop = Join-Path $root 'kh-link-desktop'
 if (-not $CargoTargetDir) { $CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root '.build\cargo-target' } }
 
-if ($FromWorkspace) {
+# Modification times do not identify the connector built for this desktop.
+if ($FromWorkspace -or -not $ConnectorTgz) {
+  $origin = 'workspace'
+  & "$PSScriptRoot\build-freefall-guard.ps1"
   & "$PSScriptRoot\build-skydive-mic.ps1"
   $packDir = Join-Path $root '.build\connector-pack'
-  Remove-Item $packDir -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $packDir -Force | Out-Null
   $connSrc = Join-Path $root 'fengzhu-connect'
   Write-Host "Packing workspace connector from $connSrc"
@@ -44,16 +47,17 @@ if ($FromWorkspace) {
     Pop-Location
   }
   if ($packCode -ne 0) { throw ("npm pack for fengzhu-connect failed (exit {0}): {1}" -f $packCode, ($packOut -join "`n")) }
-  $ConnectorTgz = Get-ChildItem (Join-Path $packDir '*.tgz') |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
-} elseif (-not $ConnectorTgz) {
-  $ConnectorTgz = Get-ChildItem (Join-Path $root 'releases\fengzhu-connect-*.tgz') |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+  $connectorVersion = (Get-Content (Join-Path $connSrc 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+  $ConnectorTgz = Join-Path $packDir "fengzhu-connect-$connectorVersion.tgz"
+} else {
+  $origin = 'explicit'
 }
 if (-not $ConnectorTgz -or -not (Test-Path $ConnectorTgz)) { throw 'No connector tgz found. Publish, pass -FromWorkspace, or pass -ConnectorTgz.' }
 $ConnectorTgz = (Resolve-Path $ConnectorTgz).Path
 
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $stage) {
+  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
+}
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Write-Host "Staging connector from $ConnectorTgz"
 # Windows' own tar (bsdtar): started from Git Bash, a plain "tar" can be Git's
@@ -61,6 +65,7 @@ Write-Host "Staging connector from $ConnectorTgz"
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not (Test-Path $tar)) { $tar = 'tar' }
 & $tar -xzf $ConnectorTgz -C $stage --strip-components=1
+if ($LASTEXITCODE -ne 0) { throw 'Connector archive extraction failed' }
 if (-not (Test-Path (Join-Path $stage 'src\cli.js'))) { throw 'Connector tgz is incomplete (no src/cli.js).' }
 if (Test-Path (Join-Path $stage 'src\skydive-share.js')) {
   foreach ($file in 'khLink-SkydiveMic.exe','khLink-SkydiveShare.dll','khLink-SkydiveShare.dll.sha256','Skydive-Manage.cmd') {
@@ -114,11 +119,12 @@ if (-not (Test-Path $node)) { throw "Staged node.exe missing: $node" }
 # Resolve from the staged tree itself using $nodeSource: running a copied exe
 # directly inside the repo folder can hit STATUS_DLL_INIT_FAILED (0xC0000142)
 # when the repo carries extra sandbox ACLs.
-Push-Location $stage
-try {
-  & $nodeSource -e "for (const m of ['ws','werift','@primno/dpapi','libsodium-wrappers-sumo']) require.resolve(m); console.log('connector dependencies ok')"
-} finally { Pop-Location }
-if ($LASTEXITCODE -ne 0) { throw 'The staged connector cannot resolve its production dependencies.' }
+& $nodeSource (Join-Path $PSScriptRoot 'verify-connector-payload.cjs') $stage
+if ($LASTEXITCODE -ne 0) { throw 'The staged connector is incomplete or depends on files outside the installer.' }
+Write-Host 'Connector dependencies and remote controls verified'
+$proof = Join-Path $PSScriptRoot 'desktop-build.cjs'
+$before = & $nodeSource $proof snapshot $stage $origin
+if ($LASTEXITCODE -ne 0 -or !$before) { throw 'Cannot verify desktop build inputs' }
 
 $size = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ("Connector payload: {0:N1} MB, node {1}" -f ($size / 1MB), (& $nodeSource --version))
@@ -130,8 +136,19 @@ Push-Location $desktop
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
-  & npx.cmd --yes @tauri-apps/cli@2.12.2 build --config src-tauri/tauri.combined.conf.json --bundles nsis 2>&1 | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw 'tauri build failed' }
+  # Tauri can return success even if a fresh executable was locked and still
+  # carries the UNK bundle marker. Retry packaging without recompiling. Never
+  # seal an installer if the retry has the same warning.
+  foreach ($action in 'build', 'bundle') {
+    $bundleLog = @()
+    & npx.cmd --yes @tauri-apps/cli@2.12.2 $action --config src-tauri/tauri.combined.conf.json --bundles nsis 2>&1 |
+      Tee-Object -Variable bundleLog | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "tauri $action failed" }
+    if (-not ($bundleLog -match 'Failed to add bundler type to the binary')) { break }
+    if ($action -eq 'bundle') { throw 'Tauri could not mark the NSIS binary. Installer not verified.' }
+    Write-Warning 'Tauri did not mark the NSIS binary. Retrying packaging once.'
+    Start-Sleep -Seconds 2
+  }
 } finally {
   $ErrorActionPreference = $prevPref
   Pop-Location
@@ -139,6 +156,8 @@ try {
 
 $setup = Join-Path $CargoTargetDir ("release\bundle\nsis\khLink_{0}_x64-setup.exe" -f $version)
 if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+& $nodeSource $proof seal $stage $setup $before $origin
+if ($LASTEXITCODE -ne 0) { throw 'Cannot verify desktop build output' }
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
 Write-Host ("Combined installer: {0}" -f $setup)
 Write-Host ("{0:N0} bytes  SHA-256 {1}" -f (Get-Item $setup).Length, $hash)
@@ -152,6 +171,7 @@ try {
   New-Item -ItemType Directory -Force -Path $localDir | Out-Null
   $copy = Join-Path $localDir (Split-Path $setup -Leaf)
   Copy-Item $setup $copy -Force
+  Copy-Item -LiteralPath "$setup.build.json" -Destination "$copy.build.json" -Force
   Write-Host ("Local install copy: {0}" -f $copy)
 } catch {
   Write-Warning ("Could not copy the installer to {0}: {1}" -f $localDir, $_.Exception.Message)

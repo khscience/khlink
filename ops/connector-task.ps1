@@ -29,9 +29,27 @@ function Write-Log([string]$message) {
   Add-Content -Path $log -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
 }
 
-function Get-NodeProcesses {
+# All launchers here pass a full path to src\cli.js. Match that argument,
+# not a directory substring in a sibling application or one of its arguments.
+function Get-ConnectorEntry([string]$Line, [switch]$Task) {
+  if (!$Line) { return }
+  $parts = @([regex]::Matches($Line.Replace('/', '\'), '"[^"]*"|[^\s"]+') |
+    ForEach-Object { $_.Value.Trim('"') })
+  if (!$parts.Count) { return }
+  if (!$Task) { $index = 1 } # argv[0] is node.exe
+  elseif ($parts[0] -eq '--headless') { $index = 2 }
+  elseif ($parts[0] -match '\\run-program-hidden\.vbs$') { $index = 3 }
+  else { $index = 0 } # direct node task, arguments exclude the executable
+  if ($index -ge $parts.Count -or ($index -gt 1 -and $parts[$index - 1] -notmatch '(^|\\)node(\.exe)?$')) { return }
+  $entry = $parts[$index]
+  if ($entry -notmatch '\\src\\cli\.js$' -or ![IO.Path]::IsPathRooted($entry)) { return }
+  if ($parts.Count -gt ($index + 1) -and $parts[$index + 1] -cne 'start') { return }
+  $entry
+}
+
+function Get-NodeProcesses([string[]]$Entries = @($cli)) {
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($ConnectorDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
+    Where-Object { $Entries -contains (Get-ConnectorEntry $_.CommandLine) }
 }
 
 function Stop-Processes([object[]]$processes) {
@@ -71,29 +89,12 @@ function Stop-Bundled {
 function Stop-Legacy {
   $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if (-not $task) { return }
-  $paths = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
-  foreach ($taskAction in @($task.Actions)) {
-    $arguments = [string]$taskAction.Arguments
-    $match = [regex]::Match($arguments, '"([^"]*cli\.js)"')
-    if (-not $match.Success) { $match = [regex]::Match($arguments, '(\S*cli\.js)') }
-    if ($match.Success) {
-      $path = $match.Groups[1].Value
-      [void]$paths.Add($path)
-      $dir = Split-Path (Split-Path $path -Parent) -Parent
-      if ($dir) { [void]$paths.Add($dir) }
-    }
-  }
+  $paths = @($task.Actions | ForEach-Object { Get-ConnectorEntry $_.Arguments -Task } | Sort-Object -Unique)
   if ($paths.Count -eq 0) { return }
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null } catch {}
-  $candidates = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object {
-      $line = [string]$_.CommandLine
-      if (-not $line) { return $false }
-      foreach ($path in $paths) { if ($line.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
-      return $false
-    }
-  Stop-Processes @($candidates)
+  Stop-Processes @(Get-NodeProcesses -Entries $paths)
   Start-Sleep -Milliseconds 800
+  Stop-Processes @(Get-NodeProcesses -Entries $paths)
   Write-Log ("stopped previous connector paths: {0}" -f (($paths | Sort-Object) -join '; '))
 }
 

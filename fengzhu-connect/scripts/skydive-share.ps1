@@ -3,6 +3,21 @@ param([switch]$CompileOnly, [switch]$ProbeOnly, [switch]$ManageTrust, [switch]$M
     [string]$BuildShareDirectory,
     [ValidatePattern('^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string]$SelectedGrant)
 $ErrorActionPreference = 'Stop'
+# The packaged launcher uses RemoteSigned only for its own local scripts.
+# Respect an explicit user/machine prohibition as well as Windows group policy.
+if ($env:PSExecutionPolicyPreference -eq 'RemoteSigned') {
+    # Node may inherit PSModulePath from PowerShell 7. Use the module matching
+    # this Windows PowerShell host, not another runtime's modules.
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -ErrorAction Stop
+    foreach ($scope in 'CurrentUser','LocalMachine') {
+        $configured = Get-ExecutionPolicy -Scope $scope
+        if ($configured -eq 'Undefined') { continue }
+        if ($configured -in 'Restricted','AllSigned') {
+            throw 'The configured PowerShell policy requires an administrator-approved PowerShell script.'
+        }
+        break
+    }
+}
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $wpf = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'WPF'
 $refs = @('System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions',

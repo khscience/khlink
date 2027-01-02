@@ -43,7 +43,13 @@ internal data class ConversationSearchPage(
     val hits: Map<String, ConversationTextHit> = emptyMap(),
     val scanned: Int = 0,
     val note: String? = null,
+    /** Searching again could find more (the computer was away), rather than give the same answer. */
+    val canRetry: Boolean = true,
 )
+
+/** Conversations whose messages the computer does not have; trying again would not change that. */
+internal fun searchWithoutTextNote(count: Int): String? =
+    if (count <= 0) null else "$count 个对话的正文不在电脑上，只查了手机缓存"
 
 internal fun addSearchMatch(hit: ConversationTextHit?, type: String, text: String, query: String): ConversationTextHit? {
     if (query.isBlank() || (type != "userMessage" && type != "agentMessage")) return hit
@@ -118,7 +124,7 @@ internal fun ConversationSearch(
                 withContext(Dispatchers.Main) { page = it }
             }
         } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { page = page.copy(note = "未能查完所有正文") }
+        catch (_: Exception) { page = page.copy(note = "未能查完所有正文", canRetry = true) }
         finally { loading = false }
     }
     if (!visible) return
@@ -164,9 +170,9 @@ internal fun ConversationSearch(
                     Text(if (loading) " 正文 " + page.scanned + "/" + ids.size else " 更新列表", color = palette.muted, fontSize = 12.sp)
                 }
             }
-            if (note != null) Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(note, Modifier.weight(1f), color = palette.muted, fontSize = 13.sp)
-                TextButton({ retry++ }) { Text("重试", color = palette.accent) }
+            if (note != null) Row(Modifier.padding(horizontal = 18.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note, Modifier.weight(1f).padding(bottom = 8.dp), color = palette.muted, fontSize = 13.sp)
+                if (incomplete || page.canRetry) TextButton({ retry++ }) { Text("重试", color = palette.accent) }
             }
             HorizontalDivider(color = palette.divider, thickness = .5.dp)
             if (result.isEmpty()) {

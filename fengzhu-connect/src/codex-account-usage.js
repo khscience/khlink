@@ -29,7 +29,11 @@ function normalize(accountResult, usageResult, at = Date.now(), { includeIdentit
   const limits = usageResult.rateLimitsByLimitId?.codex || usageResult.rateLimits;
   if (!limits) return result;
   const windows = [limits.primary, limits.secondary].filter(Boolean);
-  result.usage = { observedAt: at, fiveHour: quota(windows.find(w => w.windowDurationMins === 300), at), sevenDay: quota(windows.find(w => w.windowDurationMins === 10080), at) };
+  // A free account has one 30-day window instead of the weekly one. It takes the
+  // long window's place; windowDurationMins tells the screens what to call it.
+  const long = windows.find(w => w.windowDurationMins === 10080)
+    || windows.filter(w => w.windowDurationMins > 1440).sort((a, b) => b.windowDurationMins - a.windowDurationMins)[0];
+  result.usage = { observedAt: at, fiveHour: quota(windows.find(w => w.windowDurationMins === 300), at), sevenDay: quota(long, at) };
   if (!result.usage.fiveHour && !result.usage.sevenDay) result.usage = null;
   return result;
 }

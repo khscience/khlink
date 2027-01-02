@@ -2,7 +2,7 @@ package vip.fengzhu.bridge
 
 private const val UPLOAD_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 private val attachmentMetadata = Regex(
-    """(^\[(?:风筑附件|附件)] [^\r\n]*)(?:\r?\n)(?:路径：([^\r\n]+)|附件编号：($UPLOAD_UUID)(?=\r?$))""",
+    """^\[(kh ?Link 图片附件|风筑附件|附件)] ([^\r\n]*?)(?: \((\d+) bytes\))?(?:\r?\n)(?:路径：([^\r\n]+)|附件编号：($UPLOAD_UUID)(?=\r?$))""",
     setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE),
 )
 private val internalUploadPath = Regex(
@@ -15,11 +15,15 @@ private val generatedAttachmentBlock = Regex(
 )
 private val imageAttachmentExtension = Regex("""\.(?:png|jpe?g|webp|gif|bmp|heic|heif)$""", RegexOption.IGNORE_CASE)
 
-/** Hide only khLink's generated upload metadata; ordinary user paths stay visible. */
+/** One sent file as people read it: "附件：清单.txt（59 B）". */
+internal fun attachmentLabel(name: String, size: Long, image: Boolean = false): String =
+    (if (image) "图片" else "附件") + "：" + name.ifBlank { "未命名" } + (if (size > 0) "（${formatBytes(size)}）" else "")
+
+/** Show khLink's generated upload note as a plain label; ordinary user paths stay visible. */
 internal fun displayUploadReferences(text: String): String = attachmentMetadata.replace(text) { match ->
-    val path = match.groupValues[2].trim()
-    val id = match.groupValues[3]
-    if (id.isNotEmpty() || internalUploadPath.matches(path)) match.groupValues[1] else match.value
+    val (kind, name, size, path, id) = match.destructured
+    if (id.isNotEmpty() || internalUploadPath.matches(path.trim()))
+        attachmentLabel(name, size.toLongOrNull() ?: 0L, image = kind.endsWith("图片附件")) else match.value
 }
 
 /** An attachment-only queued message still needs an identifiable row. */

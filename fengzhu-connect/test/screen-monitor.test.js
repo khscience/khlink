@@ -45,6 +45,19 @@ test('keeps one helper, reports lock transitions and persists only the desired s
   monitor.stop(); assert.equal(children[0].ended, true);
 });
 
+test('malformed helper replies cannot crash the monitor or hide the next sample', t => {
+  const child = fakeProcess();
+  const monitor = new ScreenMonitor(fixture(t), { platform: 'win32', spawnFn: () => child });
+  t.after(() => monitor.stop());
+  monitor.start();
+  child.stdout.emit('data', '{"locked":true,"wakeActive":false}\n');
+  const before = monitor.snapshot();
+  child.stdout.emit('data', 'null\n[]\n42\nmalformed\n');
+  assert.deepEqual(monitor.snapshot(), before);
+  child.stdout.emit('data', 'null\n{"locked":false,"wakeActive":false}\n');
+  assert.equal(monitor.snapshot().locked, false);
+});
+
 test('a connector restart retains the same lock id until an unlock is observed', t => {
   const home = fixture(t), first = new ScreenMonitor(home, { platform: 'win32' });
   first.applySample({ locked: true, wakeActive: false }); const id = first.snapshot().lockId;

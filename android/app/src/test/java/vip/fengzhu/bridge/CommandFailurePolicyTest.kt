@@ -1,11 +1,49 @@
 package vip.fengzhu.bridge
 
+import org.json.JSONObject
+
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CommandFailurePolicyTest {
+    @Test
+    fun restoreKeepsTheSendingComputerAndNeverAddsMetadataToCommandArguments() {
+        val args = JSONObject().put("text", "测试").put("threadId", "thread")
+        val payload = JSONObject(pendingInstructionPayload(args, "pc-one").toString())
+        assertEquals(2, args.length())
+        assertEquals("pc-one", takePendingInstructionTarget(payload))
+        assertEquals(args.toString(), payload.toString())
+        assertEquals(null, takePendingInstructionTarget(args))
+        assertEquals(null, takePendingInstructionTarget(pendingInstructionPayload(args, null)))
+    }
+
+    @Test
+    fun receiptsMustAgreeWithTheOriginalComputerAndThreadWhenKnown() {
+        assertTrue(matchesInstructionReceipt("a", "t", "a", "t", "t"))
+        assertTrue(matchesInstructionReceipt("a", "t", "", "t", null))
+        assertTrue(matchesInstructionReceipt("a", "t", "a", null, "null"))
+        assertFalse(matchesInstructionReceipt("a", "t", "b", "t", "t"))
+        assertFalse(matchesInstructionReceipt("a", "t", "a", "t", "other"))
+        assertFalse(matchesInstructionReceipt("a", "t", null, "other", "t"))
+    }
+
+    @Test
+    fun retryRechecksOriginalPayloadAfterPreparingAttachments() {
+        val failed = QueuedInstruction("r", "请看附件", 10L, state = "failed",
+            attachments = listOf(QueuedAttachment("image.png", 30L, "image/png", "a", "content://test/a")))
+        assertTrue(sameRetryableFailure(failed, failed.copy(reason = "上传失败", createdAt = 11L)))
+        assertFalse(sameRetryableFailure(failed, null))
+        for (state in listOf("uncertain", "started", "cancelled", "pending", "steered")) {
+            assertFalse(sameRetryableFailure(failed, failed.copy(state = state)))
+        }
+        assertFalse(sameRetryableFailure(failed, failed.copy(text = "已修改")))
+        assertFalse(sameRetryableFailure(failed, failed.copy(id = "r2")))
+        assertFalse(sameRetryableFailure(failed, failed.copy(attachments = emptyList())))
+        assertFalse(sameRetryableFailure(failed, failed.copy(origin = "desktop")))
+    }
+
     @Test
     fun workbenchRetryStaysOnTheOwningComputerAndRequiresConfirmedFailure() {
         val failed = QueuedInstruction("id1", "测试", 1L, state = "failed")
@@ -141,5 +179,19 @@ class CommandFailurePolicyTest {
         assertFalse(isFinishedHighlight(bgThread, "desktop_background", now))
         assertFalse(wantsRedDot(bgThread, "desktop_background", now))
         assertEquals(listOf("t1"), recentThreadHighlights(listOf(bgThread), now).map { it.id })
+    }
+
+    @Test fun aForkReplyNamesTheCopyForNewAndOldConnectors() {
+        assertEquals("b", forkedThreadId(org.json.JSONObject("""{"threadId":"b","forkedFromId":"a"}"""), "a"))
+        assertEquals("b", forkedThreadId(org.json.JSONObject("""{"thread":{"id":"b"}}"""), "a"))
+        assertEquals(null, forkedThreadId(org.json.JSONObject("""{"thread":{"id":"a"}}"""), "a"))
+        assertEquals(null, forkedThreadId(null, "a"))
+    }
+
+    @Test fun aRequestCodexDroppedIsSaidInOneLine() {
+        val refusal = "Invalid request: unknown variant `thread/rollback`, expected one of `initialize`, `thread/start`"
+        assertEquals("电脑上这个版本的 Codex 已经取消了回滚功能，可以改用“分叉任务”", commandFailureText(refusal))
+        assertEquals("电脑上这个版本的 Codex 不支持这个操作", commandFailureText(refusal.replace("rollback", "other")))
+        assertEquals("磁盘已满", commandFailureText("磁盘已满"))
     }
 }

@@ -290,6 +290,14 @@ body:not(.detail) #mobile-back { display: none; }
   background: var(--mobile-code); border-radius: 10px; border: 0.5px solid var(--line);
 }
 .mobile-wb .wb .wb-msg-bubble code { background: var(--mobile-code); }
+/* The desktop's fallback block is dark with light text; on the phone's light code
+   background that text could not be read. Same look as the app's own code block. */
+.mobile-wb .wb .wb-code-block { background: var(--mobile-code); border: 0.5px solid var(--line); border-radius: 10px; }
+.mobile-wb .wb .wb-code-block .wb-code-head { background: transparent; color: var(--muted); }
+.mobile-wb .wb .wb-code-block .wb-code-copy { border-color: var(--line); color: var(--muted); }
+.mobile-wb .wb .wb-code-block .wb-code-copy:hover { background: transparent; color: var(--ink); }
+.mobile-wb .wb .wb-code-block pre.wb-pre { margin: 0; background: transparent; border: 0; border-radius: 0; color: var(--ink); }
+.mobile-wb .wb .wb-code-block pre.wb-pre code { background: transparent; color: inherit; }
 .mobile-wb .wb .wb-file-link { color: var(--accent); }
 .mobile-wb .wb .wb-step-group, .mobile-wb .wb .wb-steps {
   background: transparent; border-color: var(--line);
@@ -1632,3 +1640,9 @@ body[data-detail-kind="thread"]:is([data-detail-backend="claude"],[data-detail-b
 [data-skin="minimal"] .mobile-wb .wb .m-thread-inline .wb-cbar-plus .wb-i { width: 22px; height: 22px; color: var(--ink); }
 [data-skin="minimal"] .mobile-wb .wb .m-thread-inline .wb-send-circle.is-stop { width: 38px; height: 38px; background: transparent; }
 [data-skin="minimal"] .mobile-wb .wb .wb-msg.is-user .wb-msg-bubble { font-size: 14px; line-height: 20px; }
+
+/* Why a turn failed: whole, and in the error color. */
+:root .mobile-wb .wb .wb-steps.m-process .m-process-lines .wb-steps-text.is-reason,
+.mobile-wb .wb .wb-steps.m-process .wb-steps-text.is-reason { display: block; white-space: normal; overflow: visible; color: var(--coral); }
+/* Several lines in the folded box: keep them off its edges. */
+:is([data-skin="minimal"],[data-skin="wechat"]) .mobile-wb .wb .m-process > summary:has(.is-reason) { padding-block: 6px; }

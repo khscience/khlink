@@ -39,16 +39,23 @@ internal fun resolveMarkdownComputerPath(reference: String, documentPath: String
         // already decoded above so paths such as a%2520b.png are not decoded twice.
         return computerPathFromLink(windowsValue.replace("%", "%25"), directory)
     }
-    if (!doc.startsWith('/')) return null
-    val root = doc.substringBeforeLast('/', "")
-    val absolute = if (value.startsWith('/')) value else "$root/$value"
+    if (!doc.startsWith('/') && !doc.startsWith("~/")) return null
+    // A leading ~/ is expanded by the remote connector, never the phone.
+    // Keep literal middle components (./~/x) and file:///~/x distinct.
+    val target = if (value.startsWith('/') || value.startsWith("~/")) value
+        else doc.substringBeforeLast('/') + "/" + value
+    val home = target.startsWith("~/")
     val parts = ArrayDeque<String>()
-    for (part in absolute.split('/')) when (part) {
+    for (part in target.removePrefix("~/").split('/')) when (part) {
         "", "." -> Unit
-        ".." -> if (parts.isNotEmpty()) parts.removeLast()
+        ".." -> when {
+            parts.isNotEmpty() && parts.last() != ".." -> parts.removeLast()
+            home -> parts.addLast(part) // Only the computer knows the parent of home.
+        }
         else -> parts.addLast(part)
     }
-    return if (parts.isEmpty()) null else "/" + parts.joinToString("/")
+    if (parts.isEmpty() || parts.last() == "..") return null
+    return (if (home) "~/" else "/") + parts.joinToString("/")
 }
 
 /** Web images are fetched by the phone; local images use the existing protected file channel. */

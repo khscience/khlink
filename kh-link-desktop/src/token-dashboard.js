@@ -172,9 +172,10 @@
         pillsHost.innerHTML = '<span class="subtle" style="font-size:11.5px;">该时段暂无智能体记录</span>';
       } else {
         pillsHost.innerHTML = entries.map((a) => {
-          const share = total > 0 && a.value > 0 ? Math.max(1, Math.round(a.value * 100 / total)) : 0;
+          const pct = total > 0 && a.value > 0 ? a.value * 100 / total : 0;
+          const share = !pct ? '' : pct < 1 ? '&lt;1%' : `${Math.round(pct)}%`;
           const amount = a.value > 0 ? formatCompact(a.value) : '运行中';
-          return `<span class="td-agent-pill${a.live ? ' live' : ''}"><i style="background:${a.color}"></i><span>${esc(a.short)}</span><b>${esc(amount)}</b>${share ? `<span class="share">${share}%</span>` : ''}</span>`;
+          return `<span class="td-agent-pill${a.live ? ' live' : ''}"><i style="background:${a.color}"></i><span>${esc(a.short)}</span><b>${esc(amount)}</b>${share ? `<span class="share">${share}</span>` : ''}</span>`;
         }).join('');
       }
     }
@@ -291,7 +292,7 @@
       const obs = q.codex.fiveHour?.observedAt || q.codex.sevenDay?.observedAt || null;
       const rows = [
         h5 != null ? quotaBar('5 小时剩余', h5, q.codex.fiveHour?.resetsAt) : '',
-        d7 != null ? quotaBar('7 天（周）剩余', d7, q.codex.sevenDay?.resetsAt) : '',
+        d7 != null ? quotaBar(q.codex.sevenDay?.windowMinutes >= 28 * 1440 ? '30 天（月）剩余' : '7 天（周）剩余', d7, q.codex.sevenDay?.resetsAt) : '',
       ].filter(Boolean).join('');
       const planBadge = q.codex.plan ? `<span class="td-qbadge">${esc(q.codex.plan)}</span>` : '';
       const obsNote = formatObservedShort(obs);
@@ -322,11 +323,16 @@
         h5 != null ? quotaBar('5 小时剩余', h5, q.claude.fiveHour?.resetsAt) : '',
         d7 != null ? quotaBar('7 天（周）剩余', d7, q.claude.sevenDay?.resetsAt) : '',
       ].filter(Boolean).join('');
+      // An outdated reading is named as such instead of leaving the card empty.
+      const last = [['5 小时', q.claude.fiveHour], ['本周', q.claude.sevenDay]]
+        .filter(([, w]) => w?.lastKnownRemainingPercent != null)
+        .map(([name, w]) => `${name}剩余 ${Math.round(w.lastKnownRemainingPercent)}%`).join('，');
+      const lastNote = last ? `上次读到：${last}` : '';
       const obsNote = formatObservedShort(obs);
       cards.push(
         `<article class="td-qcoll-card" data-qagent="claude">` +
           cardHead('claude') +
-          `<div class="td-qcoll-body">${rows}</div>` +
+          (rows ? `<div class="td-qcoll-body">${rows}</div>` : `<div class="td-qcoll-empty">${esc(lastNote || '暂无最新额度')}</div>`) +
           (obsNote ? `<div class="td-qcoll-foot">${esc(obsNote)}</div>` : '') +
         `</article>`
       );

@@ -379,7 +379,7 @@ function normalizeItems(thread, limit = null) {
         : hasLocalImageMarkup(item.text ?? item.content ?? item.output)
           ? '图片附件'
         : '';
-      const visible = type === 'contextCompaction' ? '上下文已自动压缩' : stripProposedPlanMarkup(displayText(item.text ?? item.content ?? item.output ?? item) || fallbackText);
+      const visible = type === 'contextCompaction' ? '上下文已压缩' : stripProposedPlanMarkup(displayText(item.text ?? item.content ?? item.output ?? item) || fallbackText);
       const content = clip(type === 'userMessage' ? normalizeDesktopQuestionReply(visible) : visible);
       result.push({ id: item.id || crypto.createHash('sha256').update(`${thread.id}|${order}|${content.text}`).digest('hex'),
         order: ++order, createdAt: turn.createdAt || thread.updatedAt || Date.now(), value: {

@@ -222,6 +222,99 @@ test('Pi index preserves errors, interruptions and verified activity independent
   assert.equal(self.piThreadStatus({ ...meta, waiting: {} }), 'desktop_waiting');
 });
 
+function piBatchFixture() {
+  const { methods } = require('../src/backends/pi-sync');
+  const queue = ['a', 'b', 'new'].map(id => ({ id, text: id, origin: 'mobile', createdAt: Date.now(),
+    attachments: id === 'new' ? [{ attachmentId: 'private-photo' }] : [] }));
+  const calls = [];
+  const meta = { cwd: 'I:/x', queue };
+  const status = { isStreaming: true, queuedMessages: queue.map(row => row.text) };
+  const self = { ...methods, piThreads: new Map([['s', meta]]), savePiThreads() {}, emit() {}, nudgePi() {},
+    _piQueueConfirmationDelay: () => Promise.resolve(),
+    piAttachmentParts: e => ({ text: e.text, images: e.attachments }),
+    pi: { probe: async () => 'up', status: async () => status,
+      clearQueue: async () => calls.push('clear'), prompt: async (...args) => calls.push(args) } };
+  return { calls, meta, status,
+    poll: () => self.trackPiQueue('s', meta, status),
+    cancel: id => self.piCommand({ action: 'followup.cancel', args: {threadId: 's', id} }),
+    send: ids => self.piCommand({ action: 'followup.steer_all', args: {threadId: 's', ids} }),
+  };
+}
+
+test('Pi batch steers the selected IDs in queue order and restores a later image exactly once', async () => {
+  const { calls, meta, send } = piBatchFixture();
+  const result = await send(['b','gone','a','b']);
+  assert.deepEqual(calls, ['clear', ['s','I:/x','a\n\nb','steer',[]],
+    ['s','I:/x','new','followUp',[{ attachmentId: 'private-photo' }]]]);
+  assert.deepEqual(meta.queue.map(row => row.id), ['new']);
+  assert.deepEqual(result.requestIds, ['a','b']);
+  assert.equal(result.missingCount, 1);
+});
+
+test('Pi empty or stale selection never clears or steers the queue', async () => {
+  for (const ids of [[], ['gone'], [null], 'a']) {
+    const { calls, send } = piBatchFixture();
+    const result = await send(ids);
+    assert.deepEqual(calls, []);
+    assert.equal(result.missing, true);
+  }
+});
+
+test('Pi cannot identify which same-caption photo survived a shrinking queue', async () => {
+  const { calls, status, meta, poll, send } = piBatchFixture();
+  meta.queue[0].attachments = [{ attachmentId: 'first-photo' }];
+  meta.queue[2].text = 'a';
+  status.queuedMessages = ['a', 'b', 'a'];
+  poll();
+  status.queuedMessages = ['a', 'b'];
+  const result = await send(['a']);
+  assert.deepEqual(calls, []);
+  assert.equal(result.missing, true);
+  assert.equal(meta.queue[0].origin, 'desktop');
+  assert.equal(meta.queue[0].attachments, undefined);
+  assert.equal(meta.queue[1].id, 'b');
+  await assert.rejects(send(['b']), /电脑端排队/);
+  assert.deepEqual(calls, []);
+});
+
+test('Pi never confirms cancellation of an entry that already left the queue', async () => {
+  const { calls, poll, cancel, status } = piBatchFixture();
+  poll();
+  status.queuedMessages.shift();
+  await assert.rejects(cancel('a'), /无法确认取消/);
+  assert.deepEqual(calls, []);
+});
+
+test('Pi refuses to reuse a stale photo when an initial queue snapshot arrives late', async () => {
+  const { calls, meta, status, send } = piBatchFixture();
+  for (const entry of meta.queue) entry.createdAt -= 10_000;
+  meta.queue[0].text = 'new';
+  status.queuedMessages = ['b', 'new'];
+  const result = await send(['a']);
+  assert.deepEqual(calls, []);
+  assert.equal(result.missing, true);
+});
+
+test('Pi polling never treats a malformed row as evidence of a queue exit', () => {
+  const { status, meta, poll } = piBatchFixture();
+  poll();
+  const original = meta.queue;
+  for (const invalid of [null, {text: '  '}, {text: {}}, {message: 5}]) {
+    status.queuedMessages = ['a','b',invalid];
+    poll();
+    assert.deepEqual(meta.queue, original);
+  }
+});
+
+test('Pi does not rebuild a partial snapshot or a queue still waiting for confirmation', async () => {
+  for (const snapshot of [undefined, ['a','b'], ['a','b','new',{kind:'followUp',text:''}]]) {
+    const { calls, status, send } = piBatchFixture();
+    status.queuedMessages = snapshot;
+    await assert.rejects(send(['a','b']), /队列/);
+    assert.deepEqual(calls, []);
+  }
+});
+
 test('removing one Pi queue entry keeps images on the entries being restored and ignores intermediate empty snapshots', async () => {
   const { methods } = require('../src/backends/pi-sync'); const { SendReceipts } = require('../src/send-receipts');
   const first = { id: 'a', text: 'cancel', createdAt: Date.now(), origin: 'mobile' };

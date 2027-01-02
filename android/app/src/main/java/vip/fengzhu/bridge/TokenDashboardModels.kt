@@ -77,6 +77,10 @@ data class TokenDashboardQuotaWindow(
     val remainingPercent: Double?,
     val resetsAt: Long?,
     val observedAt: Long?,
+    /** 0 when the connector does not say. */
+    val windowMinutes: Int = 0,
+    /** An outdated reading: named as such, never drawn as the current quota. */
+    val lastKnownPercent: Double? = null,
 )
 
 data class TokenDashboardDualQuota(
@@ -200,6 +204,8 @@ private fun parseQuotaWindow(obj: JSONObject?): TokenDashboardQuotaWindow? {
         remainingPercent = rem?.coerceIn(0.0, 100.0),
         resetsAt = resets,
         observedAt = obs,
+        windowMinutes = obj.optInt("windowMinutes", 0),
+        lastKnownPercent = optDoubleOrNull(obj, "lastKnownRemainingPercent")?.coerceIn(0.0, 100.0),
     )
 }
 
@@ -215,6 +221,22 @@ private fun parseDualQuota(obj: JSONObject?): TokenDashboardDualQuota? {
         plan = plan,
         at = optLongOrNull(obj, "at"),
     )
+}
+
+/** What a quota tile says under its ring. */
+internal fun dashboardQuotaLabel(quota: TokenDashboardDualQuota): String {
+    val h5 = quota.fiveHour?.remainingPercent
+    val d7 = quota.sevenDay?.remainingPercent
+    // A free ChatGPT account has one 30-day window instead of a week.
+    val long = if ((quota.sevenDay?.windowMinutes ?: 0) >= 28 * 1440) "月" else "周"
+    if (h5 != null && d7 != null) return "5h ${h5.roundToInt()}% · $long ${d7.roundToInt()}%"
+    if (h5 != null) return "5h 剩余 ${h5.roundToInt()}%"
+    if (d7 != null) return "每${long}剩余 ${d7.roundToInt()}%"
+    val last = listOfNotNull(
+        quota.fiveHour?.lastKnownPercent?.let { "5h ${it.roundToInt()}%" },
+        quota.sevenDay?.lastKnownPercent?.let { "$long ${it.roundToInt()}%" },
+    )
+    return if (last.isEmpty()) "暂无最新额度" else "上次 " + last.joinToString(" · ")
 }
 
 internal fun parseTokenDashboard(json: JSONObject): TokenDashboardSnapshot {
@@ -489,4 +511,11 @@ internal fun computeHeatCuts(heat: List<Long>): List<Long> {
 internal fun yesterdayDeltaPercent(today: Long, yesterdaySameTime: Long): Int? {
     if (yesterdaySameTime <= 0L) return null
     return (((today - yesterdaySameTime) * 100.0) / yesterdaySameTime).roundToInt()
+}
+
+// "<1%" for a sliver, so 0.04% next to 100% no longer reads as 1%.
+internal fun agentShareText(amount: Long, total: Long): String? {
+    if (amount <= 0L || total <= 0L) return null
+    val pct = amount * 100.0 / total
+    return if (pct < 1.0) "<1%" else "${pct.roundToInt()}%"
 }

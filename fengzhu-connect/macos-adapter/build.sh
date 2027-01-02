@@ -11,7 +11,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$HERE/Info.plist" "$APP_DIR/Contents/Info.plist"
 
 echo "Compiling khLinkHelper ($(uname -m))..."
-swiftc -O \
+swiftc -O -target "$(uname -m)-apple-macos13.0" \
   -framework Foundation \
   -framework AppKit \
   -framework ApplicationServices \

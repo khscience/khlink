@@ -163,4 +163,10 @@ function waitingForCodexWriter(item) {
     (item.waitingForCodexWriter === true || /^其他 Codex 窗口正在(?:执行|使用)此对话/.test(item.reason || ''));
 }
 
-module.exports = { FollowupStore, normalizeText, publicItem, waitingForCodexWriter };
+// A batch is the snapshot the user approved. Never expand an empty or
+// malformed selection to whatever happens to be in the queue at dispatch.
+function selectedQueueIds(ids) {
+  return new Set(Array.isArray(ids) && ids.every(id => typeof id === 'string' && id.trim()) ? ids : []);
+}
+
+module.exports = { FollowupStore, normalizeText, publicItem, waitingForCodexWriter, selectedQueueIds };

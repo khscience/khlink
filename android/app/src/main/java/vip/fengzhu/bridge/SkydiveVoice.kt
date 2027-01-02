@@ -32,7 +32,7 @@ internal fun Context.hasSkyMicrophone() =
 // 60 ms mono PCM16 in one reused buffer: `send` must copy what it keeps.
 // A blocking read completes once per packet. Never write to a
 // file, use a foreground service, or capture while waiting for computer approval.
-internal suspend fun Context.captureSkyVoice(send: (ByteArray, Float) -> Unit) {
+internal suspend fun Context.captureSkyVoice(stop: () -> Boolean = { false }, send: (ByteArray, Float) -> Unit) {
     check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
         "请允许使用手机麦克风"
     }
@@ -49,7 +49,7 @@ internal suspend fun Context.captureSkyVoice(send: (ByteArray, Float) -> Unit) {
         check(mic.state == AudioRecord.STATE_INITIALIZED) { "无法初始化麦克风" }
         mic.startRecording()
         check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "麦克风不可用，请检查手机权限" }
-        while (currentCoroutineContext().isActive) {
+        while (currentCoroutineContext().isActive && !stop()) {
             var used = 0
             while (used < bytes.size) {
                 val count = mic.read(bytes, used, bytes.size - used)

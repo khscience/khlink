@@ -10,6 +10,19 @@ internal class SkyVoicePacker(private val send: (slot: Long, data: ByteArray) ->
     companion object {
         const val BLOCK = 1920          // 60 ms of 16 kHz mono PCM16
         const val BLOCKS = 3            // per message
+        // A short dictation is one upload. Keep soft speech and pauses in it,
+        // including the final partial group of 60 ms blocks.
+        fun utterance(blocks: List<ByteArray>, encode: (ByteArray) -> String): org.json.JSONArray {
+            require(blocks.size in 5..166 && blocks.all { it.size == BLOCK })
+            val clips = org.json.JSONArray()
+            val packer = SkyVoicePacker { _, data ->
+                try { clips.put(encode(data)) } finally { data.fill(0) }
+            }
+            blocks.forEachIndexed { i, pcm -> packer.add(pcm, i + 1L) }
+            if (packer.block.isNotEmpty()) packer.flush(blocks.size.toLong())
+            return clips
+        }
+
         private const val TAIL = 12     // 720 ms after the last sound, so a sentence is never cut
         private const val LEAD = 5      // 300 ms before it, so a soft first syllable survives
         private const val BEAT = 25     // 1.5 s between signs of life in a pause
