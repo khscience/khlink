@@ -186,14 +186,49 @@ function antigravityModelOf(models, label) {
   return { model: text, effort: '' };
 }
 
+/**
+ * A model row's accessible name can also hold its current level and a
+ * description ("Gemini Carbon Medium For your hardest, long-horizon tasks"),
+ * and the menu ends with an upgrade link that is no model at all.
+ */
+function cleanDesktopModelRow(name, levels = []) {
+  const text = String(name || '').replace(/\s+/g, ' ').trim();
+  if (!text || /(?:\(opens in your browser\)|[（(]在浏览器中打开[）)])$/i.test(text)) return null;
+  const known = [...levels].filter(Boolean).sort((a, b) => b.length - a.length)
+    .map((level) => String(level).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const match = known.length ? text.match(new RegExp(`^(.+?) (${known.join('|')})(?: .*)?$`)) : null;
+  return match ? { name: match[1], level: match[2] } : { name: text, level: '' };
+}
+
+/** A list saved before such rows were cleaned. */
+function cleanDesktopCatalog(saved) {
+  const group = saved?.catalog?.groups?.[0];
+  if (!Array.isArray(group?.models)) return saved;
+  const models = [];
+  for (const model of group.models) {
+    const row = cleanDesktopModelRow(model.name || model.id, (model.reasoning?.efforts || []).map((effort) => effort.id));
+    if (!row) continue;
+    models.push(row.level ? { ...model, id: row.name, name: row.name, reasoning: { ...model.reasoning, defaultEffort: model.reasoning.defaultEffort || row.level } } : model);
+  }
+  const current = saved.catalog.default?.model;
+  const match = models.find((model) => current && String(current).startsWith(`${model.id} `)
+    && model.reasoning?.efforts?.some((effort) => `${model.id} ${effort.id}` === current));
+  return { ...saved, catalog: { ...saved.catalog, groups: [{ ...group, models }, ...saved.catalog.groups.slice(1)],
+    ...(match ? { default: { ...saved.catalog.default, model: match.id } } : {}) } };
+}
+
 /** The script's menus in the catalogue shape the phone already reads for DeepSeek and Hermes. */
 function antigravityCatalog(read) {
-  const models = (read.models || []).filter((model) => model.available !== false && model.name).map((model) => ({
+  const rows = (read.models || []).flatMap((model) => {
+    const row = cleanDesktopModelRow(model?.name, model?.levels);
+    return row ? [row.level ? { ...model, name: row.name, level: model.level || row.level } : model] : [];
+  });
+  const models = rows.filter((model) => model.available !== false && model.name).map((model) => ({
     id: model.name,
     name: model.name,
     ...(model.levels?.length ? { reasoning: { efforts: model.levels.map((level) => ({ id: level, name: LEVEL_NAMES[level] || level })), defaultEffort: model.level || '' } } : {}),
   }));
-  const current = antigravityModelOf(read.models, read.model);
+  const current = antigravityModelOf(rows, read.model);
   const listed = new Set((read.permissions || []).map((option) => option.name));
   const fallback = (read.permissions || []).find((option) => option.isDefault)?.name;
   return {
@@ -1040,7 +1075,8 @@ const methods = {
           permissionOverride: savedPerm,
         });
         const resolved = agAcp.resolveAcpModelSelection(savedModel, savedEffort, liveOpts);
-        if (resolved.modelId && `antigravity/${resolved.modelId}` !== before.settings.model) {
+        if (resolved.unknown) this.log?.(`antigravity: saved model ${savedModel} is no longer offered; using the default`);
+        else if (resolved.modelId && `antigravity/${resolved.modelId}` !== before.settings.model) {
           try { await acp.setModel(sessionId, resolved.modelId); } catch (error) { this.log?.(error); }
         }
         if (resolved.effort && resolved.effort !== before.settings.effort) {
@@ -1066,6 +1102,7 @@ const methods = {
     const liveConfigOptions = sessionCfg.configOptions || acp.lastConfigOptions || [];
     const resolved = agAcp.resolveAcpModelSelection(model, effort, liveConfigOptions);
     const cleanModel = resolved.modelId;
+    if (resolved.unknown) throw new Error('反重力现在没有这个模型了，请在对话设置里重新选择。');
     const cleanEffort = resolved.effort;
     const cleanPermission = agAcp.normalizeAcpPermission(permissionMode);
     const beforeShaped = agAcp.acpCatalogFromSession({
@@ -1413,7 +1450,7 @@ const methods = {
 
   readAntigravityCatalogCache() {
     if (!this.antigravityCatalogFile) return null;
-    try { return JSON.parse(fs.readFileSync(this.antigravityCatalogFile, 'utf8')); } catch { return null; }
+    try { return cleanDesktopCatalog(JSON.parse(fs.readFileSync(this.antigravityCatalogFile, 'utf8'))); } catch { return null; }
   },
 
   saveAntigravityCatalogCache(value) {
@@ -3540,4 +3577,4 @@ const methods = {
 
 function install(Connector) { Object.assign(Connector.prototype, methods); }
 
-module.exports = { install, methods, conversationFileStat, ANTIGRAVITY_ACTIONS_UNSUPPORTED, antigravityCatalog, antigravityModelOf, antigravityDesktopSettingsFor };
+module.exports = { install, methods, conversationFileStat, cleanDesktopCatalog, ANTIGRAVITY_ACTIONS_UNSUPPORTED, antigravityCatalog, antigravityModelOf, antigravityDesktopSettingsFor };

@@ -1616,7 +1616,7 @@ class BridgeRepository(private val context: Context) {
             override fun thread(id: String): ThreadSummary? = _threads.value.firstOrNull { it.id == id }
             override fun addThread(thread: ThreadSummary) { _threads.value = sortThreadSummaries(_threads.value + thread) }
             override fun updateThread(id: String, change: (ThreadSummary) -> ThreadSummary) {
-                _threads.value = sortThreadSummaries(_threads.value.map { if (it.id == id) change(it) else it })
+                _threads.update { threads -> sortThreadSummaries(threads.map { if (it.id == id) change(it) else it }) }
             }
             override fun showItems(threadId: String, items: List<HistoryItem>) {
                 if (activeThreadId == threadId) {
@@ -2440,9 +2440,9 @@ class BridgeRepository(private val context: Context) {
         )
         crypto.markThreadRead(threadId, readAt)
         if (thread == null) return
-        _threads.value = sortThreadSummaries(_threads.value.map { item ->
+        _threads.update { threads -> sortThreadSummaries(threads.map { item ->
             if (item.id == threadId) item.copy(unread = false, phoneReadAt = maxOf(item.phoneReadAt, readAt)) else item
-        })
+        }) }
     }
 
     fun markActiveThreadRead() {
@@ -2453,7 +2453,7 @@ class BridgeRepository(private val context: Context) {
         _threads.value.forEach { clearReadTerminalNotice(context, it.id, it.title, agentName(it.backend)) }
         val readAt = maxOf(System.currentTimeMillis(), _threads.value.maxOfOrNull { it.updatedAt } ?: 0)
         crypto.markAllThreadsRead(readAt)
-        _threads.value = withAllThreadsRead(_threads.value, readAt)
+        _threads.update { threads -> withAllThreadsRead(threads, readAt) }
     }
 
     suspend fun checkForUpdate(manual: Boolean = false): UpdateInfo? = withContext(Dispatchers.IO) {
@@ -2925,11 +2925,17 @@ class BridgeRepository(private val context: Context) {
         var removed: Set<String> = emptySet()
         val published = sessionSnapshotGuard.publish(sessionTicket) {
             val latestReads = crypto.threadReadSnapshot()
-            val merged = mergeRefreshedThreads(_threads.value, decoded, latestReads)
-            // Conversations deleted on the relay leave this phone too, with their
-            // cached history; one active again since then is kept.
-            removed = threadsDeletedOnRelay(deleted, merged)
-            _threads.value = sortThreadSummaries(withDesktopPinSnapshots(merged.filterNot { it.id in removed }))
+            // A live event may change the list at the same moment. Reading it and
+            // writing it back as two steps let either side undo the other: an
+            // approval request just fetched vanished until its row changed again.
+            lateinit var merged: List<ThreadSummary>
+            _threads.update { current ->
+                merged = mergeRefreshedThreads(current, decoded, latestReads)
+                // Conversations deleted on the relay leave this phone too, with their
+                // cached history; one active again since then is kept.
+                removed = threadsDeletedOnRelay(deleted, merged)
+                sortThreadSummaries(withDesktopPinSnapshots(merged.filterNot { it.id in removed }))
+            }
             _threadsLoaded.value = true
             decoded.filter { it.backend == "codex" }.mapNotNull { it.codexQuestions }.forEach { applyCodexQuestionState(it) }
             announceWaitingPrompts(merged)
@@ -6168,9 +6174,9 @@ class BridgeRepository(private val context: Context) {
                 // was running ending now. The computer re-announces "completed"
                 // for old finished tasks when it re-reads them; that must not
                 // make them look just finished.
-                if (kind == "thread.status" && updatedAt > 0 && isStatusActivity(previous, status)) _threads.value = sortThreadSummaries(_threads.value.map { item ->
+                if (kind == "thread.status" && updatedAt > 0 && isStatusActivity(previous, status)) _threads.update { threads -> sortThreadSummaries(threads.map { item ->
                     if (item.id == id && backendTab(item.backend) !in setOf("codex", "antigravity")) item.copy(updatedAt = maxOf(item.updatedAt, updatedAt)) else item
-                })
+                }) }
             }
             "codex.event" -> {
                 val method = payload.optString("method")
@@ -6458,13 +6464,13 @@ class BridgeRepository(private val context: Context) {
                     _message.value = "请更新电脑连接器后再修改反重力对话。"
                 } else if (result is JSONObject && pending?.action == "thread.rename" && result.optString("backend") == "antigravity" &&
                     result.optString("threadId") == pending.threadId && result.optString("title").isNotBlank()) {
-                    _threads.value = _threads.value.map { if (it.id == pending.threadId) it.copy(title = result.getString("title")) else it }
+                    _threads.update { threads -> threads.map { if (it.id == pending.threadId) it.copy(title = result.getString("title")) else it } }
                 } else if (result is JSONObject && pending?.action == "thread.pin" && pending.threadId != null) {
                     val pinned = result.optBoolean("pinned", pending.args.optBoolean("pinned"))
                     val order = result.optInt("pinOrder", -1)
-                    _threads.value = sortThreadSummaries(_threads.value.map { thread ->
+                    _threads.update { threads -> sortThreadSummaries(threads.map { thread ->
                         if (thread.id == pending.threadId) thread.copy(pinned = pinned, pinOrder = order) else thread
-                    })
+                    }) }
                 } else if (result is JSONObject && pending?.action == "thread.pin.reorder") {
                     if (result.optBoolean("synced", false)) {
                         val rankById = LinkedHashMap<String, Int>()
@@ -6487,9 +6493,9 @@ class BridgeRepository(private val context: Context) {
                             }
                         }
                         if (rankById.isNotEmpty()) {
-                            _threads.value = sortThreadSummaries(_threads.value.map { thread ->
+                            _threads.update { threads -> sortThreadSummaries(threads.map { thread ->
                                 rankById[thread.id]?.let { rank -> thread.copy(pinned = true, pinOrder = rank) } ?: thread
-                            })
+                            }) }
                         }
                         val tab = pending.args.optString("tab").ifBlank { backendTab(result.optString("backend")) }
                         val connId = pending.args.optString("connectorId").takeIf { it.isNotBlank() } ?: _selectedConnectorId.value
@@ -7071,6 +7077,12 @@ class BridgeRepository(private val context: Context) {
         check(result.optBoolean("saved")) { result.optString("error").ifBlank { "保存失败" } }
     }
 
+    /** Fetch what the computer waits for; throws with the computer's reason when it could not. */
+    suspend fun readDesktopPrompt(threadId: String) {
+        val result = requestCommand("claude.desktop.read", threadId, JSONObject().put("threadId", threadId), 60_000)
+        check(result.optBoolean("ok")) { result.optString("error").takeIf { it.isNotBlank() && it != "null" } ?: "没能读取电脑上的选项" }
+    }
+
     /** Answer a desktop prompt; throws with the computer's reason when it could not. */
     suspend fun answerDesktopPrompt(threadId: String, requestId: String, choice: String?, answers: List<QuestionAnswer>?, feedback: String?) {
         val args = JSONObject().put("threadId", threadId).put("requestId", requestId)
@@ -7250,7 +7262,7 @@ class BridgeRepository(private val context: Context) {
             }
         }
         if (previous == next) return
-        _threads.value = sortThreadSummaries(withDesktopPinSnapshots(_threads.value))
+        _threads.update { threads -> sortThreadSummaries(withDesktopPinSnapshots(threads)) }
         requestThreadsRefresh()
     }
 
@@ -7767,10 +7779,10 @@ class BridgeRepository(private val context: Context) {
 
     private fun updateThreadActivity(threadId: String?, updatedAt: Long) {
         if (threadId == null) return
-        _threads.value = sortThreadSummaries(_threads.value.map { item ->
+        _threads.update { threads -> sortThreadSummaries(threads.map { item ->
             if (item.id == threadId) item.copy(updatedAt = maxOf(item.updatedAt, updatedAt),
                 activityAt = item.activityAt?.let { maxOf(it, updatedAt) }) else item
-        })
+        }) }
     }
 
     private fun decodeItem(threadId: String, row: JSONObject): HistoryItem? = runCatching {

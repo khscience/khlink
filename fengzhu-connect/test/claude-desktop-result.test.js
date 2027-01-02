@@ -244,3 +244,20 @@ test('a draft left on the desktop is cleared only when the phone user asked for 
   assert.match(script, /if \(\$draft -and \$ReplaceDraft -and -not \$DryRun\)/);
   assert.match(script, /if \(\$draft\) \{ Finish \$false 'desktop_draft_present' \}/);
 });
+
+test('a Claude window that is not ready gets one more try, only for a message', async () => {
+  const run = async (reasons, options) => {
+    let count = 0;
+    const result = await methods.runDesktopSend.call({ log() {}, runDesktopSendOnce: async () => {
+      const reason = reasons[count++]; return reason ? { ok: false, reason } : { ok: true };
+    } }, 'local_test', '你好', '', options);
+    return [count, result.ok];
+  };
+  assert.deepEqual(await run(['composer_not_found', null]), [2, true]);
+  assert.deepEqual(await run(['composer_not_found', 'composer_not_found', null]), [2, false]);
+  assert.deepEqual(await run(['composer_not_found'], { mode: 'open' }), [1, false]);
+  assert.deepEqual(await run(['paste_failed']), [1, false]);
+  // The phone stops waiting after 30 seconds, so a slow first try is final.
+  const now = Date.now; let clock = 0; Date.now = () => (clock += 20_000);
+  try { assert.deepEqual(await run(['composer_not_found', null]), [1, false]); } finally { Date.now = now; }
+});

@@ -14,6 +14,7 @@ const { checkModelRoute, routeNoticeFromNotification, routeNoticeFromRollout, ro
 const { CodexBackend } = require('./backends/codex-backend');
 const { ClaudeBackend, normalizePermissionMode } = require('./backends/claude-backend');
 const claudeDesktopSync = require('./backends/claude-desktop-sync');
+const claudeProjects = require('./backends/claude-projects');
 const piSync = require('./backends/pi-sync');
 const antigravitySync = require('./backends/antigravity-sync');
 const usageSummary = require('./usage-summary');
@@ -7842,7 +7843,13 @@ class Connector {
 
   // Route a command that targets a Claude thread. Codex behaviour is untouched.
   async executeClaudeCommand(action, args) {
+    // A Project lives in Claude's cloud and only its window can reach it,
+    // whichever way other Claude conversations are run.
+    if (args.threadId && !['thread.new', 'thread.newWithTurn', 'thread.list'].includes(action) && this.isClaudeProject?.(args.threadId)) {
+      return this.executeClaudeProjectCommand(action, args);
+    }
     const workdir = args.cwd || args.workdir || this.config.workspace;
+    if (['thread.new', 'thread.newWithTurn'].includes(action)) this.refuseNewInClaudeProject?.(workdir);
     const driverMode = this.workbenchApi?.effectiveDriverMode?.('claude', args.driverMode, args.threadId) || args.driverMode;
     if (driverMode === 'background' && ['claude.desktop.answer', 'claude.desktop.trust', 'claude.desktop.read'].includes(action)) {
       throw Object.assign(new Error('此请求来自 Claude 桌面窗口。请在原窗口处理，或将 Claude 切换到前台后重试。'), { delivery: 'not_sent' });
@@ -10529,6 +10536,7 @@ function assertCommandThread(envelopeThreadId, payloadThreadId) {
 }
 
 claudeDesktopSync.install(Connector);
+claudeProjects.install(Connector);
 piSync.install(Connector);
 antigravitySync.install(Connector);
 dshSync.install(Connector);

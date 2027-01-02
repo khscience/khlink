@@ -197,6 +197,8 @@
    "最近"
   ]
  },
+ "level": { "极低": "Minimal", "最低": "Minimal", "低": "Low", "中": "Medium", "高": "High", "极高": "Extra High", "超高": "Extra High", "最高": "Max" },
+ "fromSettings": "来自设置",
  "prefix": [
   {
    "zh": "选择模型，当前：",

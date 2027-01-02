@@ -549,7 +549,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     /** Reads the choices of a prompt in a session the desktop is not showing (it switches there and back). */
     fun readDesktopPrompt(threadId: String) = viewModelScope.launch {
-        runCatching { repository.command("claude.desktop.read", threadId, JSONObject().put("threadId", threadId)) }
+        runCatching { repository.readDesktopPrompt(threadId) }
             .onFailure { error(it.message ?: "没能读取电脑上的选项") }
     }
     fun openOnDesktop(threadId: String) = runCatching { repository.command("claude.desktop.open", threadId, JSONObject().put("threadId", threadId)) }.onFailure { error(it.message ?: "没能在电脑上打开") }

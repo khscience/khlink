@@ -171,6 +171,7 @@ import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Schedule
@@ -3887,16 +3888,17 @@ private fun ThreadRow(thread: ThreadSummary, status: String, position: GroupPos 
                 )
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         thread.title.ifBlank { "未命名任务" },
-                        (if (shared) Modifier.sharedThreadTitle(thread.id) else Modifier),
+                        Modifier.weight(1f, fill = false).then(if (shared) Modifier.sharedThreadTitle(thread.id) else Modifier),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontSize = if (FlatLayout) 14.sp else 15.sp,
                         fontWeight = if (FlatLayout) FontWeight.Medium else FontWeight.SemiBold,
                         color = Ink,
                     )
+                    ProjectTag(thread.id)
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(formatTime(thread.updatedAt), color = Muted.copy(alpha = 0.8f), fontSize = 11.sp, maxLines = 1)
@@ -4477,6 +4479,7 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                             fontWeight = if (ChatLayout || CodexLayout) FontWeight.Medium else FontWeight.SemiBold,
                             color = Ink,
                         )
+                        ProjectTag(thread.id)
                         if (isMuted) {
                             Spacer(Modifier.width(5.dp))
                             Icon(Icons.Outlined.NotificationsOff, "已关闭更新提醒", Modifier.size(15.dp), tint = Muted.copy(alpha = 0.75f))
@@ -4653,6 +4656,8 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                 // decision buttons so the user can approve/deny from the phone;
                 // fallback stays clear when no live card details are attached.
                 val phoneApproval = thread.waiting?.takeIf { (thread.backend == "dsh" || thread.backend == "codex") && it.kind == "permission" }
+                val projectThreads by vm.threads.collectAsState()
+                val waitingProject = waitingProjectThreads(thread.id, projectThreads, liveStatuses)
                 DesktopWaitingBanner(
                     if (isDesktopApprovalStatus(taskStatus)) {
                         when {
@@ -4663,9 +4668,12 @@ private fun ThreadScreen(vm: BridgeViewModel, thread: ThreadSummary, back: () ->
                     } else thread.note,
                     if (isDesktopApprovalStatus(taskStatus)) phoneApproval else thread.waiting, thread.id in answering,
                     backend = thread.backend,
+                    threads = waitingProject,
                     // Codex Desktop has no link to open one task; the banner says to answer there.
                     open = if (thread.backend == "claude") ({ vm.openOnDesktop(thread.id) }) else null,
-                    readOptions = if (thread.backend == "claude" && taskStatus.equals("desktop_waiting", true)) ({ vm.readDesktopPrompt(thread.id) }) else null,
+                    readOptions = if (thread.backend == "claude" && (taskStatus.equals("desktop_waiting", true) || isClaudeProjectThread(thread.id) && thread.note != "PR 等你查看")) ({ vm.readDesktopPrompt(thread.id).join() }) else null,
+                    // A Project thread may just as well wait for a plain reply.
+                    readHint = if (isClaudeProjectThread(thread.id)) "可以直接回复。要批准的话，先读取内容" else "选项在电脑上，读过来就能在手机上选",
                     answer = { choice, answers, feedback ->
                         // A DSH question (uq:<call>) is answered through DSH's own API with
                         // every page's answer; clicking the desktop card took only the
@@ -8597,12 +8605,13 @@ private fun DesktopWaitingBanner(
     backend: String,
     open: (() -> Unit)?,
     answer: (choice: String?, answers: List<QuestionAnswer>?, feedback: String?) -> Unit,
-    readOptions: (() -> Unit)? = null,
+    readOptions: (suspend () -> Unit)? = null,
+    readHint: String = "",
+    threads: List<ThreadSummary> = emptyList(),
 ) {
     var confirm by remember(waiting?.requestId) { mutableStateOf<String?>(null) }
     var reading by remember(waiting?.requestId) { mutableStateOf(false) }
-    // A failed read reports its error; let the button come back for a retry.
-    LaunchedEffect(reading) { if (reading) { delay(60_000); reading = false } }
+    val readScope = rememberCoroutineScope()
     // Per question: picked labels, whether "other" is picked, and its text.
     val picked = remember(waiting?.requestId) { mutableStateMapOf<Int, Set<String>>() }
     val otherOn = remember(waiting?.requestId) { mutableStateMapOf<Int, Boolean>() }
@@ -8636,6 +8645,19 @@ private fun DesktopWaitingBanner(
                 }
             }
             if (!collapsed) Column(Modifier.padding(end = 4.dp).heightIn(max = bodyMaxHeight).verticalScroll(rememberScrollState())) {
+            // A Project's conversation only reports that threads wait: each one opens from here.
+            threads.forEach { item ->
+                Surface({ OpenThreadRequests.pending.value = item.id }, Modifier.fillMaxWidth().padding(end = 6.dp, top = 2.dp, bottom = 4.dp), color = P.waitingPanel, shape = RoundedCornerShape(8.dp)) {
+                    Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(item.title, color = Ink, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(waitingPreview(item.waiting) ?: item.note.ifBlank { "等你处理" }, color = Muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text("去处理", color = WaitingInk, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
             when (waiting?.kind) {
                 "permission" -> {
                     Surface(Modifier.fillMaxWidth().padding(end = 6.dp, top = 2.dp), color = P.waitingPanel, shape = RoundedCornerShape(8.dp)) {
@@ -8745,9 +8767,9 @@ private fun DesktopWaitingBanner(
             // The computer is waiting but its choices are not known here yet (a
             // card in a session the desktop is not showing): read them from it.
             if (waiting == null && readOptions != null) Row(Modifier.padding(top = 4.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("选项在电脑上，读过来就能在手机上选", Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.labelSmall)
+                Text(readHint, Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.labelSmall)
                 if (reading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = WaitingInk)
-                else TextButton({ reading = true; readOptions() }) { Text("读取选项", color = WaitingInk, style = MaterialTheme.typography.labelMedium) }
+                else TextButton({ reading = true; readScope.launch { try { readOptions() } finally { reading = false } } }) { Text("读取选项", color = WaitingInk, style = MaterialTheme.typography.labelMedium) }
             }
             // Answering switches the desktop to this session for a moment.
             if (waiting?.answerable == true && open != null) Text(
@@ -9179,6 +9201,20 @@ private fun ChatBottomTabs(selected: String, tabs: List<String>, states: Map<Str
 private val DoneDotGreen = Color(0xFF22D35E)
 private val BackgroundTaskColor = Color(0xFF0284C7)
 
+/** Marks a Claude Code Project's conversation, or one of its threads, after the title. */
+@Composable
+private fun ProjectTag(threadId: String) {
+    val label = claudeProjectLabel(threadId) ?: return
+    Row(
+        Modifier.padding(start = 6.dp).border(0.5.dp, Divider, RoundedCornerShape(4.dp)).background(P.surfaceAlt, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Outlined.AccountTree, null, Modifier.size(10.dp), tint = Muted)
+        Spacer(Modifier.width(3.dp))
+        Text(label, color = Muted, fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
 @Composable
 private fun ThreadStatusLight(running: Boolean, waiting: Boolean, failed: Boolean = false, unknown: Boolean = false, background: Boolean = false) {
     val label = when { waiting -> "等你处理"; running -> "运行中"; background -> "后台运行中"; failed -> "运行失败"; unknown -> "状态待确认"; else -> "已完成" }
@@ -9230,7 +9266,10 @@ private fun ChatThreadRow(thread: ThreadSummary, status: String, onLongPress: ((
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // WeChat marks a pinned chat by its shaded row, not an icon.
-                    Text(thread.title.ifBlank { "未命名任务" }, Modifier.weight(1f).semantics { if (thread.pinned) contentDescription = "${thread.title} 已置顶" }, color = Ink, fontSize = 15.5.sp, lineHeight = 19.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Text(thread.title.ifBlank { "未命名任务" }, Modifier.weight(1f, fill = false).semantics { if (thread.pinned) contentDescription = "${thread.title} 已置顶" }, color = Ink, fontSize = 15.5.sp, lineHeight = 19.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        ProjectTag(thread.id)
+                    }
                     Spacer(Modifier.width(8.dp))
                     Text(wechatListTime(thread.updatedAt), color = Color(0xFFB2B2B2), fontSize = 12.sp, maxLines = 1)
                 }

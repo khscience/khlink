@@ -55,3 +55,69 @@ test('localized Antigravity names are read back as the English the script matche
   const got = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8'));
   inputs.forEach((input, i) => assert.equal(got[i], cases[input], input));
 });
+
+const LEVELS = ['Low', 'Medium', 'High', 'Extra High'];
+const ROWS = {
+  'Gemini Neon High': ['Gemini Neon', 'High'],
+  'Gemini Neon Extra High': ['Gemini Neon', 'Extra High'],
+  'Gemini Carbon Medium For your hardest, long-horizon tasks': ['Gemini Carbon', 'Medium'],
+  'Gemini Hydrogen Low The High speed precursor': ['Gemini Hydrogen', 'Low'],
+  'Claude Opus 5.5': ['Claude Opus 5.5', ''],
+};
+
+test('model rows with a level and a description are read as the plain model', () => {
+  const { antigravityCatalog, cleanDesktopCatalog } = require('../src/backends/antigravity-sync');
+  const ad = 'Google AI Ultra Upgrade for highest rate limits Upgrade (opens in your browser)';
+  const shaped = antigravityCatalog({ models: [...Object.keys(ROWS).map((name) => ({ name, levels: LEVELS })), { name: ad }, { name: 'Google AI Ultra 升级即可获享最高速率限制 升级 （在浏览器中打开）' }], model: 'Gemini Carbon Medium', permissions: [] });
+  assert.deepEqual(shaped.catalog.groups[0].models.map((model) => model.name), Object.values(ROWS).map(([name]) => name));
+  assert.deepEqual([shaped.settings.model, shaped.settings.effort], ['antigravity/Gemini Carbon', 'Medium']);
+  // A list saved by an earlier version is cleaned when it is read.
+  const efforts = LEVELS.map((id) => ({ id, name: id }));
+  const dirty = 'Gemini Hydrogen Medium The precursor to Helium for speed and efficiency';
+  const saved = cleanDesktopCatalog({ catalog: { groups: [{ id: 'antigravity', models: [{ id: 'Gemini Neon', name: 'Gemini Neon', reasoning: { efforts, defaultEffort: 'High' } },
+    { id: dirty, name: dirty, reasoning: { efforts, defaultEffort: '' } }, { id: ad, name: ad }] }], default: { provider: 'antigravity', model: 'Gemini Hydrogen Medium' } } });
+  assert.deepEqual(saved.catalog.groups[0].models.map((model) => [model.id, model.reasoning.defaultEffort]), [['Gemini Neon', 'High'], ['Gemini Hydrogen', 'Medium']]);
+  assert.equal(saved.catalog.default.model, 'Gemini Hydrogen');
+  assert.equal(cleanDesktopCatalog(null), null);
+});
+
+test('the menus of a localized Antigravity are read as models, levels and permissions', { skip: process.platform !== 'win32' }, (t) => {
+  const source = fs.readFileSync(path.join(SCRIPTS, 'antigravity-send.ps1'), 'utf8');
+  const cut = (from, to) => { const a = source.indexOf(from); const b = source.indexOf(to, a); assert.ok(a > 0 && b > a, from); return source.slice(a, b); };
+  const cases = {
+    '请求审查 在沙箱中运行命令；执行敏感操作前先询问。': 'Request Review 在沙箱中运行命令；执行敏感操作前先询问。',
+    '自动 来自设置 自动决定是否运行命令。': 'Auto Default 自动决定是否运行命令。',
+    '极速 无限制运行所有命令。': 'Turbo 无限制运行所有命令。',
+    '极速': 'Turbo', '极高': 'Extra High', '低': 'Low',
+    'Gemini Neon 高 新': 'Gemini Neon High New',
+    'Orchestrator Gemini Neon 高 新功能': 'Orchestrator Gemini Neon High New',
+    'Gemini Carbon 中 For your hardest, long-horizon tasks': 'Gemini Carbon Medium For your hardest, long-horizon tasks',
+    'Claude Opus 5.5 极高': 'Claude Opus 5.5 Extra High',
+    'Gemini Neon High': 'Gemini Neon High',
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-ag-menu-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'out.json').replace(/\\/g, '/');
+  const table = path.join(SCRIPTS, 'antigravity-zh.json').replace(/\\/g, '/');
+  const ps = [cut('$script:zhToEn = @{}', "# The element's accessible name in English").replace("(Join-Path $PSScriptRoot 'antigravity-zh.json')", `'${table}'`),
+    cut('$script:agPresets =', '\n'), cut('function Menu-Text', 'function Menu-Items'),
+    `$out = @(${Object.keys(cases).map((x) => `'${x}'`).join(',')}) | ForEach-Object { Menu-Text (To-English $_) }`,
+    `[System.IO.File]::WriteAllText('${out}', (@($out) | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))`].join('\n');
+  const file = path.join(dir, 'case.ps1');
+  fs.writeFileSync(file, `\uFEFF${ps}`, 'utf8');
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { windowsHide: true, timeout: 60_000 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), Object.values(cases));
+});
+
+test('the script splits the same model rows when it chooses one', { skip: process.platform !== 'win32' }, (t) => {
+  const source = fs.readFileSync(path.join(SCRIPTS, 'antigravity-send.ps1'), 'utf8');
+  const start = source.indexOf('function Split-ModelRow'); const end = source.indexOf('function Is-Preset');
+  assert.ok(start > 0 && end > start);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-ag-row-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'case.ps1');
+  fs.writeFileSync(file, `${source.slice(start, end)}\n$levels = @('Low','Medium','High','Extra High')\n`
+    + `@(${Object.keys(ROWS).map((name) => `'${name}'`).join(',')}) | ForEach-Object { $r = Split-ModelRow $_ $levels; "$($r.name)|$($r.level)" }\n`);
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', windowsHide: true });
+  assert.deepEqual(out.trim().split(/\r?\n/), Object.values(ROWS).map((row) => row.join('|')));
+});

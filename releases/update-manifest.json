@@ -2,12 +2,16 @@
   "schemaVersion": 1,
   "channel": "stable",
   "android": {
-    "versionName": "0.4.42",
-    "versionCode": 512,
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.42.apk",
-    "sha256": "f3dce0ca5b2a48d978db22a13b6cdf7747eb023fdd23729bc18b5c58f48a5b62",
-    "notes": "打开“对话 Token 用量”立刻开始统计，不用先等整个对话列表同步完。\n首页的 Codex 额度条对齐显示，重置时间不再被截断。\n列表停在顶部时去看对话或搜索，回来后刚有新进展的对话直接显示在最前面，不再藏在上面。\n群组里成员名字较长时，任务清单的“全部完成”不再被截断。\n切换主题后，列表从顶部开始，不再跳到中间。\n回复下方的用量和速度不再从词中间断行。",
+    "versionName": "0.4.43",
+    "versionCode": 513,
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.43.apk",
+    "sha256": "92b006314232e20ebd08a77cadc5ffcdd3dcc4382bf646450a535423eb4185f2",
+    "notes": "修复对话列表偶尔停在旧状态：Claude、Codex 等对话请求批准后，手机有时不显示批准内容，要重开 app 才出现。\nClaude Code 的 Project 可以在手机上使用（需要电脑端 0.4.44）。\nProject 主对话会列出等你处理的线程，点“去处理”直接进入；正文里的线程名也可以点开。\n线程等你批准但没显示内容时，可以点“读取选项”马上取过来。\n对话列表和对话标题旁会标出 Project 和它的线程。",
     "history": [
+      {
+        "version": "0.4.43",
+        "notes": "修复对话列表偶尔停在旧状态：Claude、Codex 等对话请求批准后，手机有时不显示批准内容，要重开 app 才出现。\nClaude Code 的 Project 可以在手机上使用（需要电脑端 0.4.44）。\nProject 主对话会列出等你处理的线程，点“去处理”直接进入；正文里的线程名也可以点开。\n线程等你批准但没显示内容时，可以点“读取选项”马上取过来。\n对话列表和对话标题旁会标出 Project 和它的线程。"
+      },
       {
         "version": "0.4.42",
         "notes": "打开“对话 Token 用量”立刻开始统计，不用先等整个对话列表同步完。\n首页的 Codex 额度条对齐显示，重置时间不再被截断。\n列表停在顶部时去看对话或搜索，回来后刚有新进展的对话直接显示在最前面，不再藏在上面。\n群组里成员名字较长时，任务清单的“全部完成”不再被截断。\n切换主题后，列表从顶部开始，不再跳到中间。\n回复下方的用量和速度不再从词中间断行。"
@@ -670,19 +674,23 @@
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-android-0.4.42.apk",
-      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.2/khLink-android-0.4.42.apk",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-android-0.4.42.apk",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-android-0.4.42.apk",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.42.apk"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-android-0.4.43.apk",
+      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.3/khLink-android-0.4.43.apk",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-android-0.4.43.apk",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-android-0.4.43.apk",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-codex-0.4.43.apk"
     ]
   },
   "windowsConnector": {
-    "version": "0.4.56",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.56.tgz",
-    "sha256": "7a695c799b1558299e5ce387d05c3b78a20d9511217133331a450d0f8911085d",
-    "notes": "对话失败或停止后，手机列表不再继续显示“正在运行”。\nChatGPT 免费账号的 30 天额度能正常显示了。\n用量总览附带上次读到的 Claude 额度。\n你拒绝的命令会单独标出，不再当成失败。\n分叉出来的 Codex 对话会带上之前的内容，电脑端也能马上打开它；模型、强度和权限与原对话一致。\n批准命令时，命令按原样显示，不再夹着多余的引号。\n手动整理上下文后，记录写成“上下文已压缩”，不再写成“自动压缩”。\n换到没有 5 小时额度的 Codex 账号后，用量总览不再留着上一个账号的 5 小时额度。\n手机上的 Token 用量总览不再漏算带截图的对话，今天和历史用量都会自动补齐。",
+    "version": "0.4.57",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.57.tgz",
+    "sha256": "5a4952a24763056b0fb0bf59050feab32931639b9b0eade914955b5e4798c8b4",
+    "notes": "手机上可以使用 Claude Code 的 Project：查看主对话和线程、发消息、批准或拒绝请求。\n反重力使用中文界面时，权限和强度也能正常读取和切换。\n反重力型号列表只显示型号，不再夹着说明文字和广告。\n对话里保存的旧型号改了名，会自动对上新名字；已经下架的会提示重新选择。\n电脑端 Claude 窗口还没准备好时，手机发的消息会自动再试一次。",
     "history": [
+      {
+        "version": "0.4.57",
+        "notes": "手机上可以使用 Claude Code 的 Project：查看主对话和线程、发消息、批准或拒绝请求。\n反重力使用中文界面时，权限和强度也能正常读取和切换。\n反重力型号列表只显示型号，不再夹着说明文字和广告。\n对话里保存的旧型号改了名，会自动对上新名字；已经下架的会提示重新选择。\n电脑端 Claude 窗口还没准备好时，手机发的消息会自动再试一次。"
+      },
       {
         "version": "0.4.56",
         "notes": "对话失败或停止后，手机列表不再继续显示“正在运行”。\nChatGPT 免费账号的 30 天额度能正常显示了。\n用量总览附带上次读到的 Claude 额度。\n你拒绝的命令会单独标出，不再当成失败。\n分叉出来的 Codex 对话会带上之前的内容，电脑端也能马上打开它；模型、强度和权限与原对话一致。\n批准命令时，命令按原样显示，不再夹着多余的引号。\n手动整理上下文后，记录写成“上下文已压缩”，不再写成“自动压缩”。\n换到没有 5 小时额度的 Codex 账号后，用量总览不再留着上一个账号的 5 小时额度。\n手机上的 Token 用量总览不再漏算带截图的对话，今天和历史用量都会自动补齐。"
@@ -798,27 +806,27 @@
       {
         "version": "0.4.13",
         "notes": "手机改过 Codex 对话的模型或设置后，电脑上的 Codex 窗口还开着这条对话时，消息不再一直卡住：会先送进电脑 Codex 的队列，新设置等窗口释放对话后生效。"
-      },
-      {
-        "version": "0.4.11",
-        "notes": "修复手机回答 Codex 桌面提问时，含行内代码的题干因分段显示而无法识别的问题，兼容选中选项后需要点发送的提问卡。"
       }
     ],
     "urls": [
-      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-connector-0.4.56.tgz",
-      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.2/khLink-connector-0.4.56.tgz",
-      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-connector-0.4.56.tgz",
-      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.2-dist/khLink-connector-0.4.56.tgz",
-      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.56.tgz"
+      "https://gcore.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-connector-0.4.57.tgz",
+      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.3/khLink-connector-0.4.57.tgz",
+      "https://fastly.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-connector-0.4.57.tgz",
+      "https://cdn.jsdelivr.net/gh/khscience/khlink-releases@v2027.01.02.3-dist/khLink-connector-0.4.57.tgz",
+      "https://khsci.vip/fengzhu-bridge/downloads/fengzhu-connect-0.4.57.tgz"
     ]
   },
   "windowsDesktop": {
-    "version": "0.4.43",
-    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.43_x64-setup.exe",
-    "sha256": "77a4409ce9bc85b70db167b90eecd6031f55d15e1b3095da96b690018882189d",
-    "sizeBytes": 45062504,
-    "notes": "内置连接器 0.4.56，对话失败或停止后手机列表不再继续显示“正在运行”。\nCodex 不能用当前模型或额度用完时，直接用中文说明原因。\nChatGPT 免费账号的 30 天额度能正常显示了。\nToken 用量页：过期的 Claude 额度注明是上次读到的，不再空白。\n用量总览里占比不到 1% 的智能体显示“<1%”，不再写成 1%。\n手机发来的文件显示为“附件：文件名（大小）”，不再露出附件编号；你拒绝的命令标为“已拒绝”。\n分叉出来的 Codex 对话在手机上会带上之前的内容，模型、强度和权限与原对话一致。\n手动整理上下文后，记录写成“上下文已压缩”，不再写成“自动压缩”。\n换到没有 5 小时额度的 Codex 账号后，用量总览不再留着上一个账号的 5 小时额度。",
+    "version": "0.4.44",
+    "url": "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.44_x64-setup.exe",
+    "sha256": "c3448120bec2ec4d7b3ad25c6c3b318f0d4bacf11b1d484abe504a5799a9473f",
+    "sizeBytes": 45068005,
+    "notes": "手机上可以使用 Claude Code 的 Project：查看主对话和线程、发消息、批准或拒绝请求。\n内置连接器 0.4.57。\n反重力使用中文界面时，权限和强度也能正常读取和切换。\n反重力型号列表只显示型号，不再夹着说明文字和广告。\n对话里保存的旧型号改了名，会自动对上新名字；已经下架的会提示重新选择。\n电脑端 Claude 窗口还没准备好时，手机发的消息会自动再试一次。",
     "history": [
+      {
+        "version": "0.4.44",
+        "notes": "手机上可以使用 Claude Code 的 Project：查看主对话和线程、发消息、批准或拒绝请求。\n内置连接器 0.4.57。\n反重力使用中文界面时，权限和强度也能正常读取和切换。\n反重力型号列表只显示型号，不再夹着说明文字和广告。\n对话里保存的旧型号改了名，会自动对上新名字；已经下架的会提示重新选择。\n电脑端 Claude 窗口还没准备好时，手机发的消息会自动再试一次。"
+      },
       {
         "version": "0.4.43",
         "notes": "内置连接器 0.4.56，对话失败或停止后手机列表不再继续显示“正在运行”。\nCodex 不能用当前模型或额度用完时，直接用中文说明原因。\nChatGPT 免费账号的 30 天额度能正常显示了。\nToken 用量页：过期的 Claude 额度注明是上次读到的，不再空白。\n用量总览里占比不到 1% 的智能体显示“<1%”，不再写成 1%。\n手机发来的文件显示为“附件：文件名（大小）”，不再露出附件编号；你拒绝的命令标为“已拒绝”。\n分叉出来的 Codex 对话在手机上会带上之前的内容，模型、强度和权限与原对话一致。\n手动整理上下文后，记录写成“上下文已压缩”，不再写成“自动压缩”。\n换到没有 5 小时额度的 Codex 账号后，用量总览不再留着上一个账号的 5 小时额度。"
@@ -934,15 +942,11 @@
       {
         "version": "0.4.3",
         "notes": "修复桌面会话已经执行完、但列表或当前对话没有标注完成的问题。\n单聊、群组成员和并排窗口使用同一套完成状态，运行失败、停止和待处理分别判断。"
-      },
-      {
-        "version": "0.4.2",
-        "notes": "修复 Windows 上 khLink 偶尔打不开、重复启动后仍无窗口的问题。\n从快捷方式或托盘打开时复用原窗口，窗口无响应时及时提示。\n提高 Windows 托盘图标恢复的稳定性。"
       }
     ],
     "urls": [
-      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.2/khLink-windows-0.4.43-x64-setup.exe",
-      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.43_x64-setup.exe"
+      "https://github.com/khscience/khlink-releases/releases/download/v2027.01.02.3/khLink-windows-0.4.44-x64-setup.exe",
+      "https://khsci.vip/fengzhu-bridge/downloads/khLink_0.4.44_x64-setup.exe"
     ]
   },
   "minimumProtocolVersion": 1,

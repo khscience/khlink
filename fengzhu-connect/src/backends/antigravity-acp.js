@@ -350,7 +350,13 @@ function resolveAcpModelSelection(rawModel = '', rawEffort = '', configOptions =
     }
   }
 
-  return { modelId: split.baseModelId || cleaned, effort: effort || split.effort };
+  // 4. A name from before Antigravity renamed it ("Gemini 4 Hydrogen", now
+  // "Gemini Hydrogen"): the slug still carries the version.
+  const slug = splitAcpModelVariant(cleaned.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), baseIds);
+  if (baseIds.includes(slug.baseModelId)) return { modelId: slug.baseModelId, effort: effort || slug.effort };
+
+  // Not offered any more: never sent as if it were an id.
+  return { modelId: split.baseModelId || cleaned, effort: effort || split.effort, ...(baseIds.length ? { unknown: true } : {}) };
 }
 
 /**

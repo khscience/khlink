@@ -157,7 +157,7 @@ $scope = [System.Windows.Automation.TreeScope]::Descendants
 # every mode). Names are mapped back to English before they are compared, and
 # name searches also try the Chinese labels (antigravity-zh.json). English
 # names pass through unchanged.
-$script:zhToEn = @{}; $script:enToZh = @{}; $script:zhPrefix = @()
+$script:zhToEn = @{}; $script:enToZh = @{}; $script:zhPrefix = @(); $script:zhLevel = @{}; $script:zhFromSettings = ''
 try {
   $zhTable = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'antigravity-zh.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
   foreach ($p in $zhTable.exact.PSObject.Properties) {
@@ -165,6 +165,8 @@ try {
     foreach ($z in @($p.Value)) { if (-not $script:zhToEn.ContainsKey($z)) { $script:zhToEn[$z] = $p.Name } }
   }
   $script:zhPrefix = @($zhTable.prefix)
+  foreach ($p in $zhTable.level.PSObject.Properties) { $script:zhLevel[$p.Name] = [string]$p.Value }
+  $script:zhFromSettings = [string]$zhTable.fromSettings
 } catch {}
 function Convert-Duration([string]$d) {
   $d = $d -replace '\u4e0d\u8db3\s*1\s*\u5206(\u949f)?', '<1m'
@@ -192,7 +194,7 @@ function To-English([string]$name) {
   if ($t -match '^\u91cd\u7f6e\u4e8e\s*(.+)$') { return 'Resets in ' + (Convert-Duration $Matches[1]) }
   if ($t -match '^(.*?)[\uff0c,]\s*(?:\u5c06\u5728|\u5c06\u4e8e)?\s*(.+?)\s*\u540e(?:\u5b8c\u5168)?(?:\u91cd\u7f6e|\u6062\u590d)$') { $t = $Matches[1] + ', resets in ' + (Convert-Duration $Matches[2]) }
   # A model shown with a state after its name.
-  $t = $t -replace '\s+\u4e0d\u53ef\u7528$', ' Unavailable' -replace '\s+(?:\u63d0\u793a|\u901a\u77e5|\u91cd\u8981\u63d0\u793a)$', ' Notice' -replace '\s+\u65b0$', ' New'
+  $t = $t -replace '\s+\u4e0d\u53ef\u7528$', ' Unavailable' -replace '\s+(?:\u63d0\u793a|\u901a\u77e5|\u91cd\u8981\u63d0\u793a)$', ' Notice' -replace '\s+\u65b0(?:\u529f\u80fd)?$', ' New'
   return $t
 }
 # The element's accessible name in English (see To-English).
@@ -844,7 +846,24 @@ function Selector($prefix) {
   foreach ($b in $win.FindAll($scope, $c)) { if ((N $b) -like "$prefix*") { return $b } }
   return $null
 }
-function Current-Of($button) { if ($button -and (N $button) -match 'current:\s*(.+)$') { return $Matches[1].Trim() } return '' }
+function Current-Of($button) { if ($button -and (N $button) -match 'current:\s*(.+)$') { return (Menu-Text $Matches[1].Trim()) } return '' }
+# A selector value or menu row in English: a permission preset may be followed
+# by its description, a thinking level stands alone or after a model's name.
+function Menu-Text([string]$text) {
+  if ($text -notmatch '[\u3400-\u9fff]') { return $text }
+  if ($script:zhLevel.ContainsKey($text)) { return $script:zhLevel[$text] }
+  foreach ($p in $script:agPresets) {
+    foreach ($z in @($script:enToZh[$p] | Where-Object { $_ } | Sort-Object Length -Descending)) {
+      if ($text -eq $z) { return $p }
+      if (-not $text.StartsWith("$z ", [System.StringComparison]::Ordinal)) { continue }
+      $rest = $text.Substring($z.Length + 1)
+      if ($script:zhFromSettings -and $rest.StartsWith("$($script:zhFromSettings) ", [System.StringComparison]::Ordinal)) { $rest = 'Default ' + $rest.Substring($script:zhFromSettings.Length + 1) }
+      return "$p $rest"
+    }
+  }
+  if ($text -match '^([ -~]+?) ([\u3400-\u9fff]+)( .*)?$' -and $script:zhLevel.ContainsKey($Matches[2])) { return $Matches[1] + ' ' + $script:zhLevel[$Matches[2]] + $Matches[3] }
+  return $text
+}
 function Menu-Items($button) {
   Confirm-SettingsTarget
   Nudge-Tree $button
@@ -893,28 +912,33 @@ function Back-FromChoices {
 }
 function Group-Items($group) { Menu-Choices (Open-ChoiceMenu $group) ([System.Windows.Automation.ControlType]::MenuItem) }
 function Model-Option($item, $withLevels) {
-  $name = (N $item)
+  $name = Menu-Text (N $item)
   $state = ''
   if ($name -match '^(.*?)\s+(Notice|Unavailable|New)$') { $name = $Matches[1]; $state = $Matches[2] }
   $option = @{ name = $name; available = ($item.Current.IsEnabled -and $state -ne 'Unavailable') }
   if ($withLevels -and $option.available -and (Has-Levels $item)) {
-    $levels = @(Level-Buttons $item | ForEach-Object { (N $_) })
+    $levels = @(Level-Buttons $item | ForEach-Object { Menu-Text (N $_) })
     if (-not $levels.Count) { return }
     Back-FromChoices
-    foreach ($level in ($levels | Sort-Object Length -Descending)) {
-      if ($name.EndsWith(" $level", [System.StringComparison]::Ordinal)) { $option.name = $name.Substring(0, $name.Length - $level.Length - 1); $option.level = $level; break }
-    }
+    $row = Split-ModelRow $name $levels
+    if ($row.level) { $option.name = $row.name; $option.level = $row.level }
     if ($levels.Count) { $option.levels = $levels }
   }
   return $option
 }
+# A row can read "<model> <level> <description>".
+function Split-ModelRow([string]$name, $levels) {
+  $known = @($levels | Where-Object { $_ } | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) })
+  if ($known.Count -and $name -cmatch ('^(.+?) (' + ($known -join '|') + ')(?: .*)?$')) { return @{ name = $Matches[1]; level = $Matches[2] } }
+  return @{ name = $name; level = '' }
+}
 function Is-Preset($item) {
-  $name = (N $item)
+  $name = Menu-Text (N $item)
   foreach ($p in $script:agPresets) { if ($name -eq $p -or $name.StartsWith("$p ", [System.StringComparison]::Ordinal)) { return $true } }
   return $false
 }
 function Preset-Option($item) {
-  $name = (N $item)
+  $name = Menu-Text (N $item)
   foreach ($p in $script:agPresets) {
     if ($name -eq $p -or $name.StartsWith("$p ", [System.StringComparison]::Ordinal)) {
       $detail = $name.Substring($p.Length).Trim() -replace '^Default\s+', ''
@@ -939,6 +963,8 @@ function Choose-Preset($presetButton, $wanted) {
   return (Wait-Current 'Agent permissions preset' $wanted)
 }
 function Choose-Model($modelButton, $wanted, $level) {
+  # An earlier version could save the Chinese names.
+  $wanted = Menu-Text $wanted; $level = Menu-Text $level
   $current = Current-Of $modelButton
   if ((-not $level -and $current -eq $wanted) -or ($level -and $current -eq "$wanted $level")) { return 'ok' }
   $target = $null
@@ -962,11 +988,12 @@ function Choose-Model($modelButton, $wanted, $level) {
   }
   $buttons = @(Level-Buttons $target)
   if ($name -ne $rowName) {
-    $shownLevel = $name.Substring($rowName.Length + 1)
-    if ($shownLevel -notin @($buttons | ForEach-Object { (N $_) })) { Close-Menu $modelButton; return 'model_not_set' }
+    $row = Split-ModelRow $name @($buttons | ForEach-Object { Menu-Text (N $_) })
+    $shownLevel = $row.level
+    if ($row.name -ne $rowName -or -not $shownLevel) { Close-Menu $modelButton; return 'model_not_set' }
     if (-not $level) { $level = $shownLevel }
   }
-  $pick = $buttons | Where-Object { (N $_) -eq $level } | Select-Object -First 1
+  $pick = $buttons | Where-Object { (Menu-Text (N $_)) -eq $level } | Select-Object -First 1
   if (-not $pick -or -not (Press-MenuElement $pick)) { Close-Menu $modelButton; return 'level_not_set' }
   if (Wait-Current 'Select model' "$wanted $level") { return 'ok' } else { return 'level_not_set' }
 }

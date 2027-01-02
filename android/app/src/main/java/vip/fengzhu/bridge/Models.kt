@@ -201,9 +201,24 @@ fun piNearestThinkingLevel(level: String, offered: List<String>): String {
 object OpenThreadRequests { val pending = kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }
 
 private val sessionLinkRegex = Regex("(?:^|[#/])(local_[0-9a-fA-F-]{36})/?$")
+private val projectLinkRegex = Regex("^#(claude-project:chan_\\w+(?::cmsg_\\w+)?)$")
+private val projectMainRegex = Regex("^claude-project:chan_\\w+$")
 
-/** The desktop session a reply links to: "#local_…", "claude://…/local_…" or a bare "local_…". */
-fun sessionLinkId(uri: String): String? = sessionLinkRegex.find(uri.trim())?.groupValues?.get(1)?.lowercase()
+/** One thread of a Claude Code Project (not the Project's own conversation). */
+fun isClaudeProjectThread(id: String): Boolean = id.startsWith("claude-project:") && ":cmsg_" in id
+
+/** The mark after a title: a Claude Code Project's own conversation, or one of its threads. */
+fun claudeProjectLabel(id: String): String? = when { !id.startsWith("claude-project:") -> null; isClaudeProjectThread(id) -> "线程"; else -> "Project" }
+
+/** A Project's threads that wait for the user, for the notice in its own conversation; those with a request to answer first. */
+fun waitingProjectThreads(projectId: String, threads: List<ThreadSummary>, liveStatuses: Map<String, String> = emptyMap()): List<ThreadSummary> =
+    if (!projectMainRegex.matches(projectId)) emptyList()
+    else threads.filter { it.id.startsWith("$projectId:") && !it.archived && isWaitingThreadStatus(liveStatuses[it.id] ?: it.status) }
+        .sortedWith(compareBy<ThreadSummary> { it.waiting == null }.thenByDescending { it.updatedAt })
+
+/** The conversation a reply links to: "#local_…", "claude://…/local_…", a bare "local_…", or a Project's thread "#claude-project:…". */
+fun sessionLinkId(uri: String): String? = projectLinkRegex.find(uri.trim())?.groupValues?.get(1)
+    ?: sessionLinkRegex.find(uri.trim())?.groupValues?.get(1)?.lowercase()
 
 /** The phone's conversation for a desktop session id: its own id, or a phone-created one registered there. */
 fun linkedThread(threads: List<ThreadSummary>, sessionId: String): ThreadSummary? =

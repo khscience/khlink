@@ -312,6 +312,8 @@ const methods = {
     }
     console.log(`[fengzhu-connect] claude desktop sync on (claude ${this.claudeBinVersion || "cli"})`);
     this._claudeDesktopTimer = setInterval(() => {
+      // Only here: it drives the real window, which a one-off sync must not.
+      this.pollClaudeProjects?.();
       // Session scans/permission inspection can still be awaiting a desktop
       // operation. Quota polling must not wait behind that unrelated work.
       try { this.publishClaudeUsage(); } catch (error) { this.log(error); }
@@ -451,6 +453,8 @@ const methods = {
   claudeThreadStatus(threadId) {
     const meta = this.claudeThreads.get(threadId); if (!meta) return 'idle';
     if (meta.waitingCategory === 'prompt') return 'desktop_waiting';
+    // Read from the window: a project has no transcript to judge by.
+    if (meta.projectId) return meta.projectStatus === 'running' ? 'desktop_running' : meta.waitingCategory ? 'needs_reply' : 'completed';
     if (this.claude?.isRunning?.(threadId)) return 'mobile_running';
     if (this.claudeDesktopBusy(threadId)) return 'desktop_running';
     // A reply to a turn that ended on a question runs before the summary moves
@@ -1431,6 +1435,12 @@ const methods = {
   // Scripts load precompiled interop before any UI action. Unknown failures
   // must never replay input; the receipt/transcript flow reconciles them.
   async runDesktopSend(desktopId, text, restoreId, options = {}) {
+    const startedAt = Date.now();
+    const result = await this.runDesktopSendOnce(desktopId, text, restoreId, options);
+    // Reported only before anything is typed: the window was not ready yet.
+    // The phone waits 30 seconds for an answer, so a slow first try is final.
+    if (result.ok || result.reason !== 'composer_not_found' || (options.mode || 'send') !== 'send' || Date.now() - startedAt > 16_000) return result;
+    this.log?.(`Claude desktop composer not ready, trying once more: session=${String(desktopId).slice(6, 14)}`);
     return this.runDesktopSendOnce(desktopId, text, restoreId, options);
   },
 
@@ -1469,6 +1479,7 @@ const methods = {
   // connector should run the turn itself.
   async deliverClaudeToDesktop(threadId, args) {
     const meta = this.claudeThreads.get(threadId);
+    if (meta?.projectId) return this.deliverToClaudeProject(threadId, args);
     if (!meta?.desktopId || !meta.sessionId || !(await this.desktopShouldTakeClaudeSession(meta.sessionId))) return null;
     const { text, imagePaths } = this.claudeAttachmentParts(args);
     if (!text && !imagePaths.length) throw new Error('消息为空');

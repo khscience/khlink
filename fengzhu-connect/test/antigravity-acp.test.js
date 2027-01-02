@@ -1623,3 +1623,11 @@ test('AntigravityAcp fails cleanly with agy-timeout when all authenticate attemp
   assert.equal(launches[0].child.killed, true);
   assert.equal(launches[1].child.killed, true);
 });
+
+test('a model Antigravity renamed is still found, and one it dropped is not sent as an id', () => {
+  const options = [{ id: 'model', options: [{ value: 'gemini-4-hydrogen', name: 'Gemini Hydrogen' }, { value: 'gemini-4-neon', name: 'Gemini Neon' }] }];
+  assert.deepEqual(agAcp.resolveAcpModelSelection('antigravity/Gemini 4 Hydrogen', '', options), { modelId: 'gemini-4-hydrogen', effort: '' });
+  assert.deepEqual(agAcp.resolveAcpModelSelection('Gemini 4 Neon High', '', options), { modelId: 'gemini-4-neon', effort: 'high' });
+  assert.equal(agAcp.resolveAcpModelSelection('Gemini 3.8 Flash', '', options).unknown, true);
+  assert.equal(agAcp.resolveAcpModelSelection('Gemini 3.8 Flash', '', []).unknown, undefined);
+});
